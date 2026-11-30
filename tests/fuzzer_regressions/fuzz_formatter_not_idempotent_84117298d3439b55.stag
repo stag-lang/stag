@@ -1,0 +1,72 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0x84117298d3439b55
+const CT_BASE: i64 = 3
+const CT_FLAG: bool = true
+const func ct_for(n: i64) -> i64:
+    var acc: i64 = 0
+    for i in 0..n:
+        if i == 3:
+            continue
+        acc += i * 3 - (i % 2)
+    return acc
+const CT_RES: i64 = ct_for(CT_BASE)
+extern union CUnion:
+    as_i64: i64
+    as_f64: f64
+    as_u8: [8]u8
+extern "C" func ext_union(u: CUnion) -> i64
+extern "C" func stag_c_union(u: CUnion) -> CUnion = u
+func use_cunion(u: CUnion, flag: bool) -> i64:
+    u2 := stag_c_union(u)
+    if flag:
+        return ext_union(u2)
+    return 0
+extern packed record CPack9:
+    tag: u8
+    val: i64
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+func do_nop() -> i64:
+    asm volatile { "nop" }
+    return 1
+test "synth_check":
+    _ := 1 + 2
+record Vec2:
+    x: i64
+func main() -> i32:
+    var acc: i64 = CT_RES;
+    defer acc += 1
+    g := Guard { id: acc }
+    return p.x * p.x + p.y * p.y;
+    end
+end
+func main() -> i32:
+    var acc: i64 = 17
+    defer acc += 1
+    m := Msg.Val(acc)
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    end
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    var fa: [4]i64 = [1, 2, 3, 4]
+    sl := fa[1..3]
+    var u8v: u8 = 0x1Fu8
+    var u16v: u16 = 0b1010u16 + 0o17u16
+    var u32v: u32 = (~(u8v as u32)) & 0xFFu32
+    var f32v: f32 = 1.5f32 + 2.25f32
+    acc += sl[0] + (u16v as i64) + (u32v as i64) + (f32v as i64) + (fa.len as i64)
+    var fp: func(i64) -> i64 = pipe_inc
+    acc += fp(acc)
+    acc += match (acc & 7):
+        case 0: 10
+        case 1: 20
+        case 2: 30
+        else: 40
+    end
+    return (acc & 127) as i32
+end

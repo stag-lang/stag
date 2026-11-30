@@ -1,0 +1,47 @@
+# hunted fuzzer regression #2
+extern union CUnion:
+    as_i64: i64
+    as_f64: f64
+    as_u8: [8]u8
+end
+extern "C" func ext_union(u: CUnion) -> i64
+extern "C" func stag_c_union(u: CUnion) -> CUnion = u
+func use_cunion(u: CUnion, flag: bool) -> i64:
+    u2 := stag_c_union(u)
+    if flag:
+        return ext_union(u2)
+    return 0
+end
+func do_nop() -> i64:
+    asm volatile { "nop" }
+    return 1
+end
+test "synth_check":
+    _ := 1 + 2
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@noinline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+choice Msg:
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+func main() -> i32:
+    var acc: i64 = CT_RES
+    defer acc += 1
+    return (acc & 127) as i32
+    match 1:
+        case 1: 2
+        else: 0
+
+end

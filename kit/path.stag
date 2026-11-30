@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit: cross-platform file path manipulation (`kit::path`).
+// Handles both POSIX `/` and Windows `\` separators cleanly.
+use kit.text (Text)
+
+func is_sep(b: u8) -> bool = b == 47u8 || b == 92u8
+
+func last_sep_index(s: str) -> i64:
+    var i = s.len - 1
+    while i >= 0:
+        if is_sep(*ptr_offset(s.ptr, i)):
+            return i
+        i -= 1
+    -1
+
+pub func join(a: str, b: str) -> Text:
+    if a.len == 0:
+        return Text.from_str(b)
+    if b.len == 0:
+        return Text.from_str(a)
+    var out = Text.with_cap(a.len + b.len + 1)
+    out.push_str(a)
+    a_ends_sep := is_sep(*ptr_offset(a.ptr, a.len - 1))
+    b_starts_sep := is_sep(*b.ptr)
+    if !a_ends_sep && !b_starts_sep:
+        out.push_byte(47u8)
+        out.push_str(b)
+    elif a_ends_sep && b_starts_sep:
+        out.push_str(str_from_raw(ptr_offset(b.ptr, 1), b.len - 1))
+    else:
+        out.push_str(b)
+    out
+
+pub func file_name(p: str) -> Text:
+    if p.len == 0:
+        return Text.new()
+    var end = p.len
+    while end > 0 && is_sep(*ptr_offset(p.ptr, end - 1)):
+        end -= 1
+    if end == 0:
+        return Text.new()
+    trimmed := str_from_raw(p.ptr, end)
+    sep := last_sep_index(trimmed)
+    start := if sep < 0 then 0 else sep + 1
+    Text.from_str(str_from_raw(ptr_offset(trimmed.ptr, start), trimmed.len - start))
+
+pub func parent(p: str) -> Text:
+    if p.len == 0:
+        return Text.new()
+    var end = p.len
+    while end > 0 && is_sep(*ptr_offset(p.ptr, end - 1)):
+        end -= 1
+    if end == 0:
+        return Text.new()
+    trimmed := str_from_raw(p.ptr, end)
+    sep := last_sep_index(trimmed)
+    if sep <= 0:
+        if sep == 0:
+            return Text.from_str("/")
+        return Text.new()
+    Text.from_str(str_from_raw(trimmed.ptr, sep))
+
+pub func extension(p: str) -> Text:
+    name := file_name(p)
+    ns := name.as_str()
+    var i = ns.len - 1
+    while i > 0:
+        if *ptr_offset(ns.ptr, i) == 46u8:
+            return name.substr(i + 1, ns.len)
+        i -= 1
+    Text.new()
+
+pub func stem(p: str) -> Text:
+    name := file_name(p)
+    ns := name.as_str()
+    var i = ns.len - 1
+    while i > 0:
+        if *ptr_offset(ns.ptr, i) == 46u8:
+            return name.substr(0, i)
+        i -= 1
+    name
+
+pub func has_extension(p: str, ext: str) -> bool:
+    extension(p).eq_str(ext)
+
+pub func normalize_slashes(p: str) -> Text:
+    var out = Text.with_cap(p.len)
+    for i in 0..p.len:
+        b := *ptr_offset(p.ptr, i)
+        out.push_byte(if b == 92u8 then 47u8 else b)
+    out

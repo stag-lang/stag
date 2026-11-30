@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit: generic heap-allocated growable array (`List<T>`).
+// Full RAII `Drop` support for elements, `Index`/`IndexMut`, in-place sorting, and `for`-compatible `ListIter<T>`.
+use kit.alloc
+use kit.maybe (Maybe)
+use kit.mem
+
+pub record ListIter[T]:
+    ptr: *T
+    idx: i64
+    len: i64
+
+attach[T] ListIter[T]:
+    pub func next(mut self) -> Maybe[*T]:
+        if self.idx >= self.len:
+            return Maybe.None
+        p := ptr_offset(self.ptr, self.idx)
+        self.idx += 1
+        Maybe.Some(p)
+
+pub record List[T]:
+    ptr: *mut T
+    len: i64
+    cap: i64
+
+attach[T] List[T]:
+    pub func new() -> List[T]:
+        List[T] { ptr: null as *mut T, len: 0, cap: 0 }
+
+    pub func with_cap(cap: i64) -> List[T]:
+        if cap <= 0:
+            return List[T].new()
+        p := alloc.alloc_array[T](cap)
+        List[T] { ptr: p, len: 0, cap: cap }
+
+    pub func len(in self) -> i64 = self.len
+
+    pub func cap(in self) -> i64 = self.cap
+
+    pub func is_empty(in self) -> bool = self.len == 0
+
+    pub func reserve(mut self, additional: i64):
+        if additional <= 0:
+            return
+        needed := self.len + additional
+        if needed <= self.cap:
+            return
+        var new_cap = if self.cap == 0 then 4 else self.cap * 2
+        while new_cap < needed:
+            new_cap *= 2
+        self.ptr = alloc.realloc_array[T](self.ptr, new_cap)
+        self.cap = new_cap
+
+    pub func push(mut self, value: T):
+        if self.len == self.cap:
+            self.reserve(1)
+        ptr_write(ptr_offset(self.ptr, self.len), value)
+        self.len += 1
+
+    pub func pop(mut self) -> Maybe[T]:
+        if self.len == 0:
+            return Maybe.None
+        self.len -= 1
+        Maybe.Some(ptr_read(ptr_offset(self.ptr, self.len)))
+
+    pub func get(in self, idx: i64) -> Maybe[*T]:
+        if idx < 0 || idx >= self.len:
+            return Maybe.None
+        Maybe.Some(ptr_offset(self.ptr, idx))
+
+    pub func get_mut(mut self, idx: i64) -> Maybe[*mut T]:
+        if idx < 0 || idx >= self.len:
+            return Maybe.None
+        Maybe.Some(ptr_offset(self.ptr, idx))
+
+    pub func first(in self) -> Maybe[*T] = self.get(0)
+
+    pub func last(in self) -> Maybe[*T]:
+        if self.len == 0:
+            return Maybe.None
+        self.get(self.len - 1)
+
+    pub func insert(mut self, idx: i64, value: T):
+        if idx < 0 || idx > self.len:
+            trap()
+        if self.len == self.cap:
+            self.reserve(1)
+        tail := self.len - idx
+        slot := ptr_offset(self.ptr, idx)
+        if tail > 0:
+            mem_move(ptr_offset(slot, 1), slot, tail)
+        ptr_write(slot, value)
+        self.len += 1
+
+    pub func remove(mut self, idx: i64) -> T:
+        if idx < 0 || idx >= self.len:
+            trap()
+        slot := ptr_offset(self.ptr, idx)
+        out := ptr_read(slot)
+        tail := self.len - idx - 1
+        if tail > 0:
+            mem_move(slot, ptr_offset(slot, 1), tail)
+        self.len -= 1
+        out
+
+    pub func swap_remove(mut self, idx: i64) -> T:
+        if idx < 0 || idx >= self.len:
+            trap()
+        last_idx := self.len - 1
+        slot := ptr_offset(self.ptr, idx)
+        out := ptr_read(slot)
+        if idx != last_idx:
+            last_val := ptr_read(ptr_offset(self.ptr, last_idx))
+            ptr_write(slot, last_val)
+        self.len = last_idx
+        out
+
+    pub func reverse(mut self):
+        if self.len <= 1:
+            return
+        var lo: i64 = 0
+        var hi: i64 = self.len - 1
+        while lo < hi:
+            mem.swap(ptr_offset(self.ptr, lo), ptr_offset(self.ptr, hi))
+            lo += 1
+            hi -= 1
+
+    // In-place Shellsort using Ciura/Tokuda gaps and `mem::swap`: zero extra heap allocation,
+    // works on all element types including `Drop` types such as `Text`.
+    pub func sort_by(mut self, cmp: func(*T, *T) -> i32):
+        if self.len <= 1:
+            return
+        var gap: i64 = self.len / 2
+        while gap > 0:
+            for i in gap..self.len:
+                var j = i
+                while j >= gap:
+                    prev_p := ptr_offset(self.ptr, j - gap)
+                    cur_p := ptr_offset(self.ptr, j)
+                    if cmp(prev_p, cur_p) > 0i32:
+                        mem.swap(prev_p, cur_p)
+                        j -= gap
+                    else:
+                        break
+            gap /= 2
+
+    pub func find_index(in self, pred: func(*T) -> bool) -> Maybe[i64]:
+        for i in 0..self.len:
+            if pred(ptr_offset(self.ptr, i)):
+                return Maybe.Some(i)
+        Maybe.None
+
+    pub func contains_by(in self, pred: func(*T) -> bool) -> bool:
+        self.find_index(pred).is_some()
+
+    pub func clear(mut self):
+        for i in 0..self.len:
+            drop_in_place(ptr_offset(self.ptr, i))
+        self.len = 0
+
+    pub func as_slice(in self) -> []T:
+        slice_from_raw(self.ptr, self.len)
+
+    pub func as_mut_slice(mut self) -> []mut T:
+        slice_from_raw(self.ptr, self.len)
+
+    pub func iter(in self) -> ListIter[T]:
+        ListIter[T] { ptr: self.ptr, idx: 0, len: self.len }
+
+attach[T] List[T] : Index:
+    type Output = T
+
+    func index(in self, i: i64) -> *Self.Output:
+        if i < 0 || i >= self.len:
+            trap()
+        ptr_offset(self.ptr, i)
+
+attach[T] List[T] : IndexMut:
+    func index_mut(mut self, i: i64) -> *mut Self.Output:
+        if i < 0 || i >= self.len:
+            trap()
+        ptr_offset(self.ptr, i)
+
+attach[T] List[T] : Drop:
+    func drop(mut self):
+        for i in 0..self.len:
+            drop_in_place(ptr_offset(self.ptr, i))
+        if self.cap > 0:
+            alloc.dealloc_array[T](self.ptr)
+        self.ptr = null as *mut T
+        self.len = 0
+        self.cap = 0

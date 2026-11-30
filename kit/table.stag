@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit: generic open-addressing hash table (`Table<K: Eq + Hash, V>`).
+// Uses linear probing with tombstones, power-of-2 capacities, automatic rehashing,
+// `for`-compatible `TableIter<K, V>`, and full RAII `Drop` safety for both keys and values.
+use kit.alloc
+use kit.hash (Hash, hash_of)
+use kit.maybe (Maybe)
+
+const SLOT_EMPTY: u8 = 0u8
+const SLOT_USED: u8 = 1u8
+const SLOT_TOMB: u8 = 2u8
+
+pub record TableEntry[K, V]:
+    key: *K
+    val: *V
+
+pub record TableIter[K, V]:
+    states: *u8
+    keys: *K
+    vals: *V
+    idx: i64
+    cap: i64
+
+attach[K, V] TableIter[K, V]:
+    pub func next(mut self) -> Maybe[TableEntry[K, V]]:
+        while self.idx < self.cap:
+            i := self.idx
+            self.idx += 1
+            if *ptr_offset(self.states, i) == SLOT_USED:
+                return Maybe.Some(TableEntry[K, V] { key: ptr_offset(self.keys, i), val: ptr_offset(self.vals, i) })
+        Maybe.None
+
+pub record Table[K: Eq + Hash, V]:
+    states: *mut u8
+    keys: *mut K
+    vals: *mut V
+    len: i64
+    used: i64
+    cap: i64
+
+attach[K: Eq + Hash, V] Table[K, V]:
+    pub func new() -> Table[K, V]:
+        Table[K, V] { states: null as *mut u8, keys: null as *mut K, vals: null as *mut V, len: 0, used: 0, cap: 0 }
+
+    pub func with_cap(min_cap: i64) -> Table[K, V]:
+        if min_cap <= 0:
+            return Table[K, V].new()
+        var cap: i64 = 8
+        while cap < min_cap:
+            cap *= 2
+        Table[K, V] { states: alloc.alloc_zeroed(cap), keys: alloc.alloc_array[K](cap), vals: alloc.alloc_array[V](cap), len: 0, used: 0, cap: cap }
+
+    pub func len(in self) -> i64 = self.len
+
+    pub func cap(in self) -> i64 = self.cap
+
+    pub func is_empty(in self) -> bool = self.len == 0
+
+    pub func reserve(mut self, additional: i64):
+        if additional <= 0:
+            return
+        target_used := self.len + additional
+        if self.cap > 0 && target_used * 10 < self.cap * 7:
+            return
+        var new_cap: i64 = if self.cap == 0 then 8 else self.cap
+        while target_used * 10 >= new_cap * 7:
+            new_cap *= 2
+        self.rehash(new_cap)
+
+    func rehash(mut self, new_cap: i64):
+        new_states := alloc.alloc_zeroed(new_cap)
+        new_keys := alloc.alloc_array[K](new_cap)
+        new_vals := alloc.alloc_array[V](new_cap)
+        mask := (new_cap - 1) as u64
+        for i in 0..self.cap:
+            if *ptr_offset(self.states, i) == SLOT_USED:
+                k := ptr_read(ptr_offset(self.keys, i))
+                v := ptr_read(ptr_offset(self.vals, i))
+                var idx = (hash_of(&k) & mask) as i64
+                loop:
+                    if *ptr_offset(new_states, idx) == SLOT_EMPTY:
+                        *ptr_offset(new_states, idx) = SLOT_USED
+                        ptr_write(ptr_offset(new_keys, idx), k)
+                        ptr_write(ptr_offset(new_vals, idx), v)
+                        break
+                    idx = ((idx + 1) as u64 & mask) as i64
+        if self.cap > 0:
+            alloc.dealloc_bytes(self.states)
+            alloc.dealloc_array[K](self.keys)
+            alloc.dealloc_array[V](self.vals)
+        self.states = new_states
+        self.keys = new_keys
+        self.vals = new_vals
+        self.used = self.len
+        self.cap = new_cap
+
+    pub func set(mut self, key: K, value: V) -> Maybe[V]:
+        if self.cap == 0:
+            self.rehash(8)
+        elif (self.used + 1) * 10 >= self.cap * 7:
+            next_cap := if self.len * 2 >= self.cap then self.cap * 2 else self.cap
+            self.rehash(next_cap)
+        mask := (self.cap - 1) as u64
+        var idx = (hash_of(&key) & mask) as i64
+        var first_tomb: i64 = -1
+        loop:
+            st := *ptr_offset(self.states, idx)
+            if st == SLOT_EMPTY:
+                dst := if first_tomb >= 0 then first_tomb else idx
+                if first_tomb < 0:
+                    self.used += 1
+                *ptr_offset(self.states, dst) = SLOT_USED
+                ptr_write(ptr_offset(self.keys, dst), key)
+                ptr_write(ptr_offset(self.vals, dst), value)
+                self.len += 1
+                return Maybe.None
+            elif st == SLOT_TOMB:
+                if first_tomb < 0:
+                    first_tomb = idx
+            else:
+                existing_k: *K := ptr_offset(self.keys, idx)
+                if existing_k.eq(&key):
+                    old_v := ptr_read(ptr_offset(self.vals, idx))
+                    ptr_write(ptr_offset(self.vals, idx), value)
+                    return Maybe.Some(old_v)
+            idx = ((idx + 1) as u64 & mask) as i64
+
+    func find_slot(in self, key: *K) -> i64:
+        if self.cap == 0 || self.len == 0:
+            return -1
+        mask := (self.cap - 1) as u64
+        var idx = (hash_of(key) & mask) as i64
+        var probes: i64 = 0
+        while probes < self.cap:
+            st := *ptr_offset(self.states, idx)
+            if st == SLOT_EMPTY:
+                return -1
+            if st == SLOT_USED:
+                existing_k: *K := ptr_offset(self.keys, idx)
+                if existing_k.eq(key):
+                    return idx
+            idx = ((idx + 1) as u64 & mask) as i64
+            probes += 1
+        -1
+
+    pub func find_by_hash[Q](in self, h: u64, query: *Q, eq_fn: func(*K, *Q) -> bool) -> i64:
+        if self.cap == 0 || self.len == 0:
+            return -1
+        mask := (self.cap - 1) as u64
+        var idx = (h & mask) as i64
+        var probes: i64 = 0
+        while probes < self.cap:
+            st := *ptr_offset(self.states, idx)
+            if st == SLOT_EMPTY:
+                return -1
+            if st == SLOT_USED:
+                existing_k: *K := ptr_offset(self.keys, idx)
+                if eq_fn(existing_k, query):
+                    return idx
+            idx = ((idx + 1) as u64 & mask) as i64
+            probes += 1
+        -1
+
+    pub func get_by_hash[Q](in self, h: u64, query: *Q, eq_fn: func(*K, *Q) -> bool) -> Maybe[*V]:
+        slot := self.find_by_hash[Q](h, query, eq_fn)
+        if slot < 0:
+            return Maybe.None
+        Maybe.Some(ptr_offset(self.vals, slot))
+
+    pub func get_mut_by_hash[Q](mut self, h: u64, query: *Q, eq_fn: func(*K, *Q) -> bool) -> Maybe[*mut V]:
+        slot := self.find_by_hash[Q](h, query, eq_fn)
+        if slot < 0:
+            return Maybe.None
+        Maybe.Some(ptr_offset(self.vals, slot))
+
+    pub func del_by_hash[Q](mut self, h: u64, query: *Q, eq_fn: func(*K, *Q) -> bool) -> Maybe[V]:
+        slot := self.find_by_hash[Q](h, query, eq_fn)
+        if slot < 0:
+            return Maybe.None
+        *ptr_offset(self.states, slot) = SLOT_TOMB
+        drop_in_place(ptr_offset(self.keys, slot))
+        old_v := ptr_read(ptr_offset(self.vals, slot))
+        self.len -= 1
+        Maybe.Some(old_v)
+
+    pub func get(in self, key: *K) -> Maybe[*V]:
+        slot := self.find_slot(key)
+        if slot < 0:
+            return Maybe.None
+        Maybe.Some(ptr_offset(self.vals, slot))
+
+    pub func get_mut(mut self, key: *K) -> Maybe[*mut V]:
+        slot := self.find_slot(key)
+        if slot < 0:
+            return Maybe.None
+        Maybe.Some(ptr_offset(self.vals, slot))
+
+    pub func has(in self, key: *K) -> bool = self.find_slot(key) >= 0
+
+    pub func del(mut self, key: *K) -> Maybe[V]:
+        slot := self.find_slot(key)
+        if slot < 0:
+            return Maybe.None
+        *ptr_offset(self.states, slot) = SLOT_TOMB
+        drop_in_place(ptr_offset(self.keys, slot))
+        old_v := ptr_read(ptr_offset(self.vals, slot))
+        self.len -= 1
+        Maybe.Some(old_v)
+
+    pub func clear(mut self):
+        for i in 0..self.cap:
+            if *ptr_offset(self.states, i) == SLOT_USED:
+                drop_in_place(ptr_offset(self.keys, i))
+                drop_in_place(ptr_offset(self.vals, i))
+        if self.cap > 0:
+            mem_set(self.states, SLOT_EMPTY, self.cap)
+        self.len = 0
+        self.used = 0
+
+    pub func iter(in self) -> TableIter[K, V]:
+        TableIter[K, V] { states: self.states, keys: self.keys, vals: self.vals, idx: 0, cap: self.cap }
+
+attach[K: Eq + Hash, V] Table[K, V] : Drop:
+    func drop(mut self):
+        for i in 0..self.cap:
+            if *ptr_offset(self.states, i) == SLOT_USED:
+                drop_in_place(ptr_offset(self.keys, i))
+                drop_in_place(ptr_offset(self.vals, i))
+        if self.cap > 0:
+            alloc.dealloc_bytes(self.states)
+            alloc.dealloc_array[K](self.keys)
+            alloc.dealloc_array[V](self.vals)
+        self.states = null as *mut u8
+        self.keys = null as *mut K
+        self.vals = null as *mut V
+        self.len = 0
+        self.used = 0
+        self.cap = 0

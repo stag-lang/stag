@@ -1,0 +1,20 @@
+{
+  "block_style": "indent",
+  "semicolons": "optional",
+  "indent_width": 4,
+  "indent_style": "spaces",
+  "max_line_length": 120,
+  "max_fn_statements": 0,
+  "max_fn_params": 0,
+  "max_nesting_depth": 0,
+  "max_file_lines": 0,
+  "require_return_type": false,
+  "no_trailing_whitespace": true,
+  "require_final_newline": true,
+  "naming_functions": "any",
+  "naming_types": "any",
+  "naming_constants": "any",
+  "disallow_unchecked": false,
+  "forbid_unused_warnings": false,
+  "enforce": false
+}

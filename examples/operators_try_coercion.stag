@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Demonstrates Stag 0.1.0 features:
+// - Associated types in traits (`type Output`, `Self::Output`, `T::Item`)
+// - Built-in operator overloading (`Add`, `Sub`, `Mul`, `Neg`, `Eq`, `Ord`, `Index`, `IndexMut`)
+// - `?` error propagation for Option-like and Result-like choices (with Drop + const fn)
+// - Safe mutability auto-coercion (`*mut T -> ^T`, `[]mut T -> []T`)
+static var TRACE: i64 = 0
+
+record ScopeGuard:
+    tag: i64
+
+attach ScopeGuard : Drop:
+    func drop(mut self):
+        TRACE = TRACE * 10 + self.tag
+
+trait Producer:
+    type Item
+    func produce(in self) -> Self.Item
+
+record Vec2:
+    x: i64
+    y: i64
+
+attach Vec2 : Producer:
+    type Item = i64
+
+    func produce(in self) -> Self.Item = self.x + self.y
+
+attach Vec2 : Add:
+    type Output = Vec2
+
+    func add(in self, rhs: Vec2) -> Self.Output = Vec2 { x: self.x + rhs.x, y: self.y + rhs.y }
+
+attach Vec2 : Sub:
+    type Output = Vec2
+
+    func sub(in self, rhs: Vec2) -> Self.Output = Vec2 { x: self.x - rhs.x, y: self.y - rhs.y }
+
+attach Vec2 : Mul:
+    type Output = Vec2
+
+    func mul(in self, rhs: Vec2) -> Self.Output = Vec2 { x: self.x * rhs.x, y: self.y * rhs.y }
+
+attach Vec2 : Neg:
+    type Output = Vec2
+
+    func neg(in self) -> Self.Output = Vec2 { x: -self.x, y: -self.y }
+
+attach Vec2 : Eq:
+    func eq(in self, other: *Vec2) -> bool = self.x == other.x && self.y == other.y
+
+attach Vec2 : Ord:
+    func cmp(in self, other: *Vec2) -> i32:
+        a := self.x + self.y
+        b := other.x + other.y
+        if a < b:
+            -1i32
+        elif a > b:
+            1i32
+        else:
+            0i32
+
+attach Vec2 : Index:
+    type Output = i64
+
+    func index(in self, i: i64) -> *Self.Output:
+        if i == 0:
+            &self.x
+        else:
+            &self.y
+
+attach Vec2 : IndexMut:
+    func index_mut(mut self, i: i64) -> *mut Self.Output:
+        if i == 0:
+            &mut self.x
+        else:
+            &mut self.y
+
+func extract_item[P: Producer](p: *P) -> P.Item = p.produce()
+
+choice Option[T]:
+    None
+    Some(T)
+
+choice Result[T, E]:
+    Ok(T)
+    Err(E)
+
+const func checked_sum(a: Option[i64], b: Option[i64]) -> Option[i64]:
+    x := a?
+    y := b?
+    Option.Some(x + y)
+
+const COMPILE_TIME_SUM: Option[i64] = checked_sum(Option.Some(18), Option.Some(24))
+
+func require_non_neg(n: i64) -> Result[i64, i64]:
+    if n < 0:
+        return Result.Err(-n)
+    Result.Ok(n)
+
+func compute_checked(a: i64, b: i64) -> Result[i64, i64]:
+    _g1 := ScopeGuard { tag: 1 }
+    x := require_non_neg(a)?
+    _g2 := ScopeGuard { tag: 2 }
+    y := require_non_neg(b)?
+    Result.Ok(x + y)
+
+func read_only_ptr(p: *i64) -> i64 = *p
+
+func sum_read_only(s: []i64) -> i64:
+    var acc: i64 = 0
+    for v in s:
+        acc += v
+    acc
+
+func main() -> i32:
+    var a = Vec2 { x: 8, y: 4 }
+    b := Vec2 { x: 2, y: 6 }
+    c := (a + b) * Vec2 { x: 2, y: 1 } - Vec2 { x: 0, y: 2 }
+    // (20, 8)
+    neg_c := -c
+    if c != Vec2 { x: 20, y: 8 } || !(neg_c < c):
+        return 1
+    a[0] = 30
+    a[1] = 12
+    if extract_item(&a) != 42:
+        return 2
+    k := match COMPILE_TIME_SUM:
+        case Option.Some(v): v
+        case Option.None: 0
+    if k != 42:
+        return 3
+    // Early `?` return unwinds `_g2` then `_g1` in strict LIFO order -> TRACE == 21
+    TRACE = 0
+    failed := compute_checked(10, -7)
+    err := match failed:
+        case Result.Ok(_): 0
+        case Result.Err(e): e
+    if err != 7 || TRACE != 21:
+        return 4
+    // Safe auto-coercion: *mut i64 -> ^i64 and []mut i64 -> []i64
+    var n: i64 = 42
+    p_mut: *mut i64 := &mut n
+    if read_only_ptr(p_mut) != 42:
+        return 5
+    var arr = [10, 12, 20]
+    mut_slice: []mut i64 := arr[..]
+    if sum_read_only(mut_slice) != 42:
+        return 6
+    42

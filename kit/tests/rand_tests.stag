@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native Stag test suite for Standard Kit module `kit.rand`.
+use kit.check
+use kit.list (List)
+use kit.rand (Rng)
+
+test "rand determinism from identical seeds":
+    var a = Rng.from_seed(123456789u64)
+    var b = Rng.from_seed(123456789u64)
+    for _ in 0..64:
+        check.eq_u64(a.next_u64(), b.next_u64(), "identical seeds yield identical stream")
+
+test "rand distinct seeds produce distinct streams":
+    var a = Rng.from_seed(1u64)
+    var b = Rng.from_seed(2u64)
+    var diffs: i64 = 0
+    for _ in 0..32:
+        if a.next_u64() != b.next_u64():
+            diffs += 1
+    check.gt_i64(diffs, 28, "distinct seeds diverge")
+
+test "rand zero seed initializes non-zero state":
+    var rng = Rng.from_seed(0u64)
+    check.assert((rng.s0 | rng.s1 | rng.s2 | rng.s3) != 0u64, "zero seed produces non-zero state")
+    v1 := rng.next_u64()
+    v2 := rng.next_u64()
+    check.assert(v1 != v2, "consecutive draws differ")
+
+test "rand from_time yields working generator":
+    var rng = Rng.from_time()
+    check.assert((rng.s0 | rng.s1 | rng.s2 | rng.s3) != 0u64, "from_time state is non-zero")
+    var nonzero: i64 = 0
+    for _ in 0..8:
+        if rng.next_u64() != 0u64:
+            nonzero += 1
+    check.gt_i64(nonzero, 0, "from_time emits non-zero output")
+
+test "rand next_i64 is non-negative":
+    var rng = Rng.from_seed(42u64)
+    for _ in 0..200:
+        v := rng.next_i64()
+        check.ge_i64(v, 0, "next_i64 is non-negative")
+
+test "rand range_u64 respects bounds including bound 1":
+    var rng = Rng.from_seed(999u64)
+    for _ in 0..20:
+        check.eq_u64(rng.range_u64(1u64), 0u64, "range_u64(1) is always 0")
+    var seen_low = false
+    var seen_high = false
+    for _ in 0..500:
+        v := rng.range_u64(17u64)
+        check.assert(v < 17u64, "range_u64 stays below bound")
+        if v == 0u64:
+            seen_low = true
+        if v == 16u64:
+            seen_high = true
+    check.assert(seen_low, "range_u64 reaches lower bound 0")
+    check.assert(seen_high, "range_u64 reaches upper bound 16")
+
+test "rand range_i64 handles negative and positive intervals":
+    var rng = Rng.from_seed(2026u64)
+    for _ in 0..300:
+        v := rng.range_i64(-50, 50)
+        check.ge_i64(v, -50, "range_i64 >= lo")
+        check.lt_i64(v, 50, "range_i64 < hi")
+    for _ in 0..20:
+        check.eq_i64(rng.range_i64(-7, -6), -7, "singleton range_i64 returns lo")
+
+test "rand next_f64 stays in [0.0, 1.0) and chance obeys extremes":
+    var rng = Rng.from_seed(777u64)
+    for _ in 0..256:
+        f := rng.next_f64()
+        check.assert(f >= 0.0 && f < 1.0, "next_f64 in [0.0, 1.0)")
+    for _ in 0..32:
+        check.eq_bool(rng.chance(0.0), false, "chance(0.0) is false")
+        check.eq_bool(rng.chance(-1.5), false, "chance(<0) is false")
+        check.eq_bool(rng.chance(1.0), true, "chance(1.0) is true")
+        check.eq_bool(rng.chance(2.5), true, "chance(>1) is true")
+    var hits: i64 = 0
+    for _ in 0..400:
+        if rng.chance(0.5):
+            hits += 1
+    check.gt_i64(hits, 120, "chance(0.5) hits lower tail")
+    check.lt_i64(hits, 280, "chance(0.5) hits upper tail")
+
+test "rand shuffle produces permutation and handles small lists":
+    var rng = Rng.from_seed(314159u64)
+    var empty = List[i64].new()
+    rng.shuffle(&mut empty)
+    check.eq_i64(empty.len(), 0, "shuffle preserves empty list")
+
+    var single = List[i64].new()
+    single.push(7)
+    rng.shuffle(&mut single)
+    check.eq_i64(single.len(), 1, "shuffle preserves singleton len")
+    check.eq_i64(*single.get(0).unwrap(), 7, "shuffle preserves singleton element")
+
+    var xs = List[i64].new()
+    for i in 0..32:
+        xs.push(i)
+    rng.shuffle(&mut xs)
+    check.eq_i64(xs.len(), 32, "shuffle preserves length")
+    var sum: i64 = 0
+    var moved: i64 = 0
+    for i in 0..32:
+        val := *xs.get(i).unwrap()
+        check.ge_i64(val, 0, "shuffled element >= 0")
+        check.lt_i64(val, 32, "shuffled element < 32")
+        sum += val
+        if val != i:
+            moved += 1
+    check.eq_i64(sum, 496, "shuffle preserves sum of elements")
+    check.gt_i64(moved, 10, "shuffle moves elements")

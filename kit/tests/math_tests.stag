@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit test suite for kit.math (native hardware math intrinsics).
+use kit.check
+use kit.math
+
+test "sqrt_f64 exact powers and squares":
+    check.assert(math.sqrt(0.0) == 0.0, "sqrt(0) == 0")
+    check.assert(math.sqrt(1.0) == 1.0, "sqrt(1) == 1")
+    check.assert(math.sqrt(4.0) == 2.0, "sqrt(4) == 2")
+    check.assert(math.sqrt(9.0) == 3.0, "sqrt(9) == 3")
+    check.assert(math.sqrt(2.25) == 1.5, "sqrt(2.25) == 1.5")
+    check.assert(math.sqrt_f64(144.0) == 12.0, "sqrt_f64(144) == 12")
+    check.assert(math.sqrt_f64(1048576.0) == 1024.0, "sqrt_f64(2^20) == 2^10")
+
+test "sqrt_f64 precision and NaN on negative":
+    s2 := math.sqrt(2.0)
+    check.assert(math.abs_f64(s2 - math.SQRT2) < 1.0000000000000001e-15, "sqrt(2) matches SQRT2")
+    check.assert(math.abs_f64(s2 * s2 - 2.0) < 1.0000000000000001e-15, "sqrt(2)^2 == 2")
+    s3 := math.sqrt(3.0)
+    check.assert(math.abs_f64(s3 * s3 - 3.0) < 1.0000000000000001e-15, "sqrt(3)^2 == 3")
+    neg := math.sqrt(-1.0)
+    check.assert(neg != neg, "sqrt(-1.0) is NaN")
+
+test "sqrt_f32 and fma hardware intrinsics":
+    check.assert(math.sqrt_f32(0.0f32) == 0.0f32, "sqrt_f32(0)")
+    check.assert(math.sqrt_f32(16.0f32) == 4.0f32, "sqrt_f32(16)")
+    check.assert(math.sqrt_f32(6.25f32) == 2.5f32, "sqrt_f32(6.25)")
+    check.assert(math.fma_f64(2.5, 4.0, 1.5) == 11.5, "fma_f64")
+    check.assert(math.fma_f32(2.0f32, 3.0f32, 4.0f32) == 10.0f32, "fma_f32")
+
+test "rounding abs trig and integer helpers":
+    check.assert(math.abs_f64(-7.5) == 7.5, "abs_f64")
+    check.assert(math.abs_f32(-3.25f32) == 3.25f32, "abs_f32")
+    check.assert(math.floor_f64(3.8999999999999999) == 3.0, "floor_f64")
+    check.assert(math.ceil_f64(3.1000000000000001) == 4.0, "ceil_f64")
+    check.assert(math.round_f64(3.6000000000000001) == 4.0, "round_f64")
+    check.assert(math.trunc_f64(-3.8999999999999999) == -3.0, "trunc_f64")
+    check.assert(math.abs_f64(math.sin_f64(0.0)) < 9.9999999999999998e-13, "sin(0)")
+    check.assert(math.abs_f64(math.cos_f64(0.0) - 1.0) < 9.9999999999999998e-13, "cos(0)")
+    check.assert(math.abs_f64(math.exp_f64(0.0) - 1.0) < 9.9999999999999998e-13, "exp(0)")
+    check.assert(math.abs_f64(math.ln_f64(math.E) - 1.0) < 9.9999999999999998e-13, "ln(E)")
+    check.assert(math.abs_f64(math.pow_f64(2.0, 10.0) - 1024.0) < 9.9999999999999998e-13, "pow(2, 10)")
+    check.eq_i64(math.gcd_i64(48, 18), 6, "gcd")
+    check.eq_i64(math.lcm_i64(12, 18), 36, "lcm")
+    check.eq_i64(math.pow_i64(3, 5), 243, "pow_i64")

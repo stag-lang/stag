@@ -1,0 +1,44 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0x8f3c4dc56146d7ed
+extern record CSmall:
+    a: i32
+    b: f32
+extern record CMix16:
+    a: i64
+    b: f64
+extern record CBig:
+    x: i64
+    y: i64
+    z: i64
+    w: f64
+extern "C" func ext_small(s: CSmall) -> CSmall
+extern "C" func ext_big(b: CBig, n: i32) -> CBig
+extern "C" func stag_c_small(s: CSmall) -> CSmall = s
+extern "C" func stag_c_mix16(m: CMix16, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: f64, h: f64) -> CMix16 = m
+extern "C" func stag_c_big(b: CBig) -> CBig = b
+func use_cabi(flag: bool) -> i64:
+    s := stag_c_small(CSmall { a: 1i32, b: 2.0f32 })
+    m := stag_c_mix16(CMix16 { a: 7, b: 1.5 }, 1, 2, 3, 4, 5, 6, 1.0, 2.0)
+    b := stag_c_big(CBig { x: 1, y: 2, z: 3, w: 4.0 })
+    if flag:
+        _ := ext_small(s)
+        _ := ext_big(b, 3i32)
+        _ := ext_small(s)
+        _ := ext_big(b, 3i32)
+    return (s.a as i64) + m.a + b.x
+    end
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    tup := (acc, (acc + 1, true))
+    (t0, (t1, t2)) := tup
+    acc += if t2 then (t0 + t1 + tup.1.0) else (do { tmp := t0 ^ 3; tmp })
+    acc = acc |> pipe_inc |> cfg_calc(5)
+    lv := @blk: loop:
+        break @blk (acc & 15) + 1
+    end
+    acc += lv
+    return (acc & 127) as i32;
+    return (acc & 127) as i32;
+end

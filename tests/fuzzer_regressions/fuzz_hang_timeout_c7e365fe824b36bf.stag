@@ -1,0 +1,119 @@
+// auto-exported fuzzer regression | kind=HANG_TIMEOUT | engine=MOpt-Adaptive + RedQueen | sig=0xc7e365fe824b36bf
+use kit.outcome
+use kit.text (Text)
+const CT_BASE: i64 = 5
+const CT_FLAG: bool = true
+const func ct_for(n: i64) -> i64:
+    var acc: i64 = 0
+    for i in 0..n:
+        if i == 3:
+            continue
+        acc += i * 3 - (i % 2)
+    end
+    return acc
+end
+const CT_RES: i64 = ct_for(CT_BASE)
+extern union CUnion:
+    as_i64: i64
+    as_f64: f64
+    as_u8: [8]u8
+end
+extern "C" func ext_union(u: CUnion) -> i64
+extern "C" func stag_c_union(u: CUnion) -> CUnion = u
+func use_cunion(u: CUnion, flag: bool) -> i64:
+    u2 := stag_c_union(u)
+    if flag:
+        return ext_union(u2)
+    return 0
+end
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+    end
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@inline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+trait Metric:
+    type Out
+    func score(in self) -> Self.Out
+end
+attach Vec2 : Metric:
+    type Out = i64
+    func score(in self) -> i64 = self.x + self.y
+end
+func eval_metric[T: Metric](v: T) -> T.Out = v.score()
+record Guard:
+    id: i64
+end
+attach Guard : Drop:
+    func drop(mut self):
+        self.id = 0
+    end
+end
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+end
+@cold
+func k_math(dst: []mut f64, src: []f64):
+    @novectorize
+    for i in 0..dst.len:
+        dst[i] = src[i] * 2.5 + 1.0
+    end
+end
+func main() -> i32:
+    var acc: i64 = CT_RES
+    defer acc += 1
+    g := Guard { id: acc }
+    acc += g.id
+    acc += eval_metric(Vec2 { x: acc, y: 3 })
+    m := Msg.Pair { a: acc, b: 7 }
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    end
+    res := outcome.Outcome[i64, i32].Ok(acc)
+    acc += match res:
+        case outcome.Outcome.Ok(v): v
+        case outcome.Outcome.Err(_e): 0
+    end
+    zone z:
+        arr := z.alloc[i64](16)
+        for i in 0..16:
+            arr[i] = i + acc
+        end
+        acc += arr[3]
+        s := f"v={arr[0]}"
+        if s == "v=0":
+            acc += 1
+    end
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    acc += match:
+        case acc > 10: 1
+        case acc < 0: -1
+        else: 0
+    end
+    return (acc & 127) as i32
+end

@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag 0.1.0 Showcase: Intelligent Automatic Compiler Parallelization
+//
+// Try compiling & inspecting formal proofs:
+//   stagc --par=auto --emit=par examples/auto_parallel.stag
+//   stagc -O2 --par=off  examples/auto_parallel.stag -o seq.exe
+//   stagc -O2 --par=auto examples/auto_parallel.stag -o par_auto.exe
+//   stagc -O2 --par=force --threads=4 examples/auto_parallel.stag -o par_force.exe
+//   stagc -O2 --par=autotune examples/auto_parallel.stag -o par_tune.exe
+//   STAG_PAR_STATS=1 ./par_tune.exe
+use kit.io (Console)
+
+record Particle:
+    x: i64
+    y: i64
+    vx: i64
+    vy: i64
+
+func step_particle(p: *mut Particle, dt: i64):
+    p.x += p.vx * dt
+    p.y += p.vy * dt
+
+func mix_work(seed: i64) -> i64:
+    var x: i64 = (seed % 1000000007 + 1000000007) % 1000000007
+    for r in 0..80:
+        x = (x * 48271 + r * 97 + 13) % 2147483647
+        x = x ^ x >> 7
+    x
+
+// 1. Uniform Bernstein-proved Independent map (static contiguous chunking + LLVM SIMD)
+func heavy_map(dst: []mut i64, src: []i64):
+    for i in 0..dst.len:
+        dst[i] = mix_work(src[i] + i)
+
+// 2. Exact two's-complement integer multi-reduction (`+=`, `^=`, `|=`, `min`, `max`)
+func heavy_reduce(data: []i64) -> i64:
+    var sum: i64 = 0
+    var xacc: i64 = 0
+    var oacc: i64 = 0
+    var lo: i64 = 2147483647
+    var hi: i64 = -2147483647
+    for i in 0..data.len:
+        v := mix_work(data[i])
+        sum += v & 1023
+        xacc ^= v
+        oacc |= v & 255
+        if v < lo:
+            lo = v
+        hi = if v > hi then v else hi
+    (sum ^ xacc) + oacc + (hi - lo)
+
+// 3. Irregular Prime Counting (inner `break` + skewed cost -> automatic Guided Dynamic Work-Stealing!)
+func count_primes(limit: i64) -> i64:
+    var total: i64 = 0
+    var largest: i64 = 0
+    for n in 2..limit:
+        var is_p = true
+        var d: i64 = 2
+        while d * d <= n:
+            if n % d == 0:
+                is_p = false
+                break
+            d += 1
+        if is_p:
+            total += 1
+            if n > largest:
+                largest = n
+    total * 1000000 + largest
+
+// 4. Array-of-Structs (`for p in &mut` + pure helper `&mut ps[i]`) & 2D Row-Major Matrix
+func simulate_particles(var ps: []mut Particle) -> i64:
+    for p in &mut ps:
+        p.x += p.vx
+    for i in 0..ps.len:
+        step_particle(&mut ps[i], 2)
+    var checksum: i64 = 0
+    for i in 0..ps.len:
+        checksum += ps[i].x + ps[i].y
+    checksum
+
+func transform_2d(grid: []mut i64, rows: i64, cols: i64):
+    for i in 0..rows:
+        for j in 0..cols:
+            grid[i * cols + j] = (i + 1) * 31 + j * 7
+
+// 5. Thread-private lexical `zone` inside an automatically parallelized loop (zero lock contention!)
+func zone_per_iter(out: []mut i64, n: i64):
+    for i in 0..n:
+        out[i] = zone scratch:
+            buf := scratch.alloc[i64](8)
+            var local_sum: i64 = 0
+            for k in 0..8:
+                buf[k] = (i + k) * 3 + 1
+                local_sum += buf[k]
+            local_sum
+
+// 6. Tiny trivial loop: proved Independent, but statically kept sequential by --par=auto cost model!
+func tiny_loop(dst: []mut i64):
+    for i in 0..16:
+        dst[i] = i * 2 + 1
+
+// 7. Loop-carried dependency & IEEE-754 float sum: mathematically kept Sequential!
+func prefix_scan(s: []mut i64):
+    for i in 1..s.len:
+        s[i] = s[i] + s[i - 1]
+
+func exact_float_sum(n: i64) -> f64:
+    var total: f64 = 0.0
+    for i in 0..n:
+        total += i as f64 * 0.25
+    total
+
+func main() -> i32:
+    n: i64 := 200000
+    var red: i64 = 0
+    var z10: i64 = 0
+    var psum: i64 = 0
+    var g_last: i64 = 0
+    zone arena:
+        src := arena.alloc[i64](n)
+        dst := arena.alloc[i64](n)
+        zout := arena.alloc[i64](4096)
+        ps := arena.alloc[Particle](16384)
+        grid := arena.alloc[i64](256 * 256)
+        for i in 0..n:
+            src[i] = i * 7 + 3
+        for _round in 0..3:
+            heavy_map(dst, src)
+            red ^= heavy_reduce(dst)
+        for i in 0..16384:
+            ps[i] = Particle { x: i, y: i * 2, vx: (i & 7) + 1, vy: (i & 3) + 1 }
+        psum = simulate_particles(ps)
+        transform_2d(grid, 256, 256)
+        g_last = grid[256 * 256 - 1]
+        zone_per_iter(zout, 4096)
+        z10 = zout[10]
+    primes := count_primes(250000)
+    var tiny: [16]i64 = [0; 16]
+    tiny_loop(tiny[..])
+    prefix_scan(tiny[..])
+    fsum := exact_float_sum(100)
+    m1 := f"heavy_reduce = {red}"
+    m2 := f"primes_pack  = {primes}"
+    m3 := f"particles    = {psum}"
+    m4 := f"grid_last    = {g_last}"
+    m5 := f"zone_out[10] = {z10}"
+    m6 := f"prefix_last  = {tiny[15]}"
+    m7 := f"float_sum    = {fsum}"
+    Console.println(m1.as_str())
+    Console.println(m2.as_str())
+    Console.println(m3.as_str())
+    Console.println(m4.as_str())
+    Console.println(m5.as_str())
+    Console.println(m6.as_str())
+    Console.println(m7.as_str())
+    // primes < 250000 = 22044, largest = 249989 -> 22044249989
+    if tiny[15] == 256 && z10 == 332 && primes == 22044249989 && fsum == 1237.5:
+        0i32
+    else:
+        1i32

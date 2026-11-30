@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit: fast 64-bit hashing (`Hasher`, `Hash`) and primitive `Eq` impls.
+pub record Hasher:
+    state: u64
+
+attach Hasher:
+    pub func new() -> Hasher:
+        Hasher { state: 14695981039346656037u64 }
+
+    pub func write_u8(mut self, b: u8):
+        s := self.state ^ b as u64
+        lo := (s & 4294967295u64) * 2654435761u64
+        hi := (s >> 32u64) * 2246822519u64
+        self.state = lo ^ (hi << 13u64 | hi >> 51u64) ^ s << 7u64
+
+    pub func write_u64(mut self, v: u64):
+        x := v ^ 11400714819323198485u64
+        m1 := (x & 4294967295u64) * 3266489917u64
+        m2 := (x >> 32u64) * 374761393u64
+        mixed := m1 ^ (m2 << 17u64 | m2 >> 47u64)
+        self.state = self.state ^ mixed ^ (self.state << 13u64 | self.state >> 51u64)
+
+    pub func write_i64(mut self, v: i64):
+        self.write_u64(v as u64)
+
+    pub func write_bytes(mut self, ptr: *u8, len: i64):
+        var i: i64 = 0
+        while i + 8 <= len:
+            var word: u64 = 0u64
+            mem_copy(&mut word as *mut u8, ptr_offset(ptr, i), 8)
+            self.write_u64(word)
+            i += 8
+        while i < len:
+            self.write_u8(*ptr_offset(ptr, i))
+            i += 1
+
+    pub func write_str(mut self, s: str):
+        self.write_i64(s.len)
+        self.write_bytes(s.ptr, s.len)
+
+    pub func finish(in self) -> u64:
+        var z = self.state
+        z = z ^ z >> 33u64
+        z = z ^ z << 17u64
+        z = z ^ z >> 29u64
+        z
+
+pub trait Hash:
+    pub func hash(in self, h: *mut Hasher)
+
+pub func hash_of[T: Hash](v: *T) -> u64:
+    var h = Hasher.new()
+    v.hash(&mut h)
+    h.finish()
+
+// Built-in `Eq` and `Hash` implementations for primitive key types.
+attach i8 : Eq:
+    func eq(in self, o: *i8) -> bool = *self == *o
+
+attach i16 : Eq:
+    func eq(in self, o: *i16) -> bool = *self == *o
+
+attach i32 : Eq:
+    func eq(in self, o: *i32) -> bool = *self == *o
+
+attach i64 : Eq:
+    func eq(in self, o: *i64) -> bool = *self == *o
+
+attach u8 : Eq:
+    func eq(in self, o: *u8) -> bool = *self == *o
+
+attach u16 : Eq:
+    func eq(in self, o: *u16) -> bool = *self == *o
+
+attach u32 : Eq:
+    func eq(in self, o: *u32) -> bool = *self == *o
+
+attach u64 : Eq:
+    func eq(in self, o: *u64) -> bool = *self == *o
+
+attach bool : Eq:
+    func eq(in self, o: *bool) -> bool = *self == *o
+
+attach str : Eq:
+    func eq(in self, o: *str) -> bool = *self == *o
+
+attach i8 : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_i64(*self as i64)
+
+attach i16 : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_i64(*self as i64)
+
+attach i32 : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_i64(*self as i64)
+
+attach i64 : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_i64(*self)
+
+attach u8 : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_u64(*self as u64)
+
+attach u16 : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_u64(*self as u64)
+
+attach u32 : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_u64(*self as u64)
+
+attach u64 : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_u64(*self)
+
+attach bool : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_u8(if *self then 1u8 else 0u8)
+
+attach str : Hash:
+    func hash(in self, h: *mut Hasher):
+        h.write_str(*self)

@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native test suite for kit.mem.
+use kit.check
+use kit.mem
+
+record Pair16:
+    a: i64
+    b: i64
+
+test "size_of and align_of primitives and records":
+    check.eq_i64(mem.size_of[u8](), 1, "sizeof u8")
+    check.eq_i64(mem.size_of[i32](), 4, "sizeof i32")
+    check.eq_i64(mem.size_of[i64](), 8, "sizeof i64")
+    check.eq_i64(mem.align_of[i64](), 8, "alignof i64")
+    check.eq_i64(mem.size_of[Pair16](), 16, "sizeof Pair16")
+    check.eq_i64(mem.align_of[Pair16](), 8, "alignof Pair16")
+
+test "swap, replace, zero_bytes, bytes_eq, and bytes_cmp":
+    var a: i64 = 10
+    var b: i64 = 20
+    mem.swap(&mut a, &mut b)
+    check.eq_i64(a, 20, "swap a")
+    check.eq_i64(b, 10, "swap b")
+
+    prev := mem.replace(&mut a, 77)
+    check.eq_i64(prev, 20, "replace returns old value")
+    check.eq_i64(a, 77, "replace writes new value")
+
+    var buf1: [4]u8 = [1u8, 2u8, 3u8, 4u8]
+    var buf2: [4]u8 = [1u8, 2u8, 3u8, 4u8]
+    var buf3: [4]u8 = [1u8, 2u8, 5u8, 4u8]
+
+    check.eq_bool(mem.bytes_eq(&buf1[0], &buf2[0], 4), true, "equal buffers")
+    check.eq_bool(mem.bytes_eq(&buf1[0], &buf3[0], 4), false, "unequal buffers")
+    check.eq_i32(mem.bytes_cmp(&buf1[0], &buf2[0], 4), 0i32, "cmp equal == 0")
+    check.lt_i64(mem.bytes_cmp(&buf1[0], &buf3[0], 4) as i64, 0, "cmp less < 0")
+    check.gt_i64(mem.bytes_cmp(&buf3[0], &buf1[0], 4) as i64, 0, "cmp greater > 0")
+
+    mem.zero_bytes(&mut buf1[0], 4)
+    check.eq_i64((buf1[0] + buf1[1] + buf1[2] + buf1[3]) as i64, 0, "zero_bytes clears buffer")

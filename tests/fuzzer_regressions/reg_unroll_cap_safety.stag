@@ -1,0 +1,6 @@
+# fuzzer regression: large @unroll factor must not hang LLVM loop unroller
+func main() -> i32:
+    var acc: i64 = 0
+    @unroll(999999) for i in 0..4:
+        acc += i
+    return acc as i32

@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit: Deterministic pseudo-random number generation (Xoshiro256** + SplitMix64).
+// All 64-bit mixing operations are overflow-free under checked Stag arithmetic.
+use kit.list (List)
+use kit.mem
+use kit.time
+
+func wrap_add_u64(a: u64, b: u64) -> u64:
+    mask := 4294967295u64
+    lo := (a & mask) + (b & mask)
+    carry := lo >> 32u64
+    hi := (a >> 32u64) + (b >> 32u64) + carry & mask
+    hi << 32u64 | lo & mask
+
+func wrap_sub_u64(a: u64, b: u64) -> u64 = wrap_add_u64(a, wrap_add_u64(~b, 1u64))
+
+func wrap_mul_u64(a: u64, b: u64) -> u64:
+    mask := 4294967295u64
+    a_lo := a & mask
+    a_hi := a >> 32u64
+    b_lo := b & mask
+    b_hi := b >> 32u64
+    p0 := a_lo * b_lo
+    p1 := a_lo * b_hi & mask
+    p2 := a_hi * b_lo & mask
+    hi := (p0 >> 32u64) + p1 + p2 & mask
+    hi << 32u64 | p0 & mask
+
+func rotl_u64(x: u64, k: u64) -> u64 = x << k | x >> 64u64 - k
+
+func splitmix64_step(state: *mut u64) -> u64:
+    *state = wrap_add_u64(*state, 11400714819323198485u64)
+    var z = *state
+    z = wrap_mul_u64(z ^ z >> 30u64, 13787848793156543929u64)
+    z = wrap_mul_u64(z ^ z >> 27u64, 10723151780598845931u64)
+    z ^ z >> 31u64
+
+pub record Rng:
+    s0: u64
+    s1: u64
+    s2: u64
+    s3: u64
+
+attach Rng:
+    pub func from_seed(seed: u64) -> Rng:
+        var sm = seed
+        s0 := splitmix64_step(&mut sm)
+        s1 := splitmix64_step(&mut sm)
+        s2 := splitmix64_step(&mut sm)
+        s3 := splitmix64_step(&mut sm)
+        if s0 | s1 | s2 | s3 == 0u64:
+            return Rng { s0: 11400714819323198485u64, s1: 1u64, s2: 2u64, s3: 3u64 }
+        Rng { s0: s0, s1: s1, s2: s2, s3: s3 }
+
+    pub func from_time() -> Rng:
+        ts := time.unix_seconds() as u64
+        marker := 2611923443488327891u64
+        mix := ts ^ &marker as u64
+        Rng.from_seed(mix)
+
+    pub func next_u64(mut self) -> u64:
+        result := wrap_mul_u64(rotl_u64(wrap_mul_u64(self.s1, 5u64), 7u64), 9u64)
+        t := self.s1 << 17u64
+        self.s2 = self.s2 ^ self.s0
+        self.s3 = self.s3 ^ self.s1
+        self.s1 = self.s1 ^ self.s2
+        self.s0 = self.s0 ^ self.s3
+        self.s2 = self.s2 ^ t
+        self.s3 = rotl_u64(self.s3, 45u64)
+        result
+
+    pub func next_i64(mut self) -> i64 = (self.next_u64() & 9223372036854775807u64) as i64
+
+    pub func range_u64(mut self, bound: u64) -> u64:
+        if bound == 0u64:
+            trap()
+        if bound == 1u64:
+            return 0u64
+        max_u64 := 18446744073709551615u64
+        rem := wrap_add_u64(max_u64 - bound, 1u64) % bound
+        loop:
+            v := self.next_u64()
+            if v >= rem:
+                return v % bound
+
+    pub func range_i64(mut self, lo: i64, hi: i64) -> i64:
+        if hi <= lo:
+            trap()
+        span := wrap_sub_u64(hi as u64, lo as u64)
+        off := self.range_u64(span)
+        wrap_add_u64(lo as u64, off) as i64
+
+    pub func next_f64(mut self) -> f64:
+        mantissa := (self.next_u64() >> 11u64) as f64
+        mantissa * (1.0 / 9007199254740992.0)
+
+    pub func chance(mut self, probability: f64) -> bool:
+        if probability <= 0.0:
+            return false
+        if probability >= 1.0:
+            return true
+        self.next_f64() < probability
+
+    pub func shuffle[T](mut self, xs: *mut List[T]):
+        n := xs.len()
+        if n <= 1:
+            return
+        var i = n - 1
+        while i > 0:
+            j := self.range_u64((i + 1) as u64) as i64
+            if i != j:
+                slice := xs.as_mut_slice()
+                mem.swap(&mut slice[i], &mut slice[j])
+            i -= 1

@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Demonstrates kit.json, kit.rand, kit.check, and built-in `test "..." { ... }` blocks.
+// Run normally:  stagc examples/json_and_tests.stag -O2 -o json_demo && ./json_demo   (exit 42)
+// Run tests:     stagc --test examples/json_and_tests.stag
+use kit.check
+use kit.io (Console)
+use kit.json
+use kit.list (List)
+use kit.maybe (Maybe)
+use kit.outcome (Outcome)
+use kit.rand (Rng)
+use kit.text (Text)
+
+func parse_answer(raw: str) -> Outcome[i64, Text]:
+    doc := json.parse(raw)?
+    match doc.get_key("answer"):
+        case Maybe.Some(node):
+            match node.as_i64():
+                case Maybe.Some(n): Outcome.Ok(n)
+                case Maybe.None: Outcome.Err(Text.from_str("answer is not a number"))
+        case Maybe.None: Outcome.Err(Text.from_str("missing 'answer' key"))
+
+test "json parse and round-trip":
+    raw := "{\"name\":\"Stag\\nLang\",\"ok\":true,\"items\":[1,2.5,null,false],\"answer\":42}"
+    doc := match json.parse(raw):
+        case Outcome.Ok(j): j
+        case Outcome.Err(e): check.fail(e.as_str())
+    match doc.get_key("name"):
+        case Maybe.Some(n):
+            match n.as_str():
+                case Maybe.Some(s): check.eq_str(s, "Stag\nLang", "escaped string")
+                case Maybe.None: check.fail("expected string for name")
+        case Maybe.None: check.fail("missing name")
+    match doc.get_key("ok"):
+        case Maybe.Some(n):
+            match n.as_bool():
+                case Maybe.Some(b): check.eq_bool(b, true, "ok flag")
+                case Maybe.None: check.fail("expected bool for ok")
+        case Maybe.None: check.fail("missing ok")
+    match doc.get_key("items"):
+        case Maybe.Some(arr):
+            check.eq_i64(arr.len(), 4, "items len")
+            match arr.get_index(1):
+                case Maybe.Some(elem):
+                    match elem.as_num():
+                        case Maybe.Some(v): check.near_f64(v, 2.5, 0.0001, "items[1]")
+                        case Maybe.None: check.fail("expected number")
+                case Maybe.None: check.fail("missing items[1]")
+            match arr.get_index(2):
+                case Maybe.Some(elem): check.ok(elem.is_null())
+                case Maybe.None: check.fail("missing items[2]")
+        case Maybe.None: check.fail("missing items")
+    serialized := doc.stringify()
+    reparsed := match json.parse(serialized.as_str()):
+        case Outcome.Ok(j): j
+        case Outcome.Err(e): check.fail(e.as_str())
+    match reparsed.get_key("answer"):
+        case Maybe.Some(n):
+            match n.as_i64():
+                case Maybe.Some(v): check.eq_i64(v, 42, "round-trip answer")
+                case Maybe.None: check.fail("expected i64 after round-trip")
+        case Maybe.None: check.fail("missing answer after round-trip")
+
+test "json rejects malformed inputs":
+    check.ok(json.parse("").is_err())
+    check.ok(json.parse("[1, 2,]").is_err())
+    check.ok(json.parse("{\"a\": 1,}").is_err())
+    check.ok(json.parse("01").is_err())
+    check.ok(json.parse("123 trailing").is_err())
+    check.ok(json.parse("\"unterminated").is_err())
+
+test "rand determinism, range bounds, and shuffle":
+    var r1 = Rng.from_seed(123456789u64)
+    var r2 = Rng.from_seed(123456789u64)
+    var i = 0
+    while i < 16:
+        check.eq_u64(r1.next_u64(), r2.next_u64(), "deterministic sequence")
+        i += 1
+    var j = 0
+    while j < 64:
+        v := r1.range_i64(-10, 10)
+        check.ge_i64(v, -10, "range_i64 lower")
+        check.lt_i64(v, 10, "range_i64 upper")
+        f := r1.next_f64()
+        check.assert(f >= 0.0 && f < 1.0, "next_f64 within [0, 1)")
+        j += 1
+    var xs = List[i64].new()
+    for n in 0..8:
+        xs.push(n)
+    r1.shuffle(&mut xs)
+    check.eq_i64(xs.len(), 8, "shuffled len")
+    var sum = 0
+    for v in xs.as_slice():
+        sum += v
+    check.eq_i64(sum, 28, "shuffled sum preserved")
+
+func main() -> i32:
+    sample := "{\"project\":\"stag\",\"answer\":42}"
+    match parse_answer(sample):
+        case Outcome.Ok(ans):
+            var rng = Rng.from_seed(42u64)
+            roll := rng.range_i64(1, 100)
+            line := f"parsed answer={ans}, sample roll={roll}"
+            Console.println(line.as_str())
+            ans as i32
+        case Outcome.Err(e):
+            Console.println(e.as_str())
+            1i32

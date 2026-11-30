@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Real C <-> Stag interoperability example:
+//   clang -O2 -c examples/c_ffi_interop/c_helper.c -o c_helper.o
+//   stagc examples/c_ffi_interop/main.stag c_helper.o -O2 -o c_ffi_interop
+extern record CounterCtx
+
+extern record Vec2C:
+    x: f32
+    y: f32
+
+extern record ItemC:
+    id: i64
+    weight: f64
+    flags: i64
+
+extern var g_ffi_scale: i64
+
+extern func c_add_vec2(a: Vec2C, b: Vec2C) -> Vec2C
+extern func c_transform_item(it: ItemC, cb: extern func(ItemC) -> ItemC) -> ItemC
+extern func c_counter_create(initial: i64) -> *mut CounterCtx
+extern func c_counter_push(c: *mut CounterCtx, v: i64)
+extern func c_counter_result(c: *CounterCtx) -> i64
+extern func c_counter_destroy(c: *mut CounterCtx)
+extern func qsort(base: *mut u8, n: u64, size: u64, cmp: extern func(*u8, *u8) -> i32)
+extern func printf(fmt: *u8, ...) -> i32
+extern func bump_item(it: ItemC) -> ItemC:
+    ItemC { id: it.id + 1, weight: it.weight * 2.0, flags: it.flags | 1 }
+extern func cmp_i64(a: *u8, b: *u8) -> i32:
+    va := *(a as *i64)
+    vb := *(b as *i64)
+    if va < vb:
+        -1i32
+    elif va > vb:
+        1i32
+    else:
+        0i32
+
+func main() -> i32:
+    v := c_add_vec2(Vec2C { x: 1.5, y: 2.0 }, Vec2C { x: 2.5, y: 3.5 })
+    g_ffi_scale = 5
+    item := c_transform_item(ItemC { id: 4, weight: 2.0, flags: 2 }, bump_item)
+    var arr: [5]i64 = [9, 1, 7, 3, 5]
+    qsort(&mut arr[0] as *mut u8, arr.len as u64, sizeof(i64) as u64, cmp_i64)
+    ctx := c_counter_create(10)
+    if ctx == null:
+        return 1
+    defer c_counter_destroy(ctx)
+    c_counter_push(ctx, arr[0])
+    c_counter_push(ctx, arr[4])
+    total := c_counter_result(ctx as *CounterCtx)
+    _ := printf("vec=(%.1f,%.1f) item=(%lld,%.1f,%lld) sorted=[%lld..%lld] total=%lld sizeof(ItemC)=%lld\n".ptr, v.x, v.y, item.id, item.weight, item.flags, arr[0], arr[4], total, sizeof(ItemC))
+    0

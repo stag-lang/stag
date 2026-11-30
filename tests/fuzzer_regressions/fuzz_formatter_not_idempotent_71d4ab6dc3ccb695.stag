@@ -1,0 +1,83 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0x71d4ab6dc3ccb695
+const CT_BASE: i64 = 8;
+const CT_FLAG: bool = true;
+const func ct_bits(a: u64, b: u64) -> u64:
+    var x = (a << 2u64) ^ (b >> 1u64)
+    x = (x | 3u64) & 0xFFu64
+    return x
+const CT_RES: i64 = ct_bits(17u64, 9u64) as i64
+record Vec2:
+    x: i64
+    y: i64
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y;
+    end
+    res := outcome.Outcome[i64, i32].Ok(acc)
+    @novectorize
+    for p in &mut dst:
+        *p = *p * 2 + bias[0]
+    end
+end
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+func main() -> i32:
+    var acc: i64 = 2
+    defer acc += 1
+    m := Msg.Pair { a: acc, b: 7 }
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    end
+    zone z:
+        arr := z.alloc[i64](16)
+    end
+    res := outcome.Outcome[i64, i32].Ok(acc)
+    @novectorize
+    for p in &mut dst:
+        *p = *p * 2 + bias[0]
+    end
+end
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+func main() -> i32:
+    var acc: i64 = 2
+    defer acc += 1
+    m := Msg.Pair { a: acc, b: 7 }
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    end
+    zone z:
+        arr := z.alloc[i64](16)
+        for i in 0..16:
+            arr[i] = i + acc
+        end
+        acc += arr[3]
+    end
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    tup := (acc, (acc + 1, true))
+    (t0, (t1, t2)) := tup
+    acc += if t2 then (t0 + t1 + tup.1.0) else (do { tmp := t0 ^ 3; tmp })
+    acc = acc |> pipe_inc |> cf^_calc(5)
+    lv := @blk: loop:
+        break @blk (acc & 15) + 1
+    end
+    acc += lv
+    acc += match:
+        case acc > 10: 1
+        case acc < 0: -1
+        else: 0
+    end
+    @outer: for i in 0..4:
+        for j in 0..4:
+            if i + j > 4:
+                break @outer
+            acc += j
+        end
+    end
+    return (acc & 127) as i32
+end

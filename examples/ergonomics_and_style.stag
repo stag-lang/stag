@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag 0.1.0 Showcase: Tuples, Named & Default Args, Safe Lossless Widening,
+// Non-Breaking `*v` Pattern Deref, Borrowed `in z: zone` Parameters, and Tri-Style Blocks.
+use kit.io (Console)
+use kit.maybe (Maybe)
+
+record Plotter:
+    origin_x: i64
+    origin_y: i64
+
+    pub func project(in self, x: i64, y: i64 = 10, scale: i64 = 2) -> (i64, (i64, i64)):
+        px := self.origin_x + x * scale
+        py := self.origin_y + y * scale
+        (px + py, (px, py))
+
+func widen_sum(a: i8, b: u8, c: i32, delta: f32) -> (i64, f64):
+    total: i64 := c + a + b
+    shifted: f64 := delta + 0.5f64
+    (total, shifted)
+
+func fill_scratch(z: zone, count: i64, step: i64 = 3) -> []mut i64:
+    buf := z.alloc[i64](count)
+    for i in 0..count:
+        buf[i] = (i + 1) * step
+    buf
+
+func main() -> i32:
+    plotter := Plotter { origin_x: 2, origin_y: 4 }
+    coords := plotter.project(scale=3, x=5)
+    (manhattan, (px, py)) := coords
+    Console.println(f"project: sum={manhattan} px={px} py={py} nested={coords.1.0}".as_str())
+    (w_int, w_flt) := widen_sum(10i8, 20u8, 30i32, 1.5f32)
+    Console.println(f"widening: int={w_int} flt={w_flt as i64}".as_str())
+    opt := Maybe.Some(manhattan)
+    p_opt := &opt
+    unpacked := match p_opt:
+        case Maybe.Some(*v): v
+        case Maybe.None: 0
+    Console.println(f"pattern_deref: {unpacked}".as_str())
+    zone_total := zone scratch:
+        vals := fill_scratch(scratch, count=4, step=5)
+        vals[0] + vals[1] + vals[2] + vals[3]
+    Console.println(f"borrowed_zone: {zone_total}".as_str())
+    0i32

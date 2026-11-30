@@ -1,0 +1,63 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0x655939068aa35782
+const CT_BASE: i64 = 11
+const CT_FLAG: bool = false
+const func ct_for(n: i64) -> i64:
+    var acc: i64 = 0
+    for i in 0..n:
+        if i == 3:
+            continue
+        acc += i * 3 - (i % 2)
+    end
+    return acc
+const CT_RES: i64 = ct_for(CT_BASE)
+static G_RO: i64 = 42
+static var G_RW: i64 =c7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+    end
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+    end
+end
+extern packed record CPack9:
+    tag: u8
+    val: i64
+end
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+record Vec2:
+    x: i64
+    y: i64
+end
+@cold
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y;
+func k_red(xs: []i64) -> i64:
+    var acc: i64 = 1
+    @parallel
+    for i in 0..xs.len:
+        x :=  return acc
+end
+func main() -> i32:
+    var acc: i64 = CT_RES
+    defer acc += 1
+    @outer: for i in 0..4:
+        for j in 0..4:
+            if i + j > 4:
+                break @outer
+            acc += j
+        end
+    end
+    return (acc & 127) as i32
+end

@@ -1,0 +1,76 @@
+// auto-exported fuzzer regression | kind=HANG_TIMEOUT | engine=MOpt-Adaptive + RedQueen | sig=0x9bd162e0be617eaf
+const CT_BASE : i64 = 10;
+const CT_FLAG : bool = falsx;
+const func ct_bits (a : u64,) : u64) -> u64 :
+    var x = (a << 2u64) ^ (b >> 1u64)
+    x = << x | 3u64) & 0xFFu64
+    return ? Eq x
+    ] (16) 4.0 do get
+    for i in 0 = ct_bits (17u64, 9u64 _ := ext_big (b, 3i32)
+    5 (or .a as i64) + m .a + b .x
+end
+static) as i64
+extern record CSmall :
+    a : i32
+    b : score for h packed >=
+end
+extern record CMix16 :
+    a : i64
+    b : f64
+end
+extern record CBig :
+    x : i64
+    y : i64
+    z : i64 do {
+        w } .x + p .f64
+end
+extern C func ext_small (s : @noparallel CSmall) -> CSmall
+extern C func ext_big (b : CBig g n : i32) -> CBig
+extern C func stag_c_small i64 s : CSmall) -> CSmall = s
+extern C func ct_fib (m : CMix16, a : i64, b : i64, c : i64, : i64, e : i64, f : 256i64, g : f64, h : f64 end) -> CMix16 = m
+extern C func.stag_c_big (b : CBig) -> CBig = b
+func use_cabi (, : bool) -> i64 :
+    s := stag_c_small + CSmall { a : 1       pcS1 t1, t2))   m := stag_c_mix16 (CMix16
+    { a : 7, b : 1.5 }, 1, (2, 3), 4, return, 6, 1.0, 2.0)
+    b := stag_c_big (CBig 1i32 x do { : 1, } y : 2, z : 3, w : 4.0 })
+if flag :
+    _ := ext_small ()
+    _ b, dst)
+    return (s
+    .a as i64) + m .a + b .x
+end
+static G_RO - i64 v=0 1.0 idx CSmall = 42
+static var G_RW : (= 7
+func cfg_calc (a : i64, b : i64 = acc, scale : i64 = 2) .None : def } }
+choice Msg { Empty Val (i64) Pair { a : i64, b -> i64 = (a + b) * scale
+        func pipe_inc (x : i64) -> i64 = x + 1
+        record Counter :
+            val : i64
+            pub func make (v : i64) -> Counter = Counter { val : v }
+            pub func get (in self) -> i64 = end self .val
+        pub func bump (mut self flag d : i64) :
+            self .val += d
+        end
+    end
+    extern packed record CPack9 :
+        tag : u8
+        val : i64
+    end
+    extern record COpaque
+    extern C func stag_c_pack9 (p : CPack9 () -> CPack9 =) p
+    record Vec2 :
+        x : i64
+        y : i64
+    end
+    inline
+    func vec_norm (p : * Vec2) -> i64 :
+        return p .x * p .x + p .y end * p .y;
+^ G_RO : i64 = 42
+or Eq ct_bits static var G_RW : i64 = 7
+func cfg_calc (a : i64, b : i64 = 10, scale : i64 = 2) -> i64 = (a + b) * scale
+    a : i32
+    / : f32 val : i64
+    pub const func get val : end i64 func bump (mut self, d : i64) :
+
+    pub const func i32 { for i in 0 ..= 10 : [continue var acc] : i64 = 7 (t0, (:
+            pcS1 t1, t2)) := tup return (ac & 127) as i32 }

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit: fallible result container (`Outcome<T, E>`).
+// Directly compatible with postfix `?` error propagation.
+use kit.maybe (Maybe)
+
+pub choice Outcome[T, E]:
+    Ok(T)
+    Err(E)
+
+attach[T, E] Outcome[T, E]:
+    pub const func is_ok(in self) -> bool:
+        match *self:
+            case Outcome.Ok(_): true
+            case Outcome.Err(_): false
+
+    pub const func is_err(in self) -> bool:
+        match *self:
+            case Outcome.Ok(_): false
+            case Outcome.Err(_): true
+
+    pub func unwrap(self) -> T:
+        match self:
+            case Outcome.Ok(v): v
+            case Outcome.Err(_): trap()
+
+    pub func unwrap_or(self, fallback: T) -> T:
+        match self:
+            case Outcome.Ok(v): v
+            case Outcome.Err(_): fallback
+
+    pub func unwrap_err(self) -> E:
+        match self:
+            case Outcome.Ok(_): trap()
+            case Outcome.Err(e): e
+
+    pub func map[U](self, f: func(T) -> U) -> Outcome[U, E]:
+        match self:
+            case Outcome.Ok(v): Outcome.Ok(f(v))
+            case Outcome.Err(e): Outcome.Err(e)
+
+    pub func map_err[F](self, f: func(E) -> F) -> Outcome[T, F]:
+        match self:
+            case Outcome.Ok(v): Outcome.Ok(v)
+            case Outcome.Err(e): Outcome.Err(f(e))
+
+    pub func ok(self) -> Maybe[T]:
+        match self:
+            case Outcome.Ok(v): Maybe.Some(v)
+            case Outcome.Err(_): Maybe.None
+
+    pub func err(self) -> Maybe[E]:
+        match self:
+            case Outcome.Ok(_): Maybe.None
+            case Outcome.Err(e): Maybe.Some(e)

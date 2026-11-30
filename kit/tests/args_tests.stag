@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native test suite for kit.args.
+use kit.args
+use kit.check
+use kit.maybe (Maybe)
+
+test "args count, program_name, and bounds checks":
+    n := args.count()
+    check.ge_i64(n, 1, "at least argv[0] present")
+
+    prog := args.program_name()
+    check.gt_i64(prog.len, 0, "program_name non-empty")
+
+    first := args.get(0)
+    check.is_some(&first, "args.get(0) is Some")
+    check.eq_str(first.unwrap(), prog, "args.get(0) matches program_name")
+
+    neg := args.get(-1)
+    check.is_none(&neg, "negative index returns None")
+
+    oob := args.get(n + 10)
+    check.is_none(&oob, "out-of-bounds index returns None")
+
+test "args.all and absent flag queries":
+    all_args := args.all()
+    check.eq_i64(all_args.len(), args.count(), "all().len() equals count()")
+    check.eq_bool(args.has_flag("--nonexistent-stag-test-flag"), false, "absent flag is false")
+    missing := args.flag_value("--nonexistent-stag-test-flag")
+    check.is_none(&missing, "absent flag_value returns None")

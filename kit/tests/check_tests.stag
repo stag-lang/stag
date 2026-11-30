@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native test suite for kit.check.
+use kit.check
+use kit.maybe (Maybe)
+use kit.outcome (Outcome)
+use kit.text (Text)
+
+test "numeric, boolean, string, and floating-point assertions":
+    check.ok(true)
+    check.assert(2 + 2 == 4, "basic arithmetic")
+    check.eq_i32(7i32, 7i32, "eq_i32")
+    check.eq_i64(-100, -100, "eq_i64")
+    check.ne_i64(10, 20, "ne_i64")
+    check.lt_i64(1, 2, "lt_i64")
+    check.le_i64(2, 2, "le_i64")
+    check.gt_i64(5, 3, "gt_i64")
+    check.ge_i64(5, 5, "ge_i64")
+    check.eq_u64(99u64, 99u64, "eq_u64")
+    check.eq_bool(true, true, "eq_bool")
+    check.eq_str("stag", "stag", "eq_str")
+    check.ne_str("stag", "other", "ne_str")
+    check.contains_str("hello stag world", "stag", "contains_str")
+    check.near_f64(3.14159, 3.1415, 0.001, "near_f64")
+
+test "Text, generic Eq, Maybe, and Outcome assertions":
+    t := Text.from_str("hello")
+    check.eq_text(&t, "hello", "eq_text")
+
+    a: i64 := 42
+    b: i64 := 42
+    c: i64 := 99
+    check.eq(&a, &b, "generic eq")
+    check.ne(&a, &c, "generic ne")
+
+    ms := Maybe[i64].Some(5)
+    mn := Maybe[i64].None
+    check.is_some(&ms, "is_some")
+    check.is_none(&mn, "is_none")
+
+    okv := Outcome[i64, i32].Ok(10)
+    errv := Outcome[i64, i32].Err(1i32)
+    check.is_ok(&okv, "is_ok")
+    check.is_err(&errv, "is_err")

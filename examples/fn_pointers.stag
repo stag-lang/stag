@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// First-class function pointers, dispatch tables, record callback fields, and pipes.
+extern func printf(fmt: *u8, ...) -> i32
+
+record Pipeline:
+    step1: func(i64) -> i64
+    step2: func(i64) -> i64
+
+func square(x: i64) -> i64 = x * x
+
+func add_ten(x: i64) -> i64 = x + 10
+
+func halve(x: i64) -> i64 = x / 2
+
+func pick_unary(index: i64) -> func(i64) -> i64:
+    table: [3]func(i64) -> i64 := [square, add_ten, halve]
+    match:
+        case index >= 0 && index < table.len: table[index]
+        else: null
+
+func fold(xs: []i64, init: i64, f: func(i64, i64) -> i64) -> i64:
+    var acc = init
+    var i = 0
+    while i < xs.len:
+        acc = f(acc, xs[i])
+        i += 1
+    acc
+
+func sum_op(a: i64, b: i64) -> i64 = a + b
+
+func prod_op(a: i64, b: i64) -> i64 = a * b
+
+func main() -> i32:
+    pipe := Pipeline { step1: square, step2: add_ten }
+    v := pipe.step2(pipe.step1(5))
+    // 5*5 + 10 = 35
+    f := pick_unary(2)
+    half := if f != null then v |> f else 0
+    // 17
+    data: [4]i64 := [2, 3, 4, 5]
+    total := fold(data[..], 0, sum_op)
+    // 14
+    prod := fold(data[..], 1, prod_op)
+    // 120
+    _ := printf("v=%lld half=%lld total=%lld prod=%lld\n".ptr, v, half, total, prod)
+    0

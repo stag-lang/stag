@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native Stag test suite for Standard Kit module `kit.scribe`.
+use kit.check
+use kit.scribe (Scribe, Show, to_text, format_i64, format_f64, format_hex)
+use kit.text (Text)
+
+record Point:
+    x: i64
+    y: i64
+
+attach Point : Show:
+    func show(in self, out: *mut Text):
+        out.write_byte(40u8)
+        out.write_i64(self.x)
+        out.write_str(", ")
+        out.write_i64(self.y)
+        out.write_byte(41u8)
+
+test "scribe trait methods on Text":
+    var buf = Text.new()
+    buf.write_str("alpha")
+    buf.write_byte(58u8)
+    buf.write_bool(true)
+    buf.write_byte(44u8)
+    buf.write_bool(false)
+    buf.write_line("!")
+    check.eq_text(&buf, "alpha:true,false!\n", "Scribe default write methods")
+
+test "scribe numeric formatting including zero and i64::MIN":
+    var buf = Text.new()
+    buf.write_u64(0u64)
+    buf.write_byte(32u8)
+    buf.write_u64(18446744073709551615u64)
+    buf.write_byte(32u8)
+    buf.write_i64(0)
+    buf.write_byte(32u8)
+    buf.write_i64(-9223372036854775808i64)
+    buf.write_byte(32u8)
+    buf.write_f64(2.5)
+    check.eq_text(&buf, "0 18446744073709551615 0 -9223372036854775808 2.5", "numeric Scribe formatting")
+
+test "scribe write_hex and format_hex":
+    check.eq_str(format_hex(0u64).as_str(), "0x0", "hex 0")
+    check.eq_str(format_hex(10u64).as_str(), "0xa", "hex 10")
+    check.eq_str(format_hex(255u64).as_str(), "0xff", "hex 255")
+    check.eq_str(format_hex(3735928559u64).as_str(), "0xdeadbeef", "hex deadbeef")
+    check.eq_str(format_hex(18446744073709551615u64).as_str(), "0xffffffffffffffff", "hex u64::MAX")
+
+test "scribe format helpers":
+    check.eq_str(format_i64(0).as_str(), "0", "format_i64(0)")
+    check.eq_str(format_i64(-42).as_str(), "-42", "format_i64(-42)")
+    check.eq_str(format_i64(9223372036854775807).as_str(), "9223372036854775807", "format_i64(MAX)")
+    check.eq_str(format_f64(0.0).as_str(), "0", "format_f64(0.0)")
+    check.eq_str(format_f64(-3.25).as_str(), "-3.25", "format_f64(-3.25)")
+
+test "scribe Show trait for built-in types and custom records":
+    a: i8 := -12i8
+    b: i16 := 340i16
+    c: i32 := -5678i32
+    d: i64 := 901234
+    e: u8 := 250u8
+    f: u16 := 65000u16
+    g: u32 := 123456u32
+    h: u64 := 9999999999u64
+    fl: f32 := 1.5f32
+    fd: f64 := -4.25
+    bt := true
+    bf := false
+    s := "stag"
+    t := Text.from_str("owned")
+    p := Point { x: -3, y: 14 }
+
+    check.eq_str(to_text(&a).as_str(), "-12", "Show i8")
+    check.eq_str(to_text(&b).as_str(), "340", "Show i16")
+    check.eq_str(to_text(&c).as_str(), "-5678", "Show i32")
+    check.eq_str(to_text(&d).as_str(), "901234", "Show i64")
+    check.eq_str(to_text(&e).as_str(), "250", "Show u8")
+    check.eq_str(to_text(&f).as_str(), "65000", "Show u16")
+    check.eq_str(to_text(&g).as_str(), "123456", "Show u32")
+    check.eq_str(to_text(&h).as_str(), "9999999999", "Show u64")
+    check.eq_str(to_text(&fl).as_str(), "1.5", "Show f32")
+    check.eq_str(to_text(&fd).as_str(), "-4.25", "Show f64")
+    check.eq_str(to_text(&bt).as_str(), "true", "Show bool true")
+    check.eq_str(to_text(&bf).as_str(), "false", "Show bool false")
+    check.eq_str(to_text(&s).as_str(), "stag", "Show str")
+    check.eq_str(to_text(&t).as_str(), "owned", "Show Text")
+    check.eq_str(to_text(&p).as_str(), "(-3, 14)", "Show custom Point")

@@ -1,0 +1,10 @@
+# fuzzer regression: record literal in loop/if/match header formatted with braces
+record Step:
+    cur: i64
+    lim: i64
+
+func main() -> i32:
+    s := Step { cur: 0, lim: 3 }
+    acc := match Step { cur: s.cur, lim: s.lim }:
+        case _: 42
+    return acc as i32

@@ -1,0 +1,90 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0x1c42a376412ba503
+record Vec2:
+    x: i64
+    y: i64
+@pure
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+func k_cast(dst: []mut i64, n: i32):
+    @novectorize
+    for i in 0i32..n:
+        dst[i as i64] = (i as i64) * 3
+func main() -> i32:
+    var acc: i64 = 29
+    defer acc += 1
+    m := Msg.Empty
+    end
+end
+func main() -> i32:
+    return 1
+end
+test "synth_check":
+    _ := 1 + 2
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@cold
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+trait Metric:
+    type Out
+    func score(in self) -> Self.Out
+end
+attach Vec2 : Metric:
+    type Out = i64
+    func score(in self) -> i64 = self.x + self.y
+end
+func eval_metrkc[T: Metric](v: T) -> T.Out = v.score()
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+end
+@cold
+func k_cast(dst: []mut i64, n: i32):
+    @novectorize
+    for i in 0i32..n:
+        dst[i as i64] = (i as i64) * 3
+    end
+end
+func main() -> i32:
+    var acc: i64 = 3
+    defer acc += 1
+    acc += eval_metric(Vec2 { x: acc, y: 3 })
+    m := Msg.Val(acc)
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    end
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    acc += match:
+        case acc > 10: 1
+        case acc < 0: -1
+        else: 0
+    end
+    @outer: for i in 0..4:
+        for j in 0..4:
+            if i + j > 4:
+                break @outer
+            acc += j
+        end
+    end
+    return (acc & 127) as i32
+end

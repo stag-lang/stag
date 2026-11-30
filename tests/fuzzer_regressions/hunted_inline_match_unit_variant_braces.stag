@@ -1,0 +1,43 @@
+# hunted fuzzer regression #12
+record Vec2:
+    x: i64
+    y: i64
+end
+@pure
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y;
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d;
+end
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+end
+@noinline
+func k_stride(dst: []mut i64, n: i64):
+    var i: i64 = n
+    while i > 0:
+        i -= 1
+        dst[i] = i * 2
+    end
+end
+func main() -> i32:
+    var acc: i64 = 5;
+    defer acc += 1
+    m := Msg.Empty= match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+        case Msg.Pair { a, b }: a + b
+    end
+    @outer: for i in 0..4:
+        for j in 0..4:
+            if i + j > 4:
+                break @outer
+            acc += j
+        end
+    end
+    return (acc & 127) as i32;
+end

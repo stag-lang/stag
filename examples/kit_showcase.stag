@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Showcases Stag's embedded Standard Kit (`kit::*`) with `use` syntax —
+// compiled directly from inside `stagc` with zero external library paths.
+use kit.maybe (Maybe)
+use kit.outcome (Outcome)
+use kit.mem
+use kit.list (List)
+use kit.text (Text)
+use kit.table (Table)
+use kit.scribe (Scribe, Show, to_text, format_hex)
+use kit.io (Console, File, read_file, write_file, remove_file, file_exists)
+use kit.sys
+
+static var DROPS: i64 = 0
+
+record Item:
+    id: i64
+
+attach Item : Drop:
+    func drop(mut self):
+        DROPS += self.id
+
+func parse_positive(n: i64) -> Outcome[i64, i32]:
+    if n < 0:
+        return Outcome.Err(1i32)
+    Outcome.Ok(n)
+
+func add_checked(a: i64, b: i64) -> Outcome[i64, i32]:
+    x := parse_positive(a)?
+    y := parse_positive(b)?
+    Outcome.Ok(x + y)
+
+func main() -> i32:
+    // 1. Maybe & Outcome + `?` + mem::swap / replace
+    var a: i64 = 10
+    var b: i64 = 32
+    mem.swap(&mut a, &mut b)
+    if a != 32 || b != 10:
+        return 1
+    m := Maybe.Some(20).map(func(v: i64) = v * 2)
+    if m.unwrap_or(0) != 40:
+        return 2
+    r := add_checked(a, b)
+    if !r.is_ok() || r.unwrap_or(0) != 42:
+        return 3
+    // 2. List<T> with Drop elements, Index/IndexMut, insert/remove/swap_remove, and `for p in list.iter()`
+    DROPS = 0
+    do:
+        var items = List[Item].new()
+        items.push(Item { id: 1 })
+        items.push(Item { id: 2 })
+        items.push(Item { id: 3 })
+        items.insert(1, Item { id: 10 })
+        // [1, 10, 2, 3]
+        items[2] = Item { id: 20 }
+        // drops old id=2 -> [1, 10, 20, 3]
+        var sum: i64 = 0
+        for p in items.iter():
+            sum += p.id
+        if sum != 34:
+            return 4
+        removed := items.remove(0)
+        // id=1
+        if removed.id != 1:
+            return 5
+        popped := items.pop().unwrap()
+        // id=3
+        if popped.id != 3:
+            return 6
+    // Remaining [10, 20] dropped when `items` exits scope.
+    // Total drops: 2 + 1 + 3 + 10 + 20 = 36
+    if DROPS != 36:
+        return 7
+    // 3. Text + Scribe + Show (including i64::MIN and hex formatting)
+    var msg = Text.from_str("Stag ")
+    msg.push_str("Kit ")
+    msg.write_i64(11)
+    msg.write_str(" ")
+    msg.write_hex(255u64)
+    if !msg.eq_str("Stag Kit 11 0xff"):
+        return 8
+    if !msg.starts_with("Stag") || !msg.ends_with("0xff") || !msg.contains("Kit 11"):
+        return 9
+    combined := Text.from_str("hello") + Text.from_str(" world")
+    if !combined.eq_str("hello world"):
+        return 10
+    min_val: i64 := -9223372036854775808i64
+    min_str := to_text(&min_val)
+    if !min_str.eq_str("-9223372036854775808"):
+        return 11
+    if !format_hex(42u64).eq_str("0x2a"):
+        return 12
+    // 4. Table<Text, List<i64>> (owned Drop keys AND Drop values!) + Table<i64, Text>
+    do:
+        var scores = Table[Text, i64].new()
+        for i in 0..20:
+            var k = Text.from_str("key_")
+            k.push_i64(i)
+            _ := scores.set(k, i * 3)
+        if scores.len() != 20:
+            return 13
+        probe := Text.from_str("key_14")
+        v := scores.get(&probe)
+        if !v.is_some() || *v.unwrap() != 42:
+            return 14
+        // Overwrite existing key returns previous value
+        old := scores.set(Text.from_str("key_14"), 100)
+        if old.unwrap_or(0) != 42:
+            return 15
+        // Delete key
+        deleted := scores.del(&probe)
+        if deleted.unwrap_or(0) != 100 || scores.has(&probe) || scores.len() != 19:
+            return 16
+    // 5. Console + RAII File round-trip (write, read, verify, remove)
+    tmp_path := "stag_kit_showcase_tmp.txt"
+    wr := write_file(tmp_path, "Stag Standard Kit works!\n")
+    if !wr.is_ok():
+        return 17
+    if !file_exists(tmp_path):
+        return 18
+    content := read_file(tmp_path)
+    _ := remove_file(tmp_path)
+    if !content.is_ok():
+        return 19
+    if !content.unwrap().eq_str("Stag Standard Kit works!\n"):
+        return 20
+    // 6. sys::env_has (portable check on nonexistent var)
+    if sys.env_has("STAG_DEFINITELY_NONEXISTENT_ENV_VAR_999"):
+        return 21
+    Console.println(msg.as_str())
+    42

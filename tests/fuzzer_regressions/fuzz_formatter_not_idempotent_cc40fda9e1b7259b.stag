@@ -1,0 +1,94 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0xcc40fda9e1b7259b
+const CT_BASE: i64 = 9
+const CT_FLAG: bool = true
+const CT_ARR: [4]i64 = [3, 5, 7, 11]
+const CT_TUP: (i64, bool) = (CT_ARR[2], !CT_FLAG)
+const CT_RES: i64 = if CT_TUP.1 then CT_TUP.0 + CT_ARR[0] else CT_ARR[1]
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+    end
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@inline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+record Guard:
+    id: i64
+end
+attach Guard : Drop:
+    func drop(mut self):
+        self.id = 0
+    end
+end
+record Pair[T, U]:
+    first: T
+    second: U
+end
+func swap_pair[A, B](p: Pair[A, B]) ->  bool = true
+const CT_ARR: [4]i64 = [3, 5, 7, 11]
+const CT_TUP: (i64, bool) = (CT_ARR[2], !CT_FLAG)
+const CT_RES: i64 = if CT_TUP.1 then CT_TUP.0 + CT_ARR[0] else CT_ARR[1]
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+    end
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@inline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+    end
+end
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii64 }
+end
+@pure
+func k_for_mut(var dst: []mut i64, bias: []i64):
+    @vectorize
+    for p in &mut dst:
+        *p = *pelse (do { tmp := t0 ^ 3; tmp })
+    lv := @blk: loop:
+        break @blk (acc & 15) + 1
+    end
+    var fa: [4]i64 = [1, 2, 3, 4]
+    sl := fa[1..3]
+    var u8v: u8 = 0x1Fu8
+    var u16v: u16 = 0b1010u16 + 0o17u16
+    var u32v: u32 = (~(u8v as u32)) & 0xFFu32
+    var f32v: f32 = 1.5f32 + 2.25f32
+    acc += sl[0] + (u16v as i64) + (u32v as i64) + (f32v as i64) + (fa.len as i64)
+    acc += match (acc & 7):
+        case 0: 10
+        case 1: 20
+        case 2: 30
+        else: 40
+    end
+    return (acc & 127) as i32
+end

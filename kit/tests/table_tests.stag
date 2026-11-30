@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native Stag test suite for Standard Kit module `kit.table`.
+use kit.check
+use kit.hash (hash_of)
+use kit.table (Table)
+use kit.text (Text)
+
+func eq_text_str(k: *Text, q: *str) -> bool:
+    k.eq_str(*q)
+
+test "table empty state and with_cap":
+    var t = Table[i64, i64].new()
+    check.eq_i64(t.len(), 0, "empty table len")
+    check.eq_i64(t.cap(), 0, "empty table cap")
+    check.eq_bool(t.is_empty(), true, "empty table is_empty")
+    k := 10
+    check.eq_bool(t.has(&k), false, "empty table has is false")
+    g := t.get(&k)
+    check.is_none(&g, "empty table get is None")
+    d := t.del(&k)
+    check.is_none(&d, "empty table del is None")
+
+    var t2 = Table[i64, i64].with_cap(20)
+    check.eq_i64(t2.len(), 0, "with_cap len is 0")
+    check.ge_i64(t2.cap(), 20, "with_cap allocates >= requested")
+    check.eq_bool(t2.is_empty(), true, "with_cap is_empty")
+
+    var t0 = Table[i64, i64].with_cap(0)
+    check.eq_i64(t0.cap(), 0, "with_cap(0) allocates 0")
+
+test "table set, get, get_mut, overwrite, and del":
+    var t = Table[i64, i64].new()
+    s1 := t.set(1, 100)
+    s2 := t.set(2, 200)
+    check.is_none(&s1, "first insert key 1 returns None")
+    check.is_none(&s2, "first insert key 2 returns None")
+    check.eq_i64(t.len(), 2, "len after two inserts")
+    check.eq_bool(t.is_empty(), false, "non-empty table")
+
+    prev := t.set(1, 150)
+    check.is_some(&prev, "overwrite returns previous value")
+    check.eq_i64(prev.unwrap(), 100, "previous value matches")
+    check.eq_i64(t.len(), 2, "overwrite preserves len")
+
+    k1 := 1
+    k2 := 2
+    k3 := 3
+    check.eq_bool(t.has(&k1), true, "has key 1")
+    check.eq_bool(t.has(&k3), false, "does not have key 3")
+    check.eq_i64(*t.get(&k1).unwrap(), 150, "updated value for key 1")
+
+    mut_ptr := t.get_mut(&k2).unwrap()
+    *mut_ptr = 275
+    check.eq_i64(*t.get(&k2).unwrap(), 275, "mutated value for key 2")
+
+    removed := t.del(&k1)
+    check.is_some(&removed, "del returns removed value")
+    check.eq_i64(removed.unwrap(), 150, "removed value matches")
+    check.eq_i64(t.len(), 1, "len decrements after del")
+    check.eq_bool(t.has(&k1), false, "deleted key is absent")
+    again := t.del(&k1)
+    check.is_none(&again, "second del returns None")
+
+test "table reserve, rehash growth, and tombstone reuse":
+    var t = Table[i64, i64].new()
+    t.reserve(50)
+    check.ge_i64(t.cap(), 64, "reserve grows capacity")
+
+    for i in 0..200:
+        r := t.set(i, i * 3 + 1)
+        check.is_none(&r, "fresh insert returns None")
+    check.eq_i64(t.len(), 200, "len is 200 after inserts")
+
+    // Delete all even keys to stress tombstones and probe chains.
+    for i in 0..100:
+        k := i * 2
+        got := t.del(&k)
+        check.is_some(&got, "delete even key succeeds")
+        check.eq_i64(got.unwrap(), k * 3 + 1, "deleted even value matches")
+    check.eq_i64(t.len(), 100, "len is 100 after deleting evens")
+
+    // Verify odd keys remain intact and even keys are absent.
+    for i in 0..200:
+        k := i
+        if i % 2 == 0:
+            check.eq_bool(t.has(&k), false, "even key absent")
+        else:
+            check.eq_i64(*t.get(&k).unwrap(), i * 3 + 1, "odd key intact")
+
+    // Re-insert deleted keys with new values to exercise tombstone reuse & rehash.
+    for i in 0..100:
+        k := i * 2
+        r := t.set(k, k * 5)
+        check.is_none(&r, "re-insert deleted key returns None")
+    check.eq_i64(t.len(), 200, "len restored to 200")
+    for i in 0..100:
+        k := i * 2
+        check.eq_i64(*t.get(&k).unwrap(), k * 5, "re-inserted value matches")
+
+test "table iteration and clear":
+    var t = Table[i64, i64].new()
+    for i in 1..11:
+        _ := t.set(i, i * 10)
+    var count: i64 = 0
+    var key_sum: i64 = 0
+    var val_sum: i64 = 0
+    for entry in t.iter():
+        count += 1
+        key_sum += *entry.key
+        val_sum += *entry.val
+    check.eq_i64(count, 10, "iter visits 10 entries")
+    check.eq_i64(key_sum, 55, "iter key sum")
+    check.eq_i64(val_sum, 550, "iter val sum")
+
+    t.clear()
+    check.eq_i64(t.len(), 0, "clear resets len")
+    check.eq_bool(t.is_empty(), true, "clear sets is_empty")
+    var after_count: i64 = 0
+    for _ in t.iter():
+        after_count += 1
+    check.eq_i64(after_count, 0, "iter after clear yields 0 entries")
+
+test "table with owned Text keys and values plus heterogeneous by_hash lookup":
+    var t = Table[Text, Text].new()
+    _ := t.set(Text.from_str("lang"), Text.from_str("stag"))
+    _ := t.set(Text.from_str("version"), Text.from_str("0.1.0"))
+    _ := t.set(Text.from_str("license"), Text.from_str("Apache-2.0"))
+    check.eq_i64(t.len(), 3, "Text table len is 3")
+
+    q1 := "lang"
+    h1 := hash_of(&q1)
+    v1 := t.get_by_hash[str](h1, &q1, eq_text_str)
+    check.is_some(&v1, "get_by_hash finds lang")
+    check.eq_str(v1.unwrap().as_str(), "stag", "get_by_hash value matches")
+
+    q2 := "version"
+    h2 := hash_of(&q2)
+    m2 := t.get_mut_by_hash[str](h2, &q2, eq_text_str)
+    check.is_some(&m2, "get_mut_by_hash finds version")
+    m2.unwrap().push_str("-rc")
+    check.eq_str(t.get_by_hash[str](h2, &q2, eq_text_str).unwrap().as_str(), "0.1.0-rc", "mutated Text value")
+
+    q3 := "license"
+    h3 := hash_of(&q3)
+    d3 := t.del_by_hash[str](h3, &q3, eq_text_str)
+    check.is_some(&d3, "del_by_hash removes license")
+    check.eq_str(d3.unwrap().as_str(), "Apache-2.0", "deleted Text value")
+    check.eq_i64(t.len(), 2, "len decremented to 2")
+
+    q_miss := "missing"
+    h_miss := hash_of(&q_miss)
+    gm := t.get_by_hash[str](h_miss, &q_miss, eq_text_str)
+    dm := t.del_by_hash[str](h_miss, &q_miss, eq_text_str)
+    check.is_none(&gm, "get_by_hash miss returns None")
+    check.is_none(&dm, "del_by_hash miss returns None")

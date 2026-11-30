@@ -1,0 +1,56 @@
+# hunted fuzzer regression #49
+extern record CWrap:
+    tag: u8
+    val: i64
+    arr: [3]i32
+extern "C" func ext_cb(f: func(i64, f64) -> i64, p: *CWrap) -> i64
+extern "C" func stag_c_wrap(w: CWrap) -> CWrap = w
+func c_cb_fn(a: i64, b: f64) -> i64 = a + (b as i64)
+func use_cwrap(flag: bool) -> i64:
+    w := stag_c_wrap(CWrap { tag: 1u8, val: 9, arr: [1i32, 2i32, 3i32] })
+    if flag:
+        return ext_cb(c_cb_fn, &w)
+    return w.val
+record Vec2:
+    x: i64
+    y: i64
+@hot
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y;
+func vec_bump(px: *mut i64, d: i64):
+    *px += d;
+record Guard:
+    id: i64
+attach Guard : Drop:
+    func drop(mut self):
+        self.id = 0
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+func main() -> i32:
+    var acc: i64 = 5;
+    defer acc += 1
+    g := Guard { id: acc }
+    acc += g.id
+    m := Msg.Empty
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    zone z:
+        arr := z.alloc[i64](16)
+        for i in 0..16:
+            arr[i] = i + acc
+        acc += arr[3]
+    acc += match:
+        case acc > 10: 1
+        case acc < 0: -1
+        else: 0
+    @outer: for i in 0..4:
+        for j in 0. 4:
+            if i + j > 4:
+                break @outer
+            acc += j
+    return (acc & 127) as i32;

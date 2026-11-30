@@ -1,0 +1,144 @@
+// auto-exported fuzzer regression | kind=HANG_TIMEOUT | engine=Gramatron PDA + Superion AST | sig=0x356529e84c4ef5b7
+use kit.outcome
+use kit.text (Text)
+const CT_BASE: i64 = 2;
+const CT_FLAG: bool = true;
+const func ct_bits(a: u64, b: u64) -> u64 {
+    var x = (a << 2u64) ^ (b >> 1u64)
+    x = (x | 3u64) & 0xFFu64
+    return x
+}
+const CT_RES: i64 = ct_bits(17u64, 9u64) as i64
+extern record CHfa {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+extern "C" func ext_hfa(c: CHfa, ...) -> f64
+extern "C" func stag_c_hfa(c: CHfa) -> CHfa = c
+func use_chfa(flag: bool) -> f64 {
+    c := stag_c_hfa(CHfa { r: 1.0f32, g: 2.0f32, b: 3.0f32, a: 4.0f32 })
+    if flag:
+        return ext_hfa(c, 1i32, 2.0)
+    return c.r as f64
+}
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter {
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64) {
+        self.val += d
+    }
+}
+extern packed record CPack9 {
+    tag: u8
+    val: i64
+}
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+func do_nop() -> i64 {
+    asm volatile { "nop" }
+    return 1
+}
+test "synth_check" {
+    _ := 1 + 2
+}
+record Vec2 {
+    x: i64
+    y: i64
+}
+@cold
+func vec_norm(p: *Vec2) -> i64 {
+    return p.x * p.x + p.y * p.y;
+}
+func vec_bump(px: *mut i64, d: i64) {
+    *px += d;
+}
+trait Metric {
+    type Out
+    func score(in self) -> Self.Out
+}
+attach Vec2 : Metric {
+    type Out = i64
+    func score(in self) -> i64 = self.x + self.y
+}
+func eval_metric[T: Metric](v: T) -> T.Out = v.score()
+record Guard {
+    id: i64
+}
+attach Guard : Drop {
+    func drop(mut self) {
+        self.id = 0
+    }
+}
+func k_split(buf: []mut i64, mid: i64) {
+    left := buf[0..mid]
+    right := buf[mid..buf.len]
+    for i in 0..mid {
+        left[i] = right[i] + 1
+    }
+}
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+extern record CBig:
+    x: i64
+    y: i64
+    z: i64
+    w: f64
+end
+func main() -> i32 {
+    var acc: i64 = CT_RES;
+    defer acc += 1
+    g := Guard { id: acc }
+    acc += g.id
+    acc += eval_metric(Vec2 { x: acc, y: 3 })
+    res := outcome.Outcome[i64, i32].Ok(acc)
+    acc += match res {
+        case kit.outcome.Outcome.Ok(v): v
+        case kit.outcome.Outcome.Err(_e): 0
+    }
+    zone z {
+        arr := z.alloc[i64](16)
+        for i in 0..16 {
+            arr[i] = i + acc
+        }
+        acc += arr[3]
+        s := f"v={arr[0]}"
+        if s == "v=0":
+            acc += 1
+    }
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    tup := (acc, (acc + 1, true))
+    (t0, (t1, t2)) := tup
+    acc += if t2 then (t0 + t1 + tup.1.0) else (do { tmp := t0 ^ 3; tmp })
+    acc = acc |> pipe_inc |> cfg_calc(5)
+    lv := @blk: loop {
+        break @blk (acc & 15) + 1
+    }
+    acc += lv
+    var fa: [4]i64 = [1, 2, 3, 4]
+    sl := fa[1..3]
+    var u8v: u8 = 0x1Fu8
+    var u16v: u16 = 0b1010u16 + 0o17u16
+    var u32v: u32 = (~(u8v as u32)) & 0xFFu32
+    var f32v: f32 = 1.5f32 + 2.25f32
+    acc += sl[0] + (u16v as i64) + (u32v as i64) + (f32v as i64) + (fa.len as i64)
+    var fp: func(i64) -> i64 = pipe_inc
+    acc += fp(acc)
+    acc += match (acc & 7) {
+        case 0: 10
+        case 1: 20
+        case 2: 30
+        else: 40
+    }
+    sl := fa[1..3]
+    return (acc & 127) as i32;
+}

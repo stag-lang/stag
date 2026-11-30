@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native test suite for kit.path.
+use kit.check
+use kit.path
+
+test "path join and normalize_slashes":
+    j1 := path.join("src", "main.stag")
+    check.eq_text(&j1, "src/main.stag", "join without trailing slash")
+
+    j2 := path.join("src/", "main.stag")
+    check.eq_text(&j2, "src/main.stag", "join avoids duplicate slash")
+
+    j3 := path.join("", "main.stag")
+    check.eq_text(&j3, "main.stag", "join with empty prefix")
+
+    n1 := path.normalize_slashes("a\\b\\c\\main.stag")
+    check.eq_text(&n1, "a/b/c/main.stag", "normalize backslashes to forward slashes")
+
+test "path file_name, parent, extension, stem, and has_extension":
+    p := "dir/sub/compiler.stag"
+    fn_ := path.file_name(p)
+    check.eq_text(&fn_, "compiler.stag", "file_name")
+
+    par := path.parent(p)
+    check.eq_text(&par, "dir/sub", "parent")
+
+    ext := path.extension(p)
+    check.eq_text(&ext, "stag", "extension")
+
+    st := path.stem(p)
+    check.eq_text(&st, "compiler", "stem")
+
+    check.eq_bool(path.has_extension(p, "stag"), true, "has_extension true")
+    check.eq_bool(path.has_extension(p, "rs"), false, "has_extension false")
+
+    no_ext := path.extension("dir/Makefile")
+    check.eq_text(&no_ext, "", "no extension returns empty")
+    st_no_ext := path.stem("dir/Makefile")
+    check.eq_text(&st_no_ext, "Makefile", "stem without extension")

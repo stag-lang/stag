@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Demonstrates stdlib-ready systems primitives in Stag 0.1.0:
+// Generic heap-allocated `Vec<T>` with Drop elements, typed pointer arithmetic,
+// `ptr_write`, `ptr_read`, `drop_in_place`, `mem_move`, `slice_from_raw`,
+// `Index`, `IndexMut`, and RAII `Drop`.
+extern func malloc(size: u64) -> *mut u8
+extern func realloc(ptr: *mut u8, size: u64) -> *mut u8
+extern func free(ptr: *mut u8)
+
+choice Option[T]:
+    None
+    Some(T)
+
+record Vec[T]:
+    ptr: *mut T
+    len: i64
+    cap: i64
+
+attach[T] Vec[T]:
+    func new() -> Vec[T]:
+        Vec[T] { ptr: null as *mut T, len: 0, cap: 0 }
+
+    func grow(mut self):
+        new_cap := if self.cap == 0 then 2 else self.cap * 2
+        bytes := (new_cap * sizeof(T)) as u64
+        raw := if self.cap == 0 then malloc(bytes) else realloc(self.ptr as *mut u8, bytes)
+        self.ptr = raw as *mut T
+        self.cap = new_cap
+
+    func push(mut self, value: T):
+        if self.len == self.cap:
+            self.grow()
+        ptr_write(self.ptr.add(self.len), value)
+        self.len += 1
+
+    func pop(mut self) -> Option[T]:
+        if self.len == 0:
+            return Option.None
+        self.len -= 1
+        Option.Some(ptr_read(self.ptr.add(self.len)))
+
+    func remove_at(mut self, idx: i64) -> T:
+        slot := self.ptr.add(idx)
+        out := ptr_read(slot)
+        tail := self.len - idx - 1
+        if tail > 0:
+            mem_move(slot, slot.add(1), tail)
+        self.len -= 1
+        out
+
+    func as_slice(in self) -> []T:
+        slice_from_raw(self.ptr, self.len)
+
+attach[T] Vec[T] : Index:
+    type Output = T
+
+    func index(in self, i: i64) -> *Self.Output = self.ptr.add(i)
+
+attach[T] Vec[T] : IndexMut:
+    func index_mut(mut self, i: i64) -> *mut Self.Output = self.ptr.add(i)
+
+attach[T] Vec[T] : Drop:
+    func drop(mut self):
+        for i in 0..self.len:
+            drop_in_place(self.ptr.add(i))
+        if self.cap > 0:
+            free(self.ptr as *mut u8)
+        self.ptr = null as *mut T
+        self.len = 0
+        self.cap = 0
+
+static var DROPPED_SUM: i64 = 0
+
+record Item:
+    weight: i64
+
+attach Item : Drop:
+    func drop(mut self):
+        DROPPED_SUM += self.weight
+
+func main() -> i32:
+    DROPPED_SUM = 0
+    do:
+        var v = Vec[Item].new()
+        v.push(Item { weight: 10 })
+        v.push(Item { weight: 5 })
+        v.push(Item { weight: 12 })
+        v.push(Item { weight: 15 })
+        // Replace element 1 (drops old weight 5), then remove element 0 (drops weight 10)
+        v[1] = Item { weight: 7 }
+        do:
+            first := v.remove_at(0)
+            if first.weight != 10:
+                return 1
+        // Remaining elements: [7, 12, 15] -> sum = 34 (iterate by pointer since Item implements Drop)
+        var live_sum: i64 = 0
+        items := v.as_slice()
+        for item in &items:
+            live_sum += item.weight
+        if live_sum != 34:
+            return 2
+        // Pop last element (weight 15), leaving [7, 12] to be dropped by Vec::drop
+        popped := v.pop()
+        match popped:
+            case Option.Some(x): if x.weight != 15 then return 3
+            // `x` drops here
+            case Option.None: return 4
+    // Dropped total: 5 (replaced) + 10 (removed) + 15 (popped) + 7 + 12 (Vec::drop) = 49
+    if DROPPED_SUM != 49:
+        return 5
+    // Also test Vec<i64>
+    var nums = Vec[i64].new()
+    for i in 1..=6:
+        nums.push(i * 2)
+    // 2 + 4 + 6 + 8 + 10 + 12 = 42
+    var total: i64 = 0
+    for x in nums.as_slice():
+        total += x
+    total as i32

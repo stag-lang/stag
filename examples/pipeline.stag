@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+func square(x: i64) -> i64 = x * x
+
+func add(x: i64, y: i64) -> i64 = x + y
+
+func clamp(x: i64, lo: i64, hi: i64) -> i64:
+    match:
+        case x < lo: lo
+        case x > hi: hi
+        else: x
+
+func main() -> i32:
+    v := 7 |> square |> add(11) |> clamp(0, 100)
+    v as i32

@@ -1,0 +1,18 @@
+# fuzzer regression: break followed by labeled loop on next line in brace block
+func main() -> i32 {
+    var acc: i64 = 0
+    for k in 0..2 {
+        if k == 1 {
+            break
+        }
+        @outer: for i in 0..4 {
+            for j in 0..4 {
+                if i + j > 4 {
+                    break @outer
+                }
+                acc += j
+            }
+        }
+    }
+    return (acc & 127) as i32
+}

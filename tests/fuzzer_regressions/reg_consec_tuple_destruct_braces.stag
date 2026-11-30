@@ -1,0 +1,7 @@
+# fuzzer regression: consecutive tuple destructuring bindings in brace block
+func main() -> i32 {
+    tup := (1, (2, true))
+    (a0, (a1, a2)) := tup
+    (b0, (b1, b2)) := tup
+    return (a0 + b0 + a1 + b1) as i32
+}

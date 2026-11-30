@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag 0.1.0 Showcase: Sealed Zone & Separation Memory Model (SZSM)
+// Demonstrates:
+//   1. Lexical memory zones (`zone`) with 4 KB inline stack slab + automatic heap spill
+//   2. Deterministic LIFO `Drop` execution inside zones + O(1) bulk reclamation
+//   3. Zero-annotation non-lexical borrow release & symbolic disjoint slice separation
+//   4. Interprocedural capability proofs (`noalias`, `readonly`, `writeonly`, `nocapture`)
+//   5. Bernstein-proved parallel loops (inspect with `stagc --emit=mem examples/zones_and_memory.stag`)
+use kit.alloc
+use kit.io (Console)
+
+extern func clock() -> i64
+
+static var DROP_SUM: i64 = 0
+static var DROP_ORDER: i64 = 0
+
+record Guard:
+    id: i64
+
+attach Guard : Drop:
+    func drop(mut self):
+        DROP_ORDER = DROP_ORDER * 10 + self.id
+        DROP_SUM += self.id
+
+record Node:
+    val: i64
+    next: *mut Node
+
+// Pure function -> LLVM `memory(none)`
+func sq_plus_one(x: i64) -> i64 = x * x + 1
+
+// Proven disjoint pointers -> LLVM `noalias`, `readonly`, `writeonly`, `captures(none)`
+func add_into(dst: *mut i64, a: *i64, b: *i64):
+    *dst = *a + *b
+
+// Symbolic disjoint mutable slice processing (no `.split_at_mut()` needed!)
+func scale_both(left: []mut i64, right: []mut i64, k: i64):
+    for i in 0..left.len:
+        left[i] = left[i] * k
+    for j in 0..right.len:
+        right[j] = right[j] + k
+
+// Bernstein-proved `Independent` parallel loop (emits LLVM `llvm.loop.parallel_accesses`)
+func saxpy(dst: []mut i64, a: []i64, b: []i64, alpha: i64):
+    for i in 0..dst.len:
+        dst[i] = alpha * a[i] + b[i]
+
+// Bernstein-proved `Reduction` parallel loop (`sum +=`)
+func dot_product(a: []i64, b: []i64) -> i64:
+    var sum: i64 = 0
+    for i in 0..a.len:
+        sum += a[i] * b[i]
+    sum
+
+// Sequential loop witness (loop-carried dependence `arr[i - 1]`)
+func prefix_sum(arr: []mut i64):
+    for i in 1..arr.len:
+        arr[i] = arr[i] + arr[i - 1]
+
+func test_zone_early_return() -> i64:
+    zone z:
+        _g1 := z.new(Guard { id: 1 })
+        _g2 := z.new(Guard { id: 2 })
+        big := z.alloc[i64](1024)
+        big[0] = 7
+        big[1023] = 5
+        return big[0] + big[1023]
+
+func main() -> i32:
+    // 1. Fast inline-slab lexical zone: linked list + typed slices + nested zone
+    zone_total := zone scratch:
+        n1 := scratch.new(Node { val: 10, next: null as *mut Node })
+        n2 := scratch.new(Node { val: 20, next: n1 })
+        n3 := scratch.new(Node { val: 12, next: n2 })
+        var list_sum: i64 = 0
+        var cur: *mut Node = n3
+        while cur != null:
+            list_sum += cur.val
+            cur = cur.next
+        ones := scratch.fill[i64](8, 3)
+        cloned := scratch.copy_slice(ones)
+        var extra: i64 = 0
+        zone inner:
+            tmp := inner.alloc[i64](4)
+            for i in 0..4:
+                tmp[i] = sq_plus_one(i)
+            for i in 0..4:
+                extra += tmp[i]
+        // list_sum = 42, cloned[0] = 3, extra = 1 + 2 + 5 + 10 = 18
+        list_sum + cloned[0] + extra + (if scratch.used() > 0 then 0 else 1000)
+    // 2. Heap-spilled zone (> 4 KB) + deterministic LIFO Drop across early `return`
+    early_v := test_zone_early_return()
+    // DROP_ORDER must be 21 (g2 dropped before g1), DROP_SUM = 3, early_v = 12
+    // 3. Zero-annotation non-lexical borrow release + disjoint pointer calls
+    var x: i64 = 10
+    y: i64 := 20
+    var out: i64 = 0
+    r := &mut x
+    *r += 5
+    // `r` had its last use above -> automatically released, `x` is free immediately!
+    x += 2
+    add_into(&mut out, &x, &y)
+    // 4. Symbolic disjoint slice separation: arr[0..mid] ⊥ arr[mid..8]
+    var arr: [8]i64 = [1, 2, 3, 4, 5, 6, 7, 8]
+    mid := 4
+    scale_both(arr[0..mid], arr[mid..8], 2)
+    // 5. Bernstein-proved Independent (`saxpy`) and Reduction (`dot_product`) loops
+    var dst: [4]i64 = [0; 4]
+    a := [1, 2, 3, 4]
+    b := [5, 6, 7, 8]
+    saxpy(dst[..], a[..], b[..], 3)
+    dot := dot_product(dst[..], a[..])
+    var pfx: [4]i64 = [1, 2, 3, 4]
+    prefix_sum(pfx[..])
+    // 6. Real linked-list allocation benchmark: 1,000 batches x 500 nodes = 500,000 allocations
+    batches := 1000
+    nodes_per_batch := 500
+    t0 := clock()
+    var z_chk: i64 = 0
+    for b_idx in 0..batches:
+        zone bench:
+            var head: *mut Node = null as *mut Node
+            for k in 0..nodes_per_batch:
+                head = bench.new(Node { val: b_idx + k, next: head })
+            var p: *mut Node = head
+            while p != null:
+                z_chk += p.val
+                p = p.next
+    t1 := clock()
+    t2 := clock()
+    var m_chk: i64 = 0
+    for b_idx in 0..batches:
+        var head: *mut Node = null as *mut Node
+        for k in 0..nodes_per_batch:
+            n := alloc.alloc_array[Node](1)
+            ptr_write(n, Node { val: b_idx + k, next: head })
+            head = n
+        var p: *mut Node = head
+        while p != null:
+            nxt := p.next
+            m_chk += p.val
+            alloc.dealloc_array(p)
+            p = nxt
+    t3 := clock()
+    msg := f"zone_total={zone_total} early={early_v} drops={DROP_ORDER} out={out} dot={dot} pfx={pfx[3]} zone_ms={t1 - t0} malloc_ms={t3 - t2}"
+    Console.println(msg.as_str())
+    ok := zone_total == 63 && early_v == 12 && DROP_ORDER == 21 && DROP_SUM == 3 && out == 37 && arr[0] == 2 && arr[4] == 7 && dot == 160 && pfx[3] == 10 && z_chk == m_chk
+    if ok:
+        42i32
+    else:
+        1i32

@@ -1,0 +1,41 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0x32f78e28664b3665
+record Vec2:
+    x: i64
+    y: i64
+end
+@noinline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+    end
+    acc += lv
+    var fa: [4]i64 = [1, 2, 3, 4]
+    sl := fa[1..=3]
+    var u8v: u8 = 0x1Fu8
+    g := Guard { id: acc }
+    acc += g.id
+    acc += eval_metric(Vec2 { x: acc, y: 3 })
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    end
+    acc += lv
+    var fa: [4]i64 = [1, 2, 3, 4]
+    sl := fa[1..3]
+    var u8v: u8 = 0x1Fu8
+    end
+    acc += lv
+    var fa: [4]i64 = [1, 2, 3, 4]
+    sl := fa[1..3]
+    var u8v: u8 = 0x1Fu8
+    g := Guard { id: acc }
+    acc += g.id
+    acc += eval_metric(Vec2 { x: acc, y: 3 })
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+extern "C" func stag_c_union(u: CUnion) -> CUnion = u
+func use_cunion(u: CUnion, flag: bool) -> i64 {
+    u2 := stag_c_union(u)
+    if flag:
+        return ext_union(u2)
+    return 0
+}
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale

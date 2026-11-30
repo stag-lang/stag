@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Parametric generics and monomorphization demonstration.
+choice Option[T]:
+    None
+    Some(T)
+
+choice Result[T, E]:
+    Ok(T)
+    Err(E)
+
+record Pair[A, B]:
+    first: A
+    second: B
+
+attach[T] Option[T]:
+    func unwrap_or(in self, fallback: T) -> T:
+        match *self:
+            case Option.Some(v): v
+            case Option.None: fallback
+
+    func map[U](in self, f: func(T) -> U) -> Option[U]:
+        match *self:
+            case Option.Some(v): Option.Some(f(v))
+            case Option.None: Option.None
+
+attach[A, B] Pair[A, B]:
+    func make(a: A, b: B) -> Pair[A, B] = Pair { first: a, second: b }
+
+    func swap(in self) -> Pair[B, A] = Pair { first: self.second, second: self.first }
+
+func identity[T](x: T) -> T = x
+
+func swap_values[T](a: *mut T, b: *mut T):
+    tmp := *a
+    *a = *b
+    *b = tmp
+
+func triple(x: i64) -> i64 = x * 3
+
+func main() -> i32:
+    var a: i64 = 4
+    var b: i64 = 10
+    swap_values(&mut a, &mut b)
+    p := Pair.make(identity(a), b).swap()
+    // Pair { first: 4, second: 10 }
+    opt: Option[i64] := Option.Some(p.first + p.second)
+    // Some(14)
+    mapped := opt.map(triple)
+    // Some(42)
+    res: Result[i64, str] := Result.Ok(mapped.unwrap_or(0))
+    match res:
+        case Result.Ok(v): v as i32
+        case Result.Err(_): 1

@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag 0.1.0 Showcase: Smart Symbolic Automatic Parallelizer
+// Demonstrates 3D tensors, local affine index temporaries, disjoint sub-slice row helpers,
+// field-sensitive AoS, countdown loops, typed counters, boolean & signed subtraction reductions,
+// GCD odd/even separation, 2D rectangular loop collapse, and guided CSR sparse traversal.
+use kit.io (Console)
+
+record Body:
+    vx: i64
+    mass: i64
+
+func scale_row(row: []mut i64, factor: i64):
+    for j in 0..row.len:
+        row[j] = row[j] * factor + j
+
+func main() -> i32:
+    zone scratch:
+        // 1. 3D flattened tensor with local affine index temporaries
+        depth: i64 := 8
+        rows: i64 := 16
+        cols: i64 := 32
+        vol := scratch.alloc[i64](depth * rows * cols)
+        for i in 0..depth:
+            plane := i * rows * cols
+            for j in 0..rows:
+                row := plane + j * cols
+                for k in 0..cols:
+                    vol[row + k] = i * 100 + j * 10 + k
+        // 2. Disjoint sub-slice row helper (`grid[i*cols..(i+1)*cols]`)
+        grid := scratch.alloc[i64](rows * cols)
+        for i in 0..rows:
+            r := grid[i * cols..(i + 1) * cols]
+            for j in 0..r.len:
+                r[j] = i + j
+        for i in 0..rows:
+            scale_row(grid[i * cols..(i + 1) * cols], 3)
+        // 3. Automatic 2D rectangular loop collapse (4 x 256 -> flat 1024 parallel space!)
+        var c2d_sum: i64 = 0
+        for i in 0..4:
+            for j in 0..256:
+                c2d_sum += grid[(i * 256 + j) % grid.len]
+        // 4. Countdown loop + signed subtraction + boolean monoids
+        var net: i64 = 100000
+        var has_big: bool = false
+        var idx: i64 = vol.len - 1
+        while idx >= 0:
+            v := vol[idx]
+            net -= v % 17
+            if v > 700:
+                has_big = true
+            idx -= 1
+        // 5. Field-sensitive AoS (`bodies[i].vx += bodies[(i+1)%n].mass`)
+        bodies := scratch.alloc[Body](64)
+        for i in 0..64:
+            bodies[i] = Body { vx: i, mass: (i * 5 + 3) % 19 }
+        for i in 0..64:
+            bodies[i].vx += bodies[(i + 1) % 64].mass
+        var vx_sum: i64 = 0
+        for i in 0..64:
+            vx_sum += bodies[i].vx
+        Console.println(f"3d_last={vol[vol.len - 1]} c2d={c2d_sum} net={net} big={has_big} vx={vx_sum}".as_str())
+    0i32

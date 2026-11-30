@@ -1,0 +1,83 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0x12d41b7e5a86acd2
+extern record CWrap:
+    tag: u8
+    val: i64
+    arr: [3]i32
+extern "C" func ext_cb(f: func(i64, f64) -> i64, p: *CWrap) -> i64
+extern "C" func stag_c_wrap(w: CWrap) -> CWrap = w
+func c_cb_fn(a: i64, b: f64) -> i64 = a + (b as i64)
+func use_cwrap(flag: bool) -> i64:
+    w := stag_c_wrap(CWrap { tag: 1u8, val: 9, arr: [1i32, 2i32, 3i32] })
+    if flag:
+        return ext_cb(c_cb_fn, &w)
+    return w.val
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i28
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+extern packed record CPack9:
+    tag: u8
+    val: i64
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+func do_nop() -> i64:
+    asm volatile { "nop" }
+    return 1
+test "synth_check":
+    _ := 1 + 2
+record Vec2:
+    x: i64
+    y: i64
+@cold
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+    end
+end
+extern packed record CPack9:
+    tag: u8
+    val: i64
+end
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+    end
+end
+extern packed record CPack9:
+    tag: u8
+    val: i64
+end
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+func do_nop() -> i64:
+    asm volatile { "nop" }
+    return 1
+end
+test "synth_check":
+    _ := 1 + 2
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@noinline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+record Guard:
+    id: i64
+end

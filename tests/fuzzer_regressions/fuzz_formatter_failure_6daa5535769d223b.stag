@@ -1,0 +1,123 @@
+// auto-exported fuzzer regression | kind=FORMATTER_FAILURE | engine=GRAMATRON_AST | sig=0x6daa5535769d223b
+extern record CSmall:
+    a: i32
+    b: f32
+end
+extern record CMix16:
+    a: i64
+    b: f64
+end
+extern record CBig:
+    x: i64
+    y: i64
+    z: i64
+    w: f64
+end
+extern "C" func ext_small(s: CSmall) -> CSmall
+extern "C" func ext_big(b: CBig, n: i32) -> CBig
+extern "C" func stag_c_small(s: CSmall) -> CSmall = s
+extern "C" func stag_c_mix16(m: CMix16, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: f64, h: f64) -> CMix16 = m
+extern "C" func stag_c_big(b: CBig) -> CBig = b
+func use_cabi(flag: bool) -> i64:
+    s := stag_c_small(CSmall { a: 1i32, b: 2.0f32 })
+    m := stag_c_mix16(CMix16 { a: 7, b: 1.5 }, 1, 2, 3, 4, 5, 6, 1.0, 2.0)
+    b := stag_c_big(CBig { x: 1, y: 2, z: 3, w: 4.0 })
+    if flag:
+        _ := ext_small(s)
+        _ := ext_big(b, 3i32)
+    return (s.a as i64) + m.a + b.x
+end
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+    end
+end
+extern packed record CPack9:
+    tag: u8
+    val: i64
+end
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+func do_nop() -> i64:
+    asm volatile { "nop" }
+    return 1
+end
+test "synth_check":
+    _ := 1 + 2
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@noinline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+trait Metric:
+    type Out
+    func score(in self) -> Self.Out
+end
+attach Vec2 : Metric:
+    type Out = i64
+    func score(in self) -> i64 = self.x + self.y
+end
+func eval_metric[T: Metric](v: T) -> T.Out = v.score()
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+end
+@noinline
+func k_aos(pts: []mut Vec2):
+    @noparallel
+    for i in 0..pts.len:
+        v := vec_norm(&pts[i])
+        vec_bump(&mut pts[i].x, v)
+    end
+end
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+extern packed record CP9 { t: u8; v: i64 }
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+extern "C" func c_p9(p: CP9) -> CP9 = p
+choice Res { Ok(i64); Err(i32) }
+extern packed record CP9 { t: u8; v: i64 }
+extern packed record CP9 { t: u8; v: i64 }
+func main() -> i32:
+    var acc: i64 = 38
+    defer acc += 1
+    acc += eval_metric(Vec2 { x: acc, y: 3 })
+    m := Msg.Val(acc)
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    end
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    @outer: for i in 0..4:
+        for j in 0..4:
+            if i + j > 4:
+                break @outer
+            acc += j
+        end
+    end
+    if n <= 1 { return 1 }
+    if n <= 1 { return 1 }
+    defer acc += 1
+    m := Msg.Empty
+    (a0, (a1, a2)) := tup
+    return (acc & 127) as i32
+end

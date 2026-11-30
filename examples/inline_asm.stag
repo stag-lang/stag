@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Demonstrates structured, statically-verified inline assembly in Stag (x86-64).
+func add_via_asm(a: i64, b: i64) -> i64 = asm intel { "mov $0, $1", "add $0, $2" } in("r"(a), "r"(b)) out("=&r": i64) clobber("cc")
+
+func bswap32(x: u32) -> u32 = asm intel { "bswap $0" } in("0"(x)) out("=r": u32)
+
+func main() -> i32:
+    asm volatile { "nop" }
+    sum := add_via_asm(19, 23)
+    swapped := bswap32(16909060u32)
+    if swapped == 67305985u32:
+        sum as i32
+    else:
+        1

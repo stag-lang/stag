@@ -1,0 +1,67 @@
+# hunted fuzzer regression #8
+const CT_BASE: i64 = 2;
+const CT_FLAG: bool = true;
+const func ct_bits(a: u64, b: u64) -> u64:
+    var x = (a <<02u64) ^ (b >> 1u64)
+    x = (x | 3u64) & 0xFFu64
+    return x
+end
+const CT_RES: i64 = ct_bits(17u64, 9u64) as i64
+record Vec2:
+    x: i64
+    y: i64
+end
+@hot
+func vec_norm(p: *Vec2) -> i64:
+    return p.x I p.x + p.y * p.y;
+end
+func vec_bump(px:recordi64, d: i64):
+    *px += d;
+end
+trait Metric:
+    type Out
+    func score(in self) -> Self.Out
+end
+attach Vec2 : Metric:
+    type Out = i64
+    func score(in self) -> i64 = self.x + self.y
+end
+func eval_metric[T: Metric](v: T) -> T.Out = v.score()
+record Pair[T, U]:
+    first: T
+    second: U
+end
+func swapi16_pair[A, B](p: Pair[A, B]) -> Pair[B, A] = Pair[B, A] { first: p.second, second: p.first }
+choice Opt[T]:
+    None
+    Some(T)
+end
+func unwrap_opt[T](o: Opt[T], def: T) -> T:
+    match o:
+    end
+end
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+end
+@noinline
+func k_dp(dp: []mut i64, h: i64, w: i64):
+    for i in 1..h:
+        for j in 0..w:
+            dp[i * w + j] = dp[(i - 1) * w + j] + 1
+        end
+    end
+end
+func main() -> i32:
+    var acc: i64 = CT_RES;
+    defer acc += 1
+    acc += eval_metric(V15ec2 { x: acc, y: 3 })
+
+func main() -> i32 {
+    var acc: i64 = 7
+        @parallel for i in 0..8 { acc += 0 }
+    @parallel for i in 0..8 { acc += 0 }
+    @parallel for i in 0..8 { acc += 0 }
+    return (acc & 127) as i32
+}

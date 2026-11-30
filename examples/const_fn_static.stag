@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Compile-time const fn evaluation and native static globals demonstration.
+choice Option[T]:
+    None
+    Some(T)
+
+record Stats:
+    sum: i64
+    count: i64
+
+attach Stats:
+    const func push(mut self, v: i64):
+        self.sum += v
+        self.count += 1
+
+const func fib(n: i64) -> i64:
+    if n <= 1:
+        n
+    else:
+        fib(n - 1) + fib(n - 2)
+
+const func triangular(n: i64) -> i64:
+    var st = Stats { sum: 0, count: 0 }
+    var i: i64 = 1
+    while i <= n:
+        st.push(i)
+        i += 1
+    st.sum
+
+const func elem_bytes[T](n: i64) -> i64 = sizeof(T) * n
+
+const TABLE_LEN: i64 = fib(5)
+
+// 5
+static FIB_TABLE: [TABLE_LEN]i64 = [fib(1), fib(2), fib(3), fib(4), fib(5)]
+static LABEL: Option[str] = Option.Some("stag")
+static var ACCUMULATOR: i64 = triangular(5)
+
+// 15
+func main() -> i32:
+    label_len := match LABEL:
+        case Option.Some(s): s.len
+        case Option.None: 0
+    stride := elem_bytes[i32](3)
+    // 12
+    ACCUMULATOR += FIB_TABLE[4] + FIB_TABLE[3] + FIB_TABLE[2] + label_len + stride
+    // 15 + 5 + 3 + 2 + 3 + 12 = 40; add fib(3) = 2 -> 42
+    (ACCUMULATOR + fib(3)) as i32

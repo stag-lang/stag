@@ -1,0 +1,46 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0xa3d03bae2491feeb
+const CT_FLAG: bool = false
+const CT_ARR: [4]i64 = [3, 5, 7, 11]
+const CT_TUP: (i64, bool) = (CT_ARR[2], !CT_FLAG)
+const CT_RES: i64 = if CT_TUP.1 then CT_TUP.0 + CT_ARR[0] else CT_ARR[1]
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+    end
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@noinline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+    end
+end
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+func main() -> i32:
+    var acc: i64 = 1
+    defer acc += 1
+    acc += eval_metric(Vec2 { x: acc, y: 3 })
+    m := Msg.Pair { a: acc, b: 7 }
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    end
+    tup := (acc, (acc + 1, true))
+    (t0, (t1, t2)) := tup
+    acc += if t2 then (t0 + t1 + tup.1.0) else (do { tmp := t0 ^ 3; tmp })
+    lv := @blk: loop:
+        break @blk (acc & 15) + 1
+    end
+    acc += lv
+    return (acc & 127) as i32
+end

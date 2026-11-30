@@ -1,0 +1,72 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0xf46efaa11d4356af
+const CT_BASE: i64 = 9
+const CT_FLAG: bool = true
+const func ct_sum(n: i64) -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        s += i * 2 + 1
+        i += 1
+    end
+    return s
+end
+const CT_RES: i64 = ct_sum(CT_BASE)
+extern record CHfa:
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+end
+extern "C" func ext_hfa(c: CHfa, ...) -> f64
+extern "C" func stag_c_hfa(c: CHfa) -> CHfa = c
+func use_chfa(flag: bool) -> f64:
+    c := stag_c_hfa(CHfa { r: 1.0f32, g: 2.0f32, b: 3.0f32, a: 4.0f32 })
+    if flag:
+        return ext_hfa(c, 1i32, 2.0)
+    return c.r as f64
+end
+record Vec2:
+    x: i64
+    y: i64
+end
+@noinline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+record Guard:
+    id: i64
+end
+attach Guard : Drop:
+    func drop(mut self):
+        self.id = 0
+    end
+end
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+end
+@noinline
+func k_for_mut(var dst: []mut i64, bias: []i64):
+    if flag:
+        _ := ext_small(s)
+        _ := ext_big(b, 3i32)
+    return (s.a as i64) + m.a + b.x
+    end
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    (t0, (t1, t2)) := tup
+    acc += if t2 then (t0 + t1 + tup.1.0) else (do { tmp := t0 ^ 3; tmp })
+    acc = acc |> pipe_inc |> cfg_calc(5)
+    lv := @blk: loop:
+        break @blk (acc & 15) + 1
+    end
+    acc += lv
+    return (acc & 127) as i32;
+end

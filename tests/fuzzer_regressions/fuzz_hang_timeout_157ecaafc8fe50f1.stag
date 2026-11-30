@@ -1,0 +1,128 @@
+// auto-exported fuzzer regression | kind=HANG_TIMEOUT | engine=AutoTokens (Token-Level) | sig=0x157ecaafc8fe50f1
+use kit.outcome
+use kit.text (Text)
+const CT_BASE: i64 = 4
+const CT_FLAG: bool = false
+const CT_LEN: i64 = 2
+const CT_FLT: f64 = 3.5 * 2.0 - 1.5
+const CT_RES: i64 = (sizeof(i64) + alignof(f64)) as i64 + (CT_FLT as i64)
+extern record CSmall:
+    a: i32
+    b: f32
+end
+extern record CMix16:
+    a: i64
+    b: f64
+end
+extern record CBig:
+    x: i64
+    y: i64
+    z: i64
+    w: f64
+end
+extern "C" func ext_small(s: CSmall) -> CSmall
+extern "C" func ext_big(b: CBig, n: i32) -> CBig
+extern "C" func stag_c_small(s: CSmall) -> CSmall = s
+extern "C" func stag_c_mix16(m: CMix16, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: f64, h: f64) -> CMix16 = m
+extern "C" func stag_c_big(b: CBig) -> CBig = b
+func use_cabi(flag: bool) -> i64:
+    s := stag_c_small(CSmall { a: 1i32, b: 2.0f32 })
+    m := stag_c_mix16(CMix16 { a: 7, b: 1.5 }, 1, 2, 3, 4, 5, 6, 1.0, 2.0)
+    b := stag_c_big(CBig { x: 1, y: 2, z: 3, w: 4.0 })
+    if flag:
+        _ := ext_small(s)
+        _ := ext_big(b, 3i32)
+    return (s.a as i64) + m.a + b.x
+end
+static G_RO: i64 = 42
+static var G_RW: i64 = 7
+func cfg_calc(a: i64, b: i64 = 10, scale: i64 = 2) -> i64 = (a + b) * scale
+func pipe_inc(x: i64) -> i64 = x + 1
+record Counter:
+    val: i64
+    pub func make(v: i64) -> Counter = Counter { val: v }
+    pub func get(in self) -> i64 = self.val
+    pub func bump(mut self, d: i64):
+        self.val += d
+    end
+end
+extern packed record CPack9:
+    tag: u8
+    val: i64
+end
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+record Vec2:
+    x: i64
+    y: i64
+end
+@noinline
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+end
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+end
+record Guard:
+    id: i64
+end
+attach Guard : Drop:
+    func drop(mut self):
+        self.id = 0
+    end
+end
+@inline
+func k_2d(grid: []mut i64, rows: i64, cols: i64):
+    @novectorize
+    for i in 0..rows:
+        for j in 0..cols:
+            grid[i * cols + j] = i * 10 + j
+        end
+    end
+end
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+func main() -> i32:
+    var acc: i64 = CT_RES
+    defer acc += 1
+    g := Guard { id: acc }
+    acc += g.id
+    res := outcome.Outcome[i64, i32].Ok(acc)
+    acc += match res:
+        case kit.outcome.Outcome.Ok(v): v
+        case kit.outcome.Outcome.Err(_e): 0
+    end
+    var ctr = Counter.make(G_RO + G_RW)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    tup := (acc, (acc + 1, true))
+    (t0, (t1, t2)) := tup
+    acc += if t2 then (t0 + t1 + tup.1.0) else (do { tmp := t0 ^ 3; tmp })
+    acc = acc |> pipe_inc |> cfg_calc(5)
+    lv := @blk: loop:
+        break @blk (acc & 15) + 1
+    end
+    acc += lv
+    var fa: [4]i64 = [1, 2, 3, 4]
+    sl := fa[1..3]
+    var u8v: u8 = 0x1Fu8
+    var u16v: u16 = 0b1010u16 + 0o17u16
+    var u32v: u32 = (~(u8v as u32)) & 0xFFu32
+    var f32v: f32 = 1.5f32 + 2.25f32
+    acc += sl[0] + (u16v as i64) + (u32v as i64) + (f32v as i64) + (fa.len as i64)
+    var fp: func(i64) -> i64 = pipe_inc
+    acc += fp(acc)
+    acc += match (acc & 7):
+        case 0: 10
+        case 1: 20
+        case 2: 30
+        else: 40
+    end
+    acc += match:
+        case acc > 10: 1
+        case acc < 0: -1
+        else: 0
+    end
+    return (acc & 127) as i32
+end

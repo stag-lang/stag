@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native test suite for kit.io.
+use kit.check
+use kit.io
+use kit.io (File)
+use kit.outcome (Outcome)
+
+test "write_file, file_exists, append_file, read_file, read_lines, and remove_file":
+    p := "stag_kit_io_test_tmp.txt"
+    _ := io.remove_file(p)
+    check.eq_bool(io.file_exists(p), false, "file does not exist initially")
+
+    w_res := io.write_file(p, "line1\nline2\n")
+    check.is_ok(&w_res, "write_file succeeds")
+    check.eq_bool(io.file_exists(p), true, "file exists after write")
+
+    a_res := io.append_file(p, "line3\n")
+    check.is_ok(&a_res, "append_file succeeds")
+
+    r_res := io.read_file(p)
+    check.is_ok(&r_res, "read_file succeeds")
+    content := r_res.unwrap()
+    check.eq_text(&content, "line1\nline2\nline3\n", "file content matches write + append")
+
+    lines_res := io.read_lines(p)
+    check.is_ok(&lines_res, "read_lines succeeds")
+    lines := lines_res.unwrap()
+    check.eq_i64(lines.len(), 3, "three lines read")
+    check.eq_text(lines.get(0).unwrap(), "line1", "line 0")
+    check.eq_text(lines.get(1).unwrap(), "line2", "line 1")
+    check.eq_text(lines.get(2).unwrap(), "line3", "line 2")
+
+    check.eq_bool(io.remove_file(p), true, "remove_file succeeds")
+    check.eq_bool(io.file_exists(p), false, "file removed")
+
+test "File handle open_write, write_str, flush, close, and open_read":
+    p := "stag_kit_io_handle_tmp.txt"
+    _ := io.remove_file(p)
+
+    do:
+        var f = File.open_write(p).unwrap()
+        check.eq_bool(f.is_open(), true, "writer open")
+        wb := f.write_str("hello stag io")
+        check.is_ok(&wb, "write_str ok")
+        fl := f.flush()
+        check.is_ok(&fl, "flush ok")
+        f.close()
+        check.eq_bool(f.is_open(), false, "closed handle reports false")
+
+    do:
+        var rf = File.open_read(p).unwrap()
+        check.eq_bool(rf.is_open(), true, "reader open")
+        body := rf.read_all().unwrap()
+        check.eq_text(&body, "hello stag io", "read_all matches written data")
+
+    _ := io.remove_file(p)
+
+    missing := io.read_file("nonexistent_stag_io_file_xyz_999.txt")
+    check.is_err(&missing, "reading missing file returns Err")

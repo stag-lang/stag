@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Static-dispatch traits, supertraits, default methods, and generic bounds demonstration.
+trait Eq:
+    func eq(in self, other: *Self) -> bool
+
+    func ne(in self, other: *Self) -> bool = !self.eq(other)
+
+trait Ord : Eq:
+    func cmp(in self, other: *Self) -> i32
+
+trait Zero:
+    func zero() -> Self
+
+record Pair[A, B]:
+    first: A
+    second: B
+
+attach i64 : Eq:
+    func eq(in self, other: *Self) -> bool = *self == *other
+
+attach i64 : Ord:
+    func cmp(in self, other: *Self) -> i32:
+        match:
+            case *self < *other: -1
+            case *self > *other: 1
+            else: 0
+
+attach i64 : Zero:
+    func zero() -> Self = 0
+
+attach[A: Eq, B: Eq] Pair[A, B] : Eq:
+    func eq(in self, other: *Self) -> bool = self.first.eq(&other.first) && self.second.eq(&other.second)
+
+attach[A: Ord, B: Ord] Pair[A, B] : Ord:
+    func cmp(in self, other: *Self) -> i32:
+        c := self.first.cmp(&other.first)
+        if c != 0:
+            c
+        else:
+            self.second.cmp(&other.second)
+
+func max_of[T: Ord](a: T, b: T) -> T:
+    if a.cmp(&b) >= 0:
+        a
+    else:
+        b
+
+func zero_pair[T: Zero]() -> Pair[T, T] = Pair { first: T.zero(), second: T.zero() }
+
+func main() -> i32:
+    z := zero_pair[i64]()
+    p1 := Pair { first: 2i64, second: 15i64 }
+    p2 := Pair { first: 2i64, second: 40i64 }
+    best := max_of(p1, p2)
+    if p1.ne(&p2) && z.first == 0:
+        (best.first + best.second) as i32
+    else:
+        // 42
+        1

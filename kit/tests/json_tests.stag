@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Standard Kit test suite for `kit.json`:
+// RFC 8259 parsing and validation, UTF-16 surrogate pairs, UTF-8 validation,
+// exact 64-bit integers and IEEE-754 floats, RFC 6901 JSON Pointer, DOM mutation,
+// compact and pretty serialization, and a timed large-document benchmark.
+// Run with: stagc --test kit/tests/json_tests.stag
+use kit.check
+use kit.io (Console)
+use kit.json
+use kit.json (Json)
+use kit.maybe (Maybe)
+use kit.outcome (Outcome)
+use kit.text (Text)
+use kit.time (Timer)
+
+func must_parse(raw: str) -> Json:
+    match json.parse(raw):
+        case Outcome.Ok(doc): doc
+        case Outcome.Err(e): check.fail(e.as_str())
+
+func assert_invalid(raw: str, label: str):
+    if json.parse(raw).is_ok():
+        msg := f"expected parse error for {label}"
+        check.fail(msg.as_str())
+    if json.validate(raw).is_ok():
+        msg := f"expected validate error for {label}"
+        check.fail(msg.as_str())
+
+test "primitives and RFC 8259 whitespace":
+    n := must_parse("  \t\r\n null \r\n\t ")
+    check.ok(n.is_null())
+    check.ok(!n.is_bool())
+    check.ok(!n.is_number())
+    t := must_parse("true")
+    check.ok(t.is_bool())
+    check.eq_bool(t.as_bool().unwrap(), true, "true value")
+    f := must_parse("\n\tfalse\r\n")
+    check.ok(f.is_bool())
+    check.eq_bool(f.as_bool().unwrap(), false, "false value")
+    check.ok(json.validate(" \t\r\n true \n ").is_ok())
+    // Non-RFC-8259 whitespace (form feed 0x0C, vertical tab 0x0B) must fail.
+    var bad_ff = Text.new()
+    bad_ff.push_byte(12u8)
+    bad_ff.push_str("null")
+    assert_invalid(bad_ff.as_str(), "form feed whitespace")
+    var bad_vt = Text.new()
+    bad_vt.push_byte(11u8)
+    bad_vt.push_str("true")
+    assert_invalid(bad_vt.as_str(), "vertical tab whitespace")
+
+test "exact 64-bit integers and IEEE-754 floats":
+    z := must_parse("0")
+    check.ok(z.is_int())
+    check.ok(z.is_number())
+    check.eq_i64(z.as_int().unwrap(), 0, "zero int")
+    nz := must_parse("-0")
+    check.eq_i64(nz.as_i64().unwrap(), 0, "negative zero")
+    imax := must_parse("9223372036854775807")
+    check.ok(imax.is_int())
+    check.eq_i64(imax.as_int().unwrap(), 9223372036854775807, "i64 max exact")
+    imax_s := imax.stringify()
+    check.eq_text(&imax_s, "9223372036854775807", "i64 max stringify")
+    imin := must_parse("-9223372036854775808")
+    check.ok(imin.is_int())
+    check.eq_i64(imin.as_int().unwrap(), -9223372036854775808i64, "i64 min exact")
+    imin_s := imin.stringify()
+    check.eq_text(&imin_s, "-9223372036854775808", "i64 min stringify")
+    // Beyond signed i64 promotes cleanly to f64 without losing validity.
+    big := must_parse("9223372036854775808")
+    check.ok(big.is_float())
+    check.ok(big.is_number())
+    check.ok(big.as_int().is_none())
+    check.ok(big.as_i64().is_none())
+    check.near_f64(big.as_f64().unwrap(), 9.2233720368547758e+18, 1024.0, "i64 max + 1 as f64")
+    // Precision above 2^53 is preserved for Json.Int.
+    p53 := must_parse("9007199254740993")
+    check.ok(p53.is_int())
+    check.eq_i64(p53.as_int().unwrap(), 9007199254740993, "2^53 + 1 exact")
+    // Floats and shortest-verified round-trip.
+    f01 := must_parse("0.1")
+    check.ok(f01.is_float())
+    f01_s := f01.stringify()
+    check.eq_text(&f01_s, "0.1", "0.1 shortest representation")
+    pi := must_parse("3.141592653589793")
+    check.near_f64(pi.as_f64().unwrap(), 3.1415926535897931, 0.0, "pi exact")
+    pi2 := must_parse(pi.stringify().as_str())
+    check.near_f64(pi2.as_f64().unwrap(), 3.1415926535897931, 0.0, "pi bit-exact round-trip")
+    sci := must_parse("-2.5e+4")
+    check.near_f64(sci.as_num().unwrap(), -25000.0, 0.0001, "scientific notation")
+    tiny := must_parse("1E-300")
+    check.assert(tiny.as_f64().unwrap() > 0.0 && tiny.as_f64().unwrap() < 9.9999999999999999e-300, "1E-300")
+    huge := must_parse("1e300")
+    check.ok(huge.as_i64().is_none())
+    // Overflow to infinity rejected by parse.
+    check.ok(json.parse("1e400").is_err())
+    check.ok(json.parse("-1e400").is_err())
+    // Malformed numbers rejected by both parse and validate.
+    assert_invalid("01", "leading zero")
+    assert_invalid("-01", "negative leading zero")
+    assert_invalid("+1", "leading plus")
+    assert_invalid(".5", "leading dot")
+    assert_invalid("1.", "trailing dot")
+    assert_invalid("1e", "empty exponent")
+    assert_invalid("1e+", "exponent sign only")
+    assert_invalid("1e-", "exponent minus only")
+    assert_invalid("-", "bare minus")
+    assert_invalid("NaN", "NaN literal")
+    assert_invalid("Infinity", "Infinity literal")
+    assert_invalid("0x10", "hex literal")
+
+test "strings, escapes, UTF-16 surrogate pairs, and strict UTF-8":
+    empty := must_parse("\"\"")
+    check.eq_str(empty.as_str().unwrap(), "", "empty string")
+    plain := must_parse("\"fast path without any escapes 0123456789\"")
+    check.eq_str(plain.as_str().unwrap(), "fast path without any escapes 0123456789", "plain fast-path string")
+    esc := must_parse("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"")
+    es := esc.as_str().unwrap()
+    check.eq_i64(es.len, 8, "8 escaped bytes")
+    check.eq_i64(es[0] as i64, 34, "quote")
+    check.eq_i64(es[1] as i64, 92, "backslash")
+    check.eq_i64(es[2] as i64, 47, "slash")
+    check.eq_i64(es[3] as i64, 8, "backspace")
+    check.eq_i64(es[4] as i64, 12, "form feed")
+    check.eq_i64(es[5] as i64, 10, "newline")
+    check.eq_i64(es[6] as i64, 13, "carriage return")
+    check.eq_i64(es[7] as i64, 9, "tab")
+    // BMP Unicode escapes: ASCII, 2-byte (U+00E9), 3-byte (U+20AC).
+    bmp := must_parse("\"\\u0041\\u00e9\\u20AC\"")
+    bs := bmp.as_str().unwrap()
+    check.eq_i64(bs.len, 6, "1 + 2 + 3 UTF-8 bytes")
+    check.eq_i64(bs[0] as i64, 65, "A")
+    check.eq_i64(bs[1] as i64, 195, "e-acute byte 0")
+    check.eq_i64(bs[2] as i64, 169, "e-acute byte 1")
+    check.eq_i64(bs[3] as i64, 226, "euro byte 0")
+    check.eq_i64(bs[4] as i64, 130, "euro byte 1")
+    check.eq_i64(bs[5] as i64, 172, "euro byte 2")
+    // Supplementary plane UTF-16 surrogate pairs -> 4-byte UTF-8.
+    // U+1F600 (grinning face) = \uD83D\uDE00 -> F0 9F 98 80
+    emoji := must_parse("\"hi \\uD83D\\uDE00!\"")
+    ems := emoji.as_str().unwrap()
+    check.eq_i64(ems.len, 8, "3 + 4 + 1 bytes")
+    check.eq_i64(ems[3] as i64, 240, "emoji b0")
+    check.eq_i64(ems[4] as i64, 159, "emoji b1")
+    check.eq_i64(ems[5] as i64, 152, "emoji b2")
+    check.eq_i64(ems[6] as i64, 128, "emoji b3")
+    // Boundary surrogate pairs: U+10000 (\uD800\uDC00) and U+10FFFF (\uDBFF\uDFFF).
+    lo_sup := must_parse("\"\\uD800\\uDC00\"")
+    ls := lo_sup.as_str().unwrap()
+    check.eq_i64(ls.len, 4, "U+10000 len")
+    check.eq_i64(ls[0] as i64, 240, "U+10000 b0")
+    check.eq_i64(ls[1] as i64, 144, "U+10000 b1")
+    check.eq_i64(ls[2] as i64, 128, "U+10000 b2")
+    check.eq_i64(ls[3] as i64, 128, "U+10000 b3")
+    hi_sup := must_parse("\"\\uDBFF\\uDFFF\"")
+    hs := hi_sup.as_str().unwrap()
+    check.eq_i64(hs.len, 4, "U+10FFFF len")
+    check.eq_i64(hs[0] as i64, 244, "U+10FFFF b0")
+    check.eq_i64(hs[1] as i64, 143, "U+10FFFF b1")
+    check.eq_i64(hs[2] as i64, 191, "U+10FFFF b2")
+    check.eq_i64(hs[3] as i64, 191, "U+10FFFF b3")
+    // Round-trip raw 4-byte UTF-8 and control character escapes (\u0000, \u001f).
+    rt_emoji := must_parse(emoji.stringify().as_str())
+    check.ok(rt_emoji.equals(&emoji))
+    ctrl := must_parse("\"\\u0000\\u001f\"")
+    cs := ctrl.as_str().unwrap()
+    check.eq_i64(cs.len, 2, "control bytes len")
+    check.eq_i64(cs[0] as i64, 0, "NUL byte")
+    check.eq_i64(cs[1] as i64, 31, "0x1F byte")
+    ctrl_s := ctrl.stringify()
+    check.eq_text(&ctrl_s, "\"\\u0000\\u001f\"", "control char escaping")
+    // Unpaired surrogates and invalid escapes must be rejected.
+    assert_invalid("\"\\uD800\"", "lone high surrogate at end")
+    assert_invalid("\"\\uD800abc\"", "lone high surrogate before text")
+    assert_invalid("\"\\uD800\\u0041\"", "high surrogate followed by BMP")
+    assert_invalid("\"\\uD800\\uD800\"", "two high surrogates")
+    assert_invalid("\"\\uDC00\"", "lone low surrogate")
+    assert_invalid("\"\\uDFFF\"", "lone high-end low surrogate")
+    assert_invalid("\"\\u12\"", "short unicode escape")
+    assert_invalid("\"\\u123G\"", "non-hex unicode escape")
+    assert_invalid("\"\\x41\"", "unknown escape \\x")
+    assert_invalid("\"unterminated", "unterminated string")
+    assert_invalid("\"raw\nnewline\"", "unescaped newline in string")
+    assert_invalid("\"raw\ttab\"", "unescaped tab in string")
+    // Invalid raw UTF-8 sequences must be rejected.
+    var bad_utf8_cont = Text.new()
+    bad_utf8_cont.push_byte(34u8)
+    bad_utf8_cont.push_byte(128u8)
+    bad_utf8_cont.push_byte(34u8)
+    assert_invalid(bad_utf8_cont.as_str(), "stray UTF-8 continuation byte")
+    var bad_utf8_overlong = Text.new()
+    bad_utf8_overlong.push_byte(34u8)
+    bad_utf8_overlong.push_byte(192u8)
+    bad_utf8_overlong.push_byte(175u8)
+    bad_utf8_overlong.push_byte(34u8)
+    assert_invalid(bad_utf8_overlong.as_str(), "overlong 2-byte UTF-8")
+    var bad_utf8_surr = Text.new()
+    bad_utf8_surr.push_byte(34u8)
+    bad_utf8_surr.push_byte(237u8)
+    bad_utf8_surr.push_byte(160u8)
+    bad_utf8_surr.push_byte(128u8)
+    bad_utf8_surr.push_byte(34u8)
+    assert_invalid(bad_utf8_surr.as_str(), "raw UTF-8 surrogate")
+    var bad_utf8_range = Text.new()
+    bad_utf8_range.push_byte(34u8)
+    bad_utf8_range.push_byte(245u8)
+    bad_utf8_range.push_byte(128u8)
+    bad_utf8_range.push_byte(128u8)
+    bad_utf8_range.push_byte(128u8)
+    bad_utf8_range.push_byte(34u8)
+    assert_invalid(bad_utf8_range.as_str(), "UTF-8 above U+10FFFF")
+
+test "containers, nesting limits, and line/col error diagnostics":
+    empty_a := must_parse("[]")
+    check.ok(empty_a.is_array())
+    check.ok(empty_a.is_empty())
+    empty_o := must_parse("{}")
+    check.ok(empty_o.is_object())
+    check.ok(empty_o.is_empty())
+    // Custom max depth: 4 nested arrays succeed at limit 5 (4 arrays + inner value) and fail at limit 4.
+    nested := "[[[[1]]]]"
+    check.ok(json.parse_with_max_depth(nested, 5).is_ok())
+    check.ok(json.validate_with_max_depth(nested, 5).is_ok())
+    check.ok(json.parse_with_max_depth(nested, 4).is_err())
+    check.ok(json.validate_with_max_depth(nested, 4).is_err())
+    // Default depth 128 rejects 200-deep nesting cleanly.
+    var deep = Text.with_cap(400)
+    deep.push_repeat(91u8, 200)
+    deep.push_repeat(93u8, 200)
+    assert_invalid(deep.as_str(), "200-deep nesting")
+    // Error reporting includes exact line and column numbers.
+    bad_multiline := "{\n  \"a\": 1,\n  \"b\": ]\n}"
+    match json.parse(bad_multiline):
+        case Outcome.Ok(_): check.fail("expected parse error on multiline input")
+        case Outcome.Err(msg):
+            check.contains_str(msg.as_str(), "line 3", "error line number")
+            check.contains_str(msg.as_str(), "col 8", "error column number")
+    // Trailing commas, missing colons, trailing garbage.
+    assert_invalid("", "empty input")
+    assert_invalid("   ", "whitespace only")
+    assert_invalid("[1, 2,]", "array trailing comma")
+    assert_invalid("{\"a\": 1,}", "object trailing comma")
+    assert_invalid("{\"a\" 1}", "missing colon")
+    assert_invalid("{1: \"a\"}", "non-string object key")
+    assert_invalid("[1 2]", "missing array comma")
+    assert_invalid("{\"a\": 1} extra", "trailing content")
+    assert_invalid("tru", "truncated true")
+    assert_invalid("fals", "truncated false")
+    assert_invalid("nul", "truncated null")
+
+test "RFC 6901 JSON Pointer lookup and mutable navigation":
+    // Official RFC 6901 Section 5 test document.
+    raw := "{\"foo\":[\"bar\",\"baz\"],\"\":0,\"a/b\":1,\"c%d\":2,\"e^f\":3,\"g|h\":4,\"i\\\\j\":5,\"k\\\"l\":6,\" \":7,\"m~n\":8,\"~1\":9}"
+    var doc = must_parse(raw)
+    check.ok(doc.pointer("").unwrap().is_object())
+    check.eq_i64(doc.pointer("/foo").unwrap().len(), 2, "/foo len")
+    check.eq_str(doc.pointer("/foo/0").unwrap().as_str().unwrap(), "bar", "/foo/0")
+    check.eq_str(doc.pointer("/foo/1").unwrap().as_str().unwrap(), "baz", "/foo/1")
+    check.eq_i64(doc.pointer("/").unwrap().as_int().unwrap(), 0, "empty key /")
+    check.eq_i64(doc.pointer("/a~1b").unwrap().as_int().unwrap(), 1, "/a~1b")
+    check.eq_i64(doc.pointer("/c%d").unwrap().as_int().unwrap(), 2, "/c%d")
+    check.eq_i64(doc.pointer("/e^f").unwrap().as_int().unwrap(), 3, "/e^f")
+    check.eq_i64(doc.pointer("/g|h").unwrap().as_int().unwrap(), 4, "/g|h")
+    check.eq_i64(doc.pointer("/i\\j").unwrap().as_int().unwrap(), 5, "/i\\j")
+    check.eq_i64(doc.pointer("/k\"l").unwrap().as_int().unwrap(), 6, "/k\"l")
+    check.eq_i64(doc.pointer("/ ").unwrap().as_int().unwrap(), 7, "/ space")
+    check.eq_i64(doc.pointer("/m~0n").unwrap().as_int().unwrap(), 8, "/m~0n")
+    // RFC 6901 ordering: ~01 must decode to "~1", not "/".
+    check.eq_i64(doc.pointer("/~01").unwrap().as_int().unwrap(), 9, "/~01 ordering")
+    // Invalid pointers and out-of-range array indices return None.
+    check.ok(doc.pointer("foo").is_none())
+    check.ok(doc.pointer("/foo/01").is_none())
+    check.ok(doc.pointer("/foo/-").is_none())
+    check.ok(doc.pointer("/foo/2").is_none())
+    check.ok(doc.pointer("/foo/abc").is_none())
+    check.ok(doc.pointer("/a~2b").is_none())
+    check.ok(doc.pointer("/a~").is_none())
+    check.ok(doc.pointer("/missing/deep").is_none())
+    // Mutable pointer navigation updates value in place.
+    match doc.pointer_mut("/foo"):
+        case Maybe.Some(arr): check.ok(arr.push(Json.str_val("qux")))
+        case Maybe.None: check.fail("missing /foo")
+    check.eq_str(doc.pointer("/foo/2").unwrap().as_str().unwrap(), "qux", "mutated via pointer_mut")
+
+test "DOM builders, mutation, removal, deep clone, and structural equality":
+    var root = Json.object_with_cap(8)
+    check.ok(root.set("name", Json.str_val("stag")))
+    check.ok(root.set("version", Json.int_val(18)))
+    check.ok(root.set("stable", Json.bool_val(true)))
+    check.ok(root.set("extra", Json.null_val()))
+    var scores = Json.array_with_cap(4)
+    check.ok(scores.push(Json.int_val(10)))
+    check.ok(scores.push(Json.float_val(20.5)))
+    check.ok(scores.push(Json.int_val(30)))
+    check.ok(root.set("scores", scores))
+    check.ok(root.has_key("name"))
+    check.ok(!root.has_key("absent"))
+    check.eq_i64(root.len(), 5, "root key count")
+    // Pushing to an object or setting on an array returns false without leaking val.
+    check.ok(!root.push(Json.str_val("dropped cleanly")))
+    // Deep clone is equal and independent of later mutations.
+    var copy = root.clone()
+    check.ok(root.equals(&copy))
+    check.ok(root == copy)
+    removed := copy.remove_key("extra")
+    check.ok(removed.is_some())
+    check.ok(removed.unwrap().is_null())
+    check.ok(!copy.has_key("extra"))
+    check.ok(root.has_key("extra"))
+    check.ok(!(root == copy))
+    // Structural equality is independent of object key insertion order.
+    a := must_parse("{\"a\":1,\"b\":[true,null,{\"x\":42}]}")
+    b := must_parse("{\"b\":[true,null,{\"x\":42.0}],\"a\":1}")
+    check.ok(a == b)
+    // Precision boundary equality: 2^53 + 1 != 2^53 as f64.
+    exact_hi := Json.int_val(9007199254740993)
+    approx_hi := Json.float_val(9007199254740992.0)
+    check.ok(!exact_hi.equals(&approx_hi))
+
+test "compact and pretty serialization round-trip":
+    raw := "{\"empty_arr\":[],\"empty_obj\":{},\"nums\":[1,-2,3.5],\"nested\":{\"ok\":true,\"msg\":\"a\\nb\\\"c\"}}"
+    doc := must_parse(raw)
+    compact := doc.stringify()
+    pretty2 := doc.stringify_pretty(2)
+    pretty4 := doc.stringify_pretty(4)
+    pretty0 := doc.stringify_pretty(0)
+    check.contains_str(pretty2.as_str(), "\n  \"", "indent 2 newline")
+    check.contains_str(pretty4.as_str(), "\n    \"", "indent 4 newline")
+    check.contains_str(pretty2.as_str(), "[]", "compact empty array in pretty mode")
+    check.contains_str(pretty2.as_str(), "{}", "compact empty object in pretty mode")
+    check.eq_text(&pretty0, compact.as_str(), "indent 0 matches compact")
+    reparsed_compact := must_parse(compact.as_str())
+    reparsed_pretty := must_parse(pretty2.as_str())
+    check.ok(doc == reparsed_compact)
+    check.ok(doc == reparsed_pretty)
+    // Non-finite floats serialize safely as null rather than invalid JSON.
+    inf_val := Json.float_val(1e+308 * 10.0)
+    inf_s := inf_val.stringify()
+    check.eq_text(&inf_s, "null", "infinity serializes as null")
+    nan_val := Json.float_val(1e+308 * 10.0 - 1e+308 * 10.0)
+    nan_s := nan_val.stringify()
+    check.eq_text(&nan_s, "null", "NaN serializes as null")
+
+test "large document parse, validate, stringify, and pointer benchmark":
+    // Build a realistic 1,000-record payload (~300 KB).
+    record_count: i64 := 1000
+    var payload = Text.with_cap(320000)
+    payload.push_str("{\"service\":\"telemetry\",\"records\":[")
+    for i in 0..record_count:
+        if i > 0:
+            payload.push_byte(44u8)
+        payload.push_str("{\"id\":")
+        payload.push_i64(i)
+        payload.push_str(",\"user\":\"user_")
+        payload.push_i64(i)
+        payload.push_str("\",\"active\":")
+        if i % 2 == 0:
+            payload.push_str("true")
+        else:
+            payload.push_str("false")
+        payload.push_str(",\"score\":")
+        payload.push_i64(i * 13 % 1000)
+        payload.push_str(".25,\"note\":\"line1\\nline2 \\u0053tag\",\"tags\":[\"alpha\",\"beta\",\"gamma\"],\"meta\":{\"region\":\"us-east\",\"retries\":")
+        payload.push_i64(i % 5)
+        payload.push_str(",\"error\":null}}")
+    payload.push_str("]}")
+    payload_bytes := payload.len()
+    check.gt_i64(payload_bytes, 150000, "benchmark payload size")
+    // 1. Validate throughput.
+    t_val := Timer.start()
+    val_res := json.validate(payload.as_str())
+    val_us := t_val.elapsed_us()
+    check.ok(val_res.is_ok())
+    // 2. Full DOM parse throughput.
+    t_parse := Timer.start()
+    doc := must_parse(payload.as_str())
+    parse_us := t_parse.elapsed_us()
+    // 3. Verify parsed contents & pointer traversal.
+    recs := doc.pointer("/records").unwrap()
+    check.eq_i64(recs.len(), record_count, "parsed 1000 records")
+    var id_sum: i64 = 0
+    for i in 0..record_count:
+        rec := recs.get_index(i).unwrap()
+        id_sum += rec.get_key("id").unwrap().as_int().unwrap()
+    check.eq_i64(id_sum, record_count * (record_count - 1) / 2, "sum of record ids")
+    last_region := doc.pointer("/records/999/meta/region").unwrap().as_str().unwrap()
+    check.eq_str(last_region, "us-east", "deep pointer into 1000th record")
+    last_note := doc.pointer("/records/999/note").unwrap().as_str().unwrap()
+    check.eq_str(last_note, "line1\nline2 Stag", "escaped note decoded")
+    // 4. Compact stringify throughput & round-trip validation.
+    t_ser := Timer.start()
+    out := doc.stringify_with_cap(payload_bytes)
+    ser_us := t_ser.elapsed_us()
+    check.ok(json.validate(out.as_str()).is_ok())
+    val_ms := val_us as f64 / 1000.0
+    parse_ms := parse_us as f64 / 1000.0
+    ser_ms := ser_us as f64 / 1000.0
+    summary := f"  [bench] {payload_bytes} bytes: validate={val_ms} ms, parse={parse_ms} ms, stringify={ser_ms} ms"
+    Console.println(summary.as_str())

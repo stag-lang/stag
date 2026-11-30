@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+func find_pair(limit: i64, target: i64) -> i64:
+    var i = 1
+    @outer: loop:
+        if i > limit:
+            break @outer -1
+        var j = 1
+        while j <= limit:
+            if i * j == target:
+                break @outer i * 100 + j
+            j += 1
+        i += 1
+
+func main() -> i32:
+    packed := find_pair(10, 21)
+    (packed % 256) as i32

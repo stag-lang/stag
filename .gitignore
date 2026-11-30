@@ -1,0 +1,61 @@
+# Build directories & CMake / Ninja artifacts
+build/
+build_*/
+cmake-build-*/
+dist/
+release/
+out/
+compile_commands.json
+.ninja_deps
+.ninja_log
+CMakeCache.txt
+CMakeFiles/
+
+# Installer & release packaging intermediates
+installer/payload/
+stag-setup-*
+*.msi
+
+# Archived parser snapshots (excluded from VCS)
+snapshots/
+
+# Compiled binaries, objects, debug info & archives
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.d
+*.s
+*.ll
+*.bc
+
+# Editor, IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary test outputs, logs, and standalone fuzzer runtime outputs
+*.tmp
+*.log
+*.out
+*.profraw
+*.profdata
+Hunted.txt
+log.txt
+tools/fuzzer/build/
+tools/fuzzer/corpus/
+tools/fuzzer/crashes/
+tools/fuzzer/local/
+tools/fuzzer/profiles/

@@ -1,0 +1,69 @@
+// auto-exported fuzzer regression | kind=HANG_TIMEOUT | engine=AFL++ | sig=0x48d8e442421caf8c
+use kit.outcome
+use kit.text (Text)
+extern union CUnion:
+    as_i64: i64
+    as_f64: f64
+    as_u8: [8]u8
+extern "C" func ext_union(u: CUnion) -> i64
+extern "C" func stag_c_union(u: CUnion) -> CUnion = u
+func use_cunion(u: CUnion, flag: bool) -> i64:
+    u2 := stag_c_union(u)
+    if flag:
+        return ext_union(u2)
+    return 0
+record Vec2:
+    x: i64
+    y: i64
+@hot
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y
+func vec_bump(px: *mut i64, d: i64):
+    *px += d
+record Guard:
+    id: i64
+attach Guard : Drop:
+    func drop(mut self):
+        self.id = 0
+choice Msg:
+    Empty
+    Val(i64)
+    Pair { a: i64, b: i64 }
+@hot
+func k_pzone(src: []i64) -> bool:
+    var found = false
+    for i in 0..src.len:
+        zone lz:
+            t := lz.alloc[i64](4)
+            t[0] = src[i]
+            if t[0] > 42:
+                found = true
+    return found
+func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c
+func main() -> i32:
+    var acc: i64 = 27
+    defer acc += 1
+    g := Guard { id: acc }
+    acc += g.id
+    m := Msg.Empty
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    res := outcome.Outcome[i64, i32].Ok(acc)
+    acc += match res:
+        case outcome.Outcome.Ok(v): v
+        case outcome.Outcome.Err(_e): 0
+    zone z:
+        arr := z.alloc[i64](16)
+        for i in 0..16:
+            arr[i] = i + acc
+        acc += arr[3]
+        s := f"v={arr[0]}"
+        if s == "v=0":
+            acc += 1
+    acc += match:
+        case acc > 10: 1
+        case acc < 0: -1
+        else: 0
+    return (acc & 127) as i32

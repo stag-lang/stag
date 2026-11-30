@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit: wall-clock timestamps, monotonic high-resolution clocks,
+// duration helpers, stopwatch timer, and sleep utilities.
+pub const NANOS_PER_MICRO: i64 = 1000
+pub const NANOS_PER_MILLI: i64 = 1000000
+pub const NANOS_PER_SECOND: i64 = 1000000000
+pub const MICROS_PER_MILLI: i64 = 1000
+pub const MICROS_PER_SECOND: i64 = 1000000
+pub const MILLIS_PER_SECOND: i64 = 1000
+const TIME_UTC_BASE: i32 = 1i32
+const CLOCK_MONOTONIC_ID: i32 = 1i32
+
+// Matches 64-bit struct timespec on LP64 (Linux/macOS) and little-endian LLP64
+// (Windows UCRT/MinGW, where tv_nsec is a 32-bit long followed by 4 padding bytes
+// that remain zero when zero-initialized prior to each call).
+record Timespec:
+    tv_sec: i64
+    tv_nsec: i64
+
+extern func time(out_ptr: *mut i64) -> i64
+extern func difftime(t1: i64, t0: i64) -> f64
+extern func timespec_get(ts: *mut Timespec, base: i32) -> i32
+extern func clock_gettime(clk_id: i32, ts: *mut Timespec) -> i32
+extern func nanosleep(req: *Timespec, rem: *mut Timespec) -> i32
+
+func read_utc_timespec() -> Timespec:
+    var ts = Timespec { tv_sec: 0, tv_nsec: 0 }
+    if timespec_get(&mut ts, TIME_UTC_BASE) != 0i32:
+        return ts
+    Timespec { tv_sec: time(null as *mut i64), tv_nsec: 0 }
+
+func read_monotonic_timespec() -> Timespec:
+    var ts = Timespec { tv_sec: 0, tv_nsec: 0 }
+    if clock_gettime(CLOCK_MONOTONIC_ID, &mut ts) == 0i32:
+        return ts
+    read_utc_timespec()
+
+// Wall-clock Unix epoch timestamps.
+pub func unix_seconds() -> i64:
+    time(null as *mut i64)
+
+pub func unix_millis() -> i64:
+    ts := read_utc_timespec()
+    ts.tv_sec * MILLIS_PER_SECOND + ts.tv_nsec / NANOS_PER_MILLI
+
+pub func unix_micros() -> i64:
+    ts := read_utc_timespec()
+    ts.tv_sec * MICROS_PER_SECOND + ts.tv_nsec / NANOS_PER_MICRO
+
+pub func unix_nanos() -> i64:
+    ts := read_utc_timespec()
+    ts.tv_sec * NANOS_PER_SECOND + ts.tv_nsec
+
+pub func now_ms() -> i64 = unix_millis()
+
+pub func now_us() -> i64 = unix_micros()
+
+pub func now_ns() -> i64 = unix_nanos()
+
+pub func diff_seconds(end_ts: i64, start_ts: i64) -> f64:
+    difftime(end_ts, start_ts)
+
+// Monotonic clock timestamps (suitable for benchmarking and timeouts).
+pub func monotonic_ns() -> i64:
+    ts := read_monotonic_timespec()
+    ts.tv_sec * NANOS_PER_SECOND + ts.tv_nsec
+
+pub func monotonic_us() -> i64:
+    ts := read_monotonic_timespec()
+    ts.tv_sec * MICROS_PER_SECOND + ts.tv_nsec / NANOS_PER_MICRO
+
+pub func monotonic_ms() -> i64:
+    ts := read_monotonic_timespec()
+    ts.tv_sec * MILLIS_PER_SECOND + ts.tv_nsec / NANOS_PER_MILLI
+
+pub func monotonic_seconds() -> f64:
+    monotonic_ns() as f64 / 1000000000.0
+
+// Sleep helpers.
+pub func sleep_ns(ns: i64):
+    if ns <= 0:
+        return
+    req := Timespec { tv_sec: ns / NANOS_PER_SECOND, tv_nsec: ns % NANOS_PER_SECOND }
+    _ := nanosleep(&req, null as *mut Timespec)
+
+pub func sleep_us(us: i64):
+    if us <= 0:
+        return
+    req := Timespec { tv_sec: us / MICROS_PER_SECOND, tv_nsec: us % MICROS_PER_SECOND * NANOS_PER_MICRO }
+    _ := nanosleep(&req, null as *mut Timespec)
+
+pub func sleep_ms(ms: i64):
+    if ms <= 0:
+        return
+    req := Timespec { tv_sec: ms / MILLIS_PER_SECOND, tv_nsec: ms % MILLIS_PER_SECOND * NANOS_PER_MILLI }
+    _ := nanosleep(&req, null as *mut Timespec)
+
+pub func sleep_seconds(sec: i64):
+    if sec <= 0:
+        return
+    req := Timespec { tv_sec: sec, tv_nsec: 0 }
+    _ := nanosleep(&req, null as *mut Timespec)
+
+// Nanosecond-resolution elapsed duration value.
+pub record Duration:
+    nanos: i64
+
+attach Duration:
+    pub func zero() -> Duration = Duration { nanos: 0 }
+
+    pub func from_nanos(ns: i64) -> Duration:
+        Duration { nanos: if ns < 0 then 0 else ns }
+
+    pub func from_micros(us: i64) -> Duration:
+        Duration { nanos: if us < 0 then 0 else us * NANOS_PER_MICRO }
+
+    pub func from_millis(ms: i64) -> Duration:
+        Duration { nanos: if ms < 0 then 0 else ms * NANOS_PER_MILLI }
+
+    pub func from_seconds(sec: i64) -> Duration:
+        Duration { nanos: if sec < 0 then 0 else sec * NANOS_PER_SECOND }
+
+    pub func as_nanos(in self) -> i64 = self.nanos
+
+    pub func as_micros(in self) -> i64 = self.nanos / NANOS_PER_MICRO
+
+    pub func as_millis(in self) -> i64 = self.nanos / NANOS_PER_MILLI
+
+    pub func as_millis_f64(in self) -> f64 = self.nanos as f64 / 1000000.0
+
+    pub func as_seconds(in self) -> f64 = self.nanos as f64 / 1000000000.0
+
+    pub func is_zero(in self) -> bool = self.nanos == 0
+
+    pub func add(in self, other: Duration) -> Duration:
+        Duration { nanos: self.nanos + other.nanos }
+
+    pub func sub(in self, other: Duration) -> Duration:
+        d := self.nanos - other.nanos
+        Duration { nanos: if d < 0 then 0 else d }
+
+// High-resolution monotonic stopwatch timer.
+pub record Timer:
+    started_ns: i64
+
+attach Timer:
+    pub func start() -> Timer:
+        Timer { started_ns: monotonic_ns() }
+
+    pub func elapsed_ns(in self) -> i64:
+        dt := monotonic_ns() - self.started_ns
+        if dt < 0:
+            0
+        else:
+            dt
+
+    pub func elapsed_us(in self) -> i64:
+        self.elapsed_ns() / NANOS_PER_MICRO
+
+    pub func elapsed_ms(in self) -> i64:
+        self.elapsed_ns() / NANOS_PER_MILLI
+
+    pub func elapsed_ms_f64(in self) -> f64:
+        self.elapsed_ns() as f64 / 1000000.0
+
+    pub func elapsed_seconds(in self) -> f64:
+        self.elapsed_ns() as f64 / 1000000000.0
+
+    pub func elapsed(in self) -> Duration:
+        Duration.from_nanos(self.elapsed_ns())
+
+    pub func lap_ns(mut self) -> i64:
+        now := monotonic_ns()
+        dt := now - self.started_ns
+        self.started_ns = now
+        if dt < 0:
+            0
+        else:
+            dt
+
+    pub func lap_ms(mut self) -> i64:
+        self.lap_ns() / NANOS_PER_MILLI
+
+    pub func lap(mut self) -> Duration:
+        Duration.from_nanos(self.lap_ns())
+
+    pub func reset(mut self):
+        self.started_ns = monotonic_ns()

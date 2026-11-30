@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Stag Language Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Stag Standard Kit: low-level memory manipulation utilities.
+extern func memcmp(a: *u8, b: *u8, n: u64) -> i32
+
+pub const func size_of[T]() -> i64 = sizeof(T)
+
+pub const func align_of[T]() -> i64 = alignof(T)
+
+pub func swap[T](a: *mut T, b: *mut T):
+    if a == b:
+        return
+    tmp := ptr_read(a)
+    ptr_write(a, ptr_read(b))
+    ptr_write(b, tmp)
+
+pub func replace[T](dst: *mut T, value: T) -> T:
+    old := ptr_read(dst)
+    ptr_write(dst, value)
+    old
+
+pub func zero_bytes(dst: *mut u8, len: i64):
+    if len > 0:
+        mem_set(dst, 0u8, len)
+
+pub func bytes_eq(a: *u8, b: *u8, len: i64) -> bool:
+    if len <= 0:
+        return true
+    memcmp(a, b, len as u64) == 0i32
+
+pub func bytes_cmp(a: *u8, b: *u8, len: i64) -> i32:
+    if len <= 0:
+        return 0i32
+    memcmp(a, b, len as u64)

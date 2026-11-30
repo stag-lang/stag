@@ -1,0 +1,9 @@
+# fuzzer regression: multi-line match and if-do assignment under required semicolons
+func main() -> i32:
+    var acc: i64 = 7
+    acc += match:
+        case acc > 10: 1
+        case acc < 0: -1
+        else: 0
+    acc += if acc > 0 then acc + 1 else (do { tmp := acc ^ 3; tmp })
+    return (acc & 127) as i32

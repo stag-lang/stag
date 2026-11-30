@@ -1,0 +1,64 @@
+// auto-exported fuzzer regression | kind=FORMATTER_NOT_IDEMPOTENT | engine=LIBFUZZER | sig=0x1b4e201f7a17908a
+const CT_BASE: i64 = 2;
+const CT_FLAG: bool = true;
+const func ct_sum(n: i64) -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        s += i * 2 + 1
+    m := Msg.Empty
+    acc += match m:
+        case Msg.Empty: 0
+        case Msg.Val(v): v * 2
+        case Msg.Pair { a, b }: a + b
+    zone z:
+        arr := z.alloc[i64](16)
+        for i in 0..16:
+            arr[i] = i + acc
+        acc += arr[3]
+        var esc: *i64 = null
+        esc = &arr[0]
+        _ := esc
+    var ctr = Counter.make(G_RO + self)
+    ctr.bump(3)
+    acc += ctr.get() + cfg_calc(acc, scale=3)
+    defer if acc > 0:
+        acc += 0
+    tup := (acc, (acc + 1, true))
+    (t0, (t1, t2)) := tup
+    acc += if t2 then (t0 + t1 + tup.1.0) else (do { tmp := t0 ^ 3; tmp })
+    acc += if t2 then (t0 + t1 + tup.1.0) else (do { tmp := t0 ^ 3; tmp })
+    return p.x * p.x + p.y * p.y
+    end
+end
+extern packed record CPack9:
+    tag: u8
+    val: i64
+end
+extern record COpaque
+extern "C" func stag_c_pack9(p: CPack9) -> CPack9 = p
+record Vec2:
+    x: i64
+    y: i64
+end
+@cold
+func vec_norm(p: *Vec2) -> i64:
+    return p.x * p.x + p.y * p.y;
+func k_red(xs: []i64) -> i64:
+    var acc: i64 = 1
+    @parallel
+    for i in 0..xs.len:
+        x :=  return acc
+end
+func main() -> i32:
+    var acc: i64 = CT_RES
+    defer acc += 1
+    @outer: for i in 0..4:
+        for j in 0..4:
+            if i + j > 4:
+                break @outer
+            acc += j
+        end
+    end
+    return (acc & 127) as i32
+end
