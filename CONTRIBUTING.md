@@ -167,12 +167,12 @@ Every pull request must pass the automated CI matrix (`.github/workflows/ci.yml`
 
 ## Release Process
 
-Maintainers publish releases through `.github/workflows/release.yml`. Ordinary pushes to `main` do not trigger a release. A release build runs only when:
+Maintainers publish releases through `.github/workflows/release.yml`. Ordinary pushes to `main` do not trigger a release. A release build and artifact upload runs when:
 
-1. A commit pushed to `main` contains an explicit directive such as `[release vX.Y.Z]` or a line `release: vX.Y.Z`, or
-2. The `Release Build & Publish` workflow is manually dispatched with a semantic version input.
+1. A maintainer creates or publishes a GitHub Release for a semantic version tag (e.g. `v0.2.0`) with their own release notes — the workflow builds and tests all four architectures and uploads all installers, archives, and `SHA256SUMS.txt` directly onto that release without modifying its notes, or
+2. A commit pushed to `main` includes `[release vX.Y.Z]` / `release: vX.Y.Z`, or the `Release Build & Publish` workflow is manually dispatched with a `tag` input.
 
-The workflow builds and runs `ctest` across all four target architectures, generates installers and portable archives, computes `SHA256SUMS.txt`, tags `vX.Y.Z`, and publishes the GitHub Release.
+The workflow builds and runs `ctest` across all four target architectures, generates installers and portable archives, computes `SHA256SUMS.txt`, and uploads all assets to the corresponding GitHub Release.
 
 ---
 

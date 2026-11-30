@@ -16,18 +16,22 @@
 name: Release Build & Publish
 
 # Ordinary commits pushed to `main` do NOT trigger a release build.
-# A release runs only when:
-#   1. A commit pushed to `main` includes a release directive with a semver version
-#      in its commit message, e.g. `[release v0.1.0]` or a line `release: v0.1.0`, OR
-#   2. The workflow is manually dispatched with an explicit version input.
+# A release build & asset upload runs when:
+#   1. A GitHub Release is created or published (reads its existing tag & keeps its notes intact), OR
+#   2. A commit pushed to `main` contains `[release vX.Y.Z]` or `release: vX.Y.Z` (uploads to that release), OR
+#   3. The workflow is manually dispatched with an existing release tag/version.
 on:
+  release:
+    types:
+      - created
+      - published
   push:
     branches:
       - main
   workflow_dispatch:
     inputs:
-      version:
-        description: "Semantic version to release (e.g. 0.1.0 or 0.1.0-rc.1)"
+      tag:
+        description: "Release tag to build and upload assets to (e.g. v0.2.0)"
         required: true
 
 permissions:
@@ -47,42 +51,56 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Parse version from dispatch input or commit message
+      - name: Parse tag and version from release event, dispatch input, or commit message
         id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
-          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DISPATCH_TAG: ${{ github.event.inputs.tag }}
         run: |
           python3 - <<'PY'
           import os, re, subprocess, sys
 
           SEMVER = r"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"
           event = os.environ["EVENT_NAME"]
+          tag = None
           version = None
 
-          if event == "workflow_dispatch":
-              raw = os.environ.get("DISPATCH_VERSION", "").strip().lstrip("vV")
-              if not re.fullmatch(SEMVER, raw):
-                  print(f"ERROR: invalid semantic version '{raw}'", file=sys.stderr)
+          if event == "release":
+              raw_tag = os.environ.get("RELEASE_TAG", "").strip()
+              raw_ver = raw_tag.lstrip("vV")
+              if not re.fullmatch(SEMVER, raw_ver):
+                  print(f"ERROR: invalid release tag '{raw_tag}'", file=sys.stderr)
                   sys.exit(1)
-              version = raw
+              tag = raw_tag
+              version = raw_ver
+          elif event == "workflow_dispatch":
+              raw_tag = os.environ.get("DISPATCH_TAG", "").strip()
+              raw_ver = raw_tag.lstrip("vV")
+              if not re.fullmatch(SEMVER, raw_ver):
+                  print(f"ERROR: invalid semantic version/tag '{raw_tag}'", file=sys.stderr)
+                  sys.exit(1)
+              tag = raw_tag if raw_tag.startswith(("v", "V")) else f"v{raw_ver}"
+              version = raw_ver
           else:
               msg = subprocess.check_output(["git", "log", "-1", "--pretty=%B"], text=True)
-              m = re.search(rf"\[release\s+v?{SEMVER}\]", msg, re.IGNORECASE)
+              m = re.search(rf"\[release\s+(v?{SEMVER})\]", msg, re.IGNORECASE)
               if not m:
-                  m = re.search(rf"^release:\s*v?{SEMVER}\s*$", msg, re.IGNORECASE | re.MULTILINE)
+                  m = re.search(rf"^release:\s*(v?{SEMVER})\s*$", msg, re.IGNORECASE | re.MULTILINE)
               if m:
-                  version = m.group(1)
+                  raw_tag = m.group(1)
+                  version = m.group(2)
+                  tag = raw_tag if raw_tag.startswith(("v", "V")) else f"v{version}"
 
           out_path = os.environ["GITHUB_OUTPUT"]
           with open(out_path, "a", encoding="utf-8") as out:
-              if version:
+              if version and tag:
                   prerelease = "true" if "-" in version else "false"
                   out.write("should_release=true\n")
                   out.write(f"version={version}\n")
-                  out.write(f"tag=v{version}\n")
+                  out.write(f"tag={tag}\n")
                   out.write(f"prerelease={prerelease}\n")
-                  print(f"Release directive detected: version={version}, tag=v{version}, prerelease={prerelease}")
+                  print(f"Release target detected: version={version}, tag={tag}, prerelease={prerelease}")
               else:
                   out.write("should_release=false\n")
                   print("No release directive in commit message; skipping release pipeline.")
@@ -268,65 +286,17 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create or update tag and GitHub Release
+      - name: Upload assets to GitHub Release
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git rev-parse "${TAG_NAME}" >/dev/null 2>&1; then
-            git tag -a "${TAG_NAME}" "${GITHUB_SHA}" -m "Stag ${TAG_NAME}"
-            git push origin "${TAG_NAME}"
-          fi
-
           EXTRA_FLAGS=()
           if [[ "${IS_PRERELEASE}" == "true" ]]; then
             EXTRA_FLAGS+=(--prerelease)
           fi
 
-          NOTES_FILE=""
-          if [[ "${RELEASE_VERSION}" == "0.1.0" ]]; then
-            NOTES_FILE="$(mktemp)"
-            cat > "${NOTES_FILE}" <<'EOF'
-          ## Stag v0.1.0 — Initial Release
-
-          Initial public release of the Stag systems programming language toolchain, built on LLVM and licensed under Apache-2.0.
-
-          ### Included Components
-          - **`stagc` compiler**: Ahead-of-time compilation to native executables, object files, assembly, and LLVM IR (`-O0` through `-O3`, `-Os`, `-Oz`) with generics, tagged unions (`choice`), traits, slices, compile-time evaluation, C FFI (`extern func`, `repr(C)`, `packed`, `union`), inline assembly, and DWARF/CodeView debug info (`-g`).
-          - **Static analysis & auto-parallelism**: Deterministic arena `zone` blocks, RAII `Drop` and `defer`, move/escape analysis (`--emit=mem`), dependence-proved loop auto-parallelization (`--par=auto|force|autotune`, `--emit=par`), runtime bounds/overflow/division checks (`--unchecked` to disable), and advisory hints (`--emit=hints`).
-          - **Embedded 18-module Standard Kit**: `alloc`, `args`, `check`, `hash`, `io`, `json`, `list`, `math`, `maybe`, `mem`, `outcome`, `path`, `rand`, `scribe`, `sys`, `table`, `text`, and `time` — compiled directly into `stagc` and verified by native Stag test suites (`--test`).
-          - **Language Server & C++20 Embedding API**: Standalone `stag-lsp` server (diagnostics, hover, definitions, symbols, signature help, Standard Kit completions) and public `<stag/Stag.hpp>` embedding interface. Note: source formatting (`--fmt-experimental`) is currently in beta.
-
-          ### Downloads
-          | Platform | Installer | Portable Archive |
-          | :--- | :--- | :--- |
-          | Windows (x64) | `stag-setup-0.1.0-windows-x64.exe` | `stag-0.1.0-windows-x64.zip` |
-          | Linux (x64) | `stag-setup-0.1.0-linux-x64.bin` | `stag-0.1.0-linux-x64.tar.gz` |
-          | Linux (arm64) | `stag-setup-0.1.0-linux-arm64.bin` | `stag-0.1.0-linux-arm64.tar.gz` |
-          | macOS (arm64) | — | `stag-0.1.0-macos-arm64.tar.gz` |
-
-          Verify downloaded files against `SHA256SUMS.txt` before installation:
-          ```bash
-          sha256sum -c SHA256SUMS.txt --ignore-missing
-          ```
-
-          ### Documentation
-          - Website: https://stag-lang.github.io
-          - Language & Compiler Guide: https://github.com/stag-lang/stag/blob/v0.1.0/docs/GUIDE.md
-          - C++20 Embedding API: https://github.com/stag-lang/stag/blob/v0.1.0/docs/EMBEDDING_API.md
-          EOF
+          # Upload directly to an existing GitHub Release without overwriting its notes.
+          # If the release does not exist yet for TAG_NAME, create it with GitHub auto-generated notes.
+          if ! gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release create "${TAG_NAME}" --target "${GITHUB_SHA}" --title "Stag ${TAG_NAME}" --generate-notes "${EXTRA_FLAGS[@]}"
           fi
-
-          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            if [[ -n "${NOTES_FILE}" ]]; then
-              gh release edit "${TAG_NAME}" --title "Stag ${TAG_NAME}" --notes-file "${NOTES_FILE}" "${EXTRA_FLAGS[@]}"
-            fi
-          else
-            if [[ -n "${NOTES_FILE}" ]]; then
-              gh release create "${TAG_NAME}" --title "Stag ${TAG_NAME}" --notes-file "${NOTES_FILE}" "${EXTRA_FLAGS[@]}"
-            else
-              gh release create "${TAG_NAME}" --title "Stag ${TAG_NAME}" --generate-notes "${EXTRA_FLAGS[@]}"
-            fi
-          fi
-          if [[ -n "${NOTES_FILE}" ]]; then rm -f "${NOTES_FILE}"; fi
 
           gh release upload "${TAG_NAME}" release-artifacts/* --clobber

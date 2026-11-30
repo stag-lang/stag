@@ -65,18 +65,26 @@ flowchart LR
 
 ## Installation
 
-### Download Prebuilt Releases (Recommended)
+### Automatic Installer (Linux & macOS)
 
-Download the prebuilt installer or portable archive for your platform from the [GitHub Releases](https://github.com/stag-lang/stag/releases) page:
+Run the installer script from [stag-lang.github.io](https://stag-lang.github.io) to automatically detect your OS and CPU architecture, fetch the latest release, verify its SHA-256 checksum, and install `stagc` and `stag-lsp`:
 
-| Platform | Architecture | Installer | Portable Archive |
+```bash
+curl -fsSL https://stag-lang.github.io/install.sh | bash
+```
+
+### Direct Downloads (`v0.1.0` & Latest Releases)
+
+Download prebuilt installers or portable archives directly below, or browse all releases at [GitHub Releases](https://github.com/stag-lang/stag/releases):
+
+| Platform | Architecture | Installer (Direct Download) | Portable Archive (Direct Download) |
 | :--- | :--- | :--- | :--- |
-| **Windows** | x86_64 | `stag-setup-0.1.0-windows-x64.exe` | `stag-0.1.0-windows-x64.zip` |
-| **Linux** | x86_64 | `stag-setup-0.1.0-linux-x64.bin` | `stag-0.1.0-linux-x64.tar.gz` |
-| **Linux** | arm64 | `stag-setup-0.1.0-linux-arm64.bin` | `stag-0.1.0-linux-arm64.tar.gz` |
-| **macOS** | arm64 | — | `stag-0.1.0-macos-arm64.tar.gz` |
+| **Windows** | x86_64 | [stag-setup-0.1.0-windows-x64.exe](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-setup-0.1.0-windows-x64.exe) | [stag-0.1.0-windows-x64.zip](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-0.1.0-windows-x64.zip) |
+| **Linux** | x86_64 | [stag-setup-0.1.0-linux-x64](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-setup-0.1.0-linux-x64) | [stag-0.1.0-linux-x64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-0.1.0-linux-x64.tar.gz) |
+| **Linux** | arm64 | [stag-setup-0.1.0-linux-arm64](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-setup-0.1.0-linux-arm64) | [stag-0.1.0-linux-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-0.1.0-linux-arm64.tar.gz) |
+| **macOS** | arm64 | — | [stag-0.1.0-macos-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-0.1.0-macos-arm64.tar.gz) |
 
-Every release publishes a `SHA256SUMS.txt` file for verifying archive integrity before installation. Both the Windows and Linux installers place `stagc` on your `PATH` and optionally install `stag-lsp` if selected during setup.
+Verify downloaded artifacts using [SHA256SUMS.txt](https://github.com/stag-lang/stag/releases/download/v0.1.0/SHA256SUMS.txt). Both the Windows and Linux installers place `stagc` on your `PATH` and optionally install `stag-lsp` if selected during setup.
 
 Verify your installation:
 
@@ -300,7 +308,21 @@ cmake --build tools/fuzzer/build -j
 
 ---
 
-## License
+## License & Third-Party Notices
 
-Stag is licensed under the [Apache License, Version 2.0](LICENSE).  
+The Stag compiler (`stagc`), Language Server (`stag-lsp`), C++20 Embedding API (`libstag_lib` / `<stag/Stag.hpp>`), embedded Standard Kit (`kit/`), installers, and documentation are licensed under the [Apache License, Version 2.0](LICENSE).  
 Copyright (c) 2026 Stag Language Contributors.
+
+### Third-Party Fuzzer Components
+
+The standalone development fuzzer under `tools/fuzzer/` (not linked into `stagc`, `stag-lsp`, `libstag_lib`, or any released compiler binary) incorporates mutation engines and helper libraries from the following upstream open-source projects, whose original copyright notices and licenses are preserved verbatim under `tools/fuzzer/third_party/`:
+
+| Component | Path | Upstream Project | License |
+| :--- | :--- | :--- | :--- |
+| **LLVM libFuzzer** | Linked via `compiler-rt` | [LLVM Project](https://llvm.org/docs/LibFuzzer.html) | Apache-2.0 WITH LLVM-exception |
+| **Honggfuzz Mangler** | `tools/fuzzer/third_party/honggfuzz/` | [google/honggfuzz](https://github.com/google/honggfuzz) (Google Inc.) | Apache-2.0 |
+| **AFL++ Havoc Mutator** | `tools/fuzzer/third_party/aflpp/` | [AFLplusplus/AFLplusplus](https://github.com/AFLplusplus/AFLplusplus) | Apache-2.0 |
+| **AFL++ MOpt-Adaptive** | `tools/fuzzer/third_party/mopt/` | [AFLplusplus/AFLplusplus](https://github.com/AFLplusplus/AFLplusplus) | AGPL-3.0-or-later |
+| **AFL++ AutoTokens** | `tools/fuzzer/third_party/autotokens/` | [AFLplusplus/AFLplusplus](https://github.com/AFLplusplus/AFLplusplus) | Apache-2.0 |
+| **Gramatron PDA Mutator** | `tools/fuzzer/third_party/gramatron/` | [HexHive/Gramatron](https://github.com/HexHive/Gramatron) (via AFL++) | Apache-2.0 |
+| **uthash / utarray** | `tools/fuzzer/third_party/gramatron/uthash.h`, `utarray.h` | [troydhanson/uthash](https://troydhanson.github.io/uthash/) | BSD-1-Clause |
