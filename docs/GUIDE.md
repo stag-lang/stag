@@ -1273,3 +1273,264 @@ Summary: 1 hint(s) (1 auto, 0 manual)
 External C++20 tools (linters, static analyzers, language servers, documentation generators, refactoring utilities, and custom LLVM backends) can embed any stage of the Stag compiler by including `<stag/Stag.hpp>` and linking against the `stag_lib` library target.
 
 All public types, option structs, result objects, input/output formats, lifetime and thread-safety contracts, CMake integration snippets, and complete examples are documented in [`docs/EMBEDDING_API.md`](EMBEDDING_API.md).
+
+---
+
+## 21. Worked End-to-End Input/Output Specifications
+
+This section provides complete, self-contained compiler inputs, exact command-line invocations, and exact expected outputs across core language subsystems.
+
+### 21.1 Generic Data Structures, Traits, and Monomorphization
+
+**Input (`ring_stats.stag`):**
+
+```stag
+use kit.io (Console)
+use kit.list (List)
+use kit.scribe (Show, to_text)
+use kit.text (Text)
+
+pub record Summary[T]:
+    count: i64
+    min_val: T
+    max_val: T
+
+attach[T: Ord] Summary[T]:
+    pub func from_slice(xs: []T) -> Summary[T]:
+        var lo = xs[0]
+        var hi = xs[0]
+        for i in 1..xs.len:
+            if xs[i].cmp(&lo) < 0i32:
+                lo = xs[i]
+            if xs[i].cmp(&hi) > 0i32:
+                hi = xs[i]
+        Summary[T] { count: xs.len, min_val: lo, max_val: hi }
+
+func main() -> i32:
+    var vals = List[i64].new()
+    vals.push(42)
+    vals.push(-7)
+    vals.push(19)
+    vals.push(104)
+    s := Summary[i64].from_slice(vals.as_slice())
+    line := f"count={s.count} min={s.min_val} max={s.max_val}"
+    Console.println(line.as_str())
+    0i32
+```
+
+**Command & Expected Output:**
+
+```text
+$ stagc ring_stats.stag -O2 -o ring_stats && ./ring_stats
+count=4 min=-7 max=104
+```
+
+- **Monomorphization contract**: `Summary[i64]` is lowered to a concrete LLVM struct `{ i64, i64, i64 }` with zero dynamic dispatch or boxing.
+
+### 21.2 Algebraic Data Types (`choice`), Exhaustive `match`, and `?` Propagation
+
+**Input (`expr_eval.stag`):**
+
+```stag
+use kit.io (Console)
+use kit.outcome (Outcome)
+use kit.text (Text)
+
+choice Op:
+    Add(i64, i64)
+    Div(i64, i64)
+
+func eval(op: Op) -> Outcome[i64, str]:
+    match op:
+        case Op.Add(a, b): Outcome.Ok(a + b)
+        case Op.Div(_, 0): Outcome.Err("division by zero")
+        case Op.Div(a, b): Outcome.Ok(a / b)
+
+func run_pipeline(x: i64, y: i64) -> Outcome[i64, str]:
+    sum := eval(Op.Add(x, y))?
+    quot := eval(Op.Div(sum, y))?
+    Outcome.Ok(quot)
+
+func main() -> i32:
+    match run_pipeline(20, 5):
+        case Outcome.Ok(v):
+            msg := f"ok={v}"
+            Console.println(msg.as_str())
+        case Outcome.Err(e):
+            Console.println(e)
+    match run_pipeline(20, 0):
+        case Outcome.Ok(_):
+            Console.println("unexpected")
+        case Outcome.Err(e):
+            msg := f"err={e}"
+            Console.println(msg.as_str())
+    0i32
+```
+
+**Command & Expected Output:**
+
+```text
+$ stagc expr_eval.stag -O2 -o expr_eval && ./expr_eval
+ok=5
+err=division by zero
+```
+
+- **Exhaustiveness rule**: Omitting any `Op` variant without a wildcard `case _:` fails semantic analysis with a compile-time error before code generation.
+
+### 21.3 Arena `zone` Scoping and Compile-Time Escape Rejection
+
+**Valid Input (`zone_ok.stag`):**
+
+```stag
+use kit.io (Console)
+
+func sum_in_zone(n: i64) -> i64:
+    var total: i64 = 0
+    zone scratch:
+        var buf: [4]i64 = [n, n + 1, n + 2, n + 3]
+        for i in 0..4:
+            total += buf[i]
+    total
+
+func main() -> i32:
+    ans := sum_in_zone(10)
+    msg := f"zone_sum={ans}"
+    Console.println(msg.as_str())
+    0i32
+```
+
+**Command & Expected Output:**
+
+```text
+$ stagc zone_ok.stag -O2 -o zone_ok && ./zone_ok
+zone_sum=46
+```
+
+**Invalid Input (pointer escaping a `zone`):**
+
+```stag
+func bad_escape() -> *i64:
+    var leaked: *i64 = null
+    zone z:
+        x := 99
+        leaked = &x
+    leaked
+```
+
+**Expected Compiler Diagnostic (non-zero exit):**
+
+```text
+ERROR E5xxx: pointer to zone-allocated value 'x' escapes zone 'z'
+```
+
+### 21.4 C ABI Interoperability (`extern record`, `extern union`, `packed`)
+
+**C Translation Unit (`math_c.c`):**
+
+```c
+#include <stdint.h>
+
+typedef struct { int64_t x; int64_t y; } Vec2C;
+typedef union { uint32_t bits; float f; } FloatBits;
+
+Vec2C c_add_vec2(Vec2C a, Vec2C b) {
+    Vec2C out = { a.x + b.x, a.y + b.y };
+    return out;
+}
+
+float c_next_float_bits(FloatBits v) {
+    v.f += 1.0f;
+    return v.f;
+}
+```
+
+**Stag Caller (`main.stag`):**
+
+```stag
+use kit.io (Console)
+
+extern record Vec2C:
+    x: i64
+    y: i64
+
+extern union FloatBits:
+    bits: u32
+    f: f32
+
+extern func c_add_vec2(a: Vec2C, b: Vec2C) -> Vec2C
+extern func c_next_float_bits(v: FloatBits) -> f32
+
+func main() -> i32:
+    v := c_add_vec2(Vec2C { x: 10, y: 20 }, Vec2C { x: 5, y: 7 })
+    f := c_next_float_bits(FloatBits { bits: 1065353216u32 }) // IEEE-754 1.0f32
+    msg := f"vec=({v.x},{v.y}) next_f={f}"
+    Console.println(msg.as_str())
+    0i32
+```
+
+**Commands & Expected Output:**
+
+```text
+$ clang -O2 -c math_c.c -o math_c.o
+$ stagc main.stag math_c.o -O2 -o c_interop && ./c_interop
+vec=(15,27) next_f=2
+```
+
+### 21.5 Built-In Test Runner (`--test`) Input/Output Contract
+
+**Input (`math_unit.stag`):**
+
+```stag
+use kit.check
+use kit.math
+
+test "gcd and lcm identities":
+    check.eq_i64(math.gcd_i64(48, 18), 6, "gcd(48, 18)")
+    check.eq_i64(math.lcm_i64(12, 18), 36, "lcm(12, 18)")
+
+test "clamp enforces bounds":
+    check.eq_i64(math.clamp_i64(-5, 0, 10), 0, "lower clamp")
+    check.eq_i64(math.clamp_i64(42, 0, 10), 10, "upper clamp")
+```
+
+**Command & Expected Output:**
+
+```text
+$ stagc --test -O2 --no-color math_unit.stag
+[PASS] gcd and lcm identities
+[PASS] clamp enforces bounds
+Summary: 2 passed, 0 failed (total 2) in 24.1 ms.
+```
+
+- Each `test` block runs in a crash-isolated child process so a trap or signal in one test never aborts subsequent test cases.
+- Use `--list` to print discovered test names, `--filter <substr>` to select a subset, and `--fail-fast` to halt on the first failure.
+
+---
+
+## 22. Diagnostic Code Reference & Editor Integration
+
+### 22.1 Diagnostic Code Taxonomy
+
+All diagnostics emitted by `stagc` and `stag-lsp` belong to a stable, phase-partitioned code space. Pass `--Werror` to treat all warnings as fatal errors.
+
+| Range | Phase | Examples |
+| :--- | :--- | :--- |
+| `E1000`–`E1999` | Lexer & Parser | Invalid token literal, mismatched indentation level, unexpected token, unclosed delimiter |
+| `E2000`–`E2999` | Semantic Analysis | Undefined identifier (`E2015`), argument count mismatch (`E2025`), unknown module alias (`E2024`), invalid inline asm (`E2050`–`E2056`), missing method (`E2085`), unsupported target calling convention (`E2098`), generic inference failure (`E2102`) |
+| `E3000`–`E3999` | Module Loader | Module file not found, cyclic module dependency, duplicate import binding |
+| `E4000`–`E4999` | Constant Evaluation | Non-constant initializer in `const`/`static`, compile-time overflow or division by zero |
+| `E5000`–`E5999` | Memory & Move Analysis | Use-after-move of owned value, pointer escaping lexical `zone` or local stack frame |
+| `E6000`–`E6999` | Style & Formatter | `format.json` naming/annotation violation, formatter syntax/round-trip error |
+| `E8000`–`E8999` | Backend & Linker | Target machine creation failure (`E8002`), object/asm write error (`E8003`–`E8005`), missing linker (`E8006`), linker failure (`E8007`), parallel runtime compilation failure (`E8012`) |
+| `E9000`–`E9999` | Internal Verification | Post-codegen or post-optimization LLVM IR verification failure (`E9001`–`E9002`) |
+| `W1000`–`W5999` | General Warnings | Unused locals/parameters/imports, unreachable statements, implicit narrowing notices |
+| `W6001`–`W6008` | Hint Contradictions | Contradictory `@inline`, `@hot`/`@cold`, `@likely`/`@unlikely`, `@pure`, `@vectorize`, `@unroll`, or `@parallel` annotations |
+
+### 22.2 Visual Studio Code Extension
+
+The official Visual Studio Code extension is published on the Visual Studio Marketplace under identifier `stag-lang.stag-lang`:
+
+- **Marketplace**: [https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang](https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang)
+- **Repository**: [https://github.com/stag-lang/stag-vscode](https://github.com/stag-lang/stag-vscode)
+- **CLI Install**: `code --install-extension stag-lang.stag-lang`
+

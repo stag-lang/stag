@@ -93,6 +93,16 @@ stagc --version
 stag-lsp --version
 ```
 
+### Visual Studio Code Extension
+
+Install the official **Stag Programming Language** extension from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang) ([source](https://github.com/stag-lang/stag-vscode)):
+
+```bash
+code --install-extension stag-lang.stag-lang
+```
+
+The extension provides TextMate syntax highlighting for `.stag` files and connects automatically to `stag-lsp` for live diagnostics, hover types, go-to-definition, document symbols, signature help, and Standard Kit completions.
+
 ### Build from Source
 
 Prerequisites:
