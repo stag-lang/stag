@@ -14,7 +14,12 @@
 // limitations under the License.
 
 #include "TestFramework.hpp"
+#include "stag/BuildCache.hpp"
+#include "stag/CodeGen.hpp"
 #include "stag/Driver.hpp"
+#include "stag/Formatter.hpp"
+#include "stag/ModuleLoader.hpp"
+#include "stag/Sema.hpp"
 
 #include <llvm/IR/LLVMContext.h>
 
@@ -198,7 +203,7 @@ func main() -> i32:
     std::string ir;
     STAG_CHECK(compileAndVerify(src, OptLevel::O0, &ir));
     STAG_CHECK(ir.find("%Mixed = type") != std::string::npos);
-    STAG_CHECK(ir.find("zeroinitializer") != std::string::npos);
+    STAG_CHECK(ir.find("llvm.memset") != std::string::npos);
     STAG_CHECK(compileAndVerify(src, OptLevel::O2));
 }
 
@@ -1751,4 +1756,555 @@ func main() -> i32:
         STAG_CHECK(hasVectorDouble(mmIr));
         STAG_CHECK(hasVectorDouble(jcIr));
     }
+}
+
+STAG_TEST(build_cache_sha256_nist_vectors) {
+    STAG_CHECK_EQ(Sha256::hashString(""),
+                  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    STAG_CHECK_EQ(Sha256::hashString("abc"),
+                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    Sha256 h1;
+    h1.updateField("a", "bc");
+    Sha256 h2;
+    h2.updateField("ab", "c");
+    STAG_CHECK(h1.finalHex() != h2.finalHex());
+}
+
+STAG_TEST(codegen_large_aggregate_sret_and_indirect_params) {
+    const std::string src = R"STAG(
+record Big:
+    tag: i64
+    regs: [1024]i64
+
+func make_big(t: i64) -> Big:
+    Big { tag: t, regs: [0; 1024] }
+
+func read_big(b: Big) -> i64 = b.tag + b.regs[1023]
+
+func main() -> i32:
+    var b = make_big(42)
+    b.regs[1023] = 7
+    read_big(b) as i32
+)STAG";
+
+    std::string ir;
+    STAG_REQUIRE(compileAndVerify(src, OptLevel::O0, &ir));
+    STAG_CHECK(ir.find("sret(%Big)") != std::string::npos);
+    STAG_CHECK(ir.find("llvm.memset") != std::string::npos);
+    STAG_CHECK(ir.find("llvm.memcpy") != std::string::npos);
+    // Soundness: an sret function writes to argument memory and must never be marked memory(none).
+    const size_t mkPos = ir.find("@make_big(");
+    STAG_REQUIRE(mkPos != std::string::npos);
+    const size_t mkLineEnd = ir.find('\n', mkPos);
+    const std::string mkDecl = ir.substr(mkPos, mkLineEnd - mkPos);
+    STAG_CHECK(mkDecl.find("memory(none)") == std::string::npos);
+    STAG_CHECK(compileAndVerify(src, OptLevel::O3));
+}
+
+STAG_TEST(codegen_lowlevel_gate_and_static_safety_invariants) {
+    auto compileExpectDiag = [](const std::string &src, bool allowLowLevel,
+                                const std::string &expectedCode) -> bool {
+        Driver drv;
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.optLevel = OptLevel::O0;
+        opts.allowUnsafeLowLevel = allowLowLevel;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("<ll_gate>", src, opts, ctx, sm, diags);
+        if (res.success || !diags.hasErrors()) {
+            std::cerr << "Expected failure with " << expectedCode << " but compilation succeeded.\n";
+            return false;
+        }
+        for (const auto &d : diags.diagnostics()) {
+            if (d.code == expectedCode) return true;
+        }
+        std::cerr << "Expected diagnostic " << expectedCode << ", got:\n"
+                  << diags.renderToString(sm, false);
+        return false;
+    };
+
+    const std::vector<std::string> gatedSnippets = {
+        "func main() -> i32:\n    var v: vec[4]f32 = simd_splat[vec[4]f32](1.0f32)\n    v[0] as i32\n",
+        "func main() -> i32:\n    dispatch 0 in [@a]:\n        @a:\n            break 0i32\n",
+        "func f(@noalias p: *mut i64):\n    *p = 1\nfunc main() -> i32 = 0i32\n",
+        "func f(n: i64) -> i64:\n    if n <= 0:\n        return 0\n    @musttail return f(n - 1)\nfunc main() -> i32 = 0i32\n",
+        "func main() -> i32:\n    x: u32 := 16u32\n    bit_clz(x) as i32\n",
+        "func main() -> i32:\n    x: f32 := 1.0f32\n    bit_cast[u32](x) as i32\n",
+        "func main() -> i32:\n    var x: i64 = 1\n    ptr_read_unaligned(&x) as i32\n",
+        "func main() -> i32:\n    var x: i64 = 1\n    prefetch_read(&x, 3)\n    0i32\n",
+        "func main() -> i32:\n    assume(true)\n    0i32\n",
+        "func main() -> i32:\n    select_branchless(true, 1i32, 2i32)\n",
+        "func main() -> i32:\n    ct_select(true, 1i32, 2i32)\n",
+        "func main() -> i32:\n    black_box(42i32)\n",
+        "func main() -> i32:\n    var buf: [8]u8 = [1u8; 8]\n    mem_zero_secure(&mut buf[0], 8)\n    0i32\n",
+        "func main() -> i32:\n    var x: i64 = 0\n    atomic_load(&x) as i32\n",
+        "func main() -> i32:\n    var x: u64 = 5u64\n    r := asm { \"add $0, $1\" } inout(\"+r\"(x)) in(\"r\"(1u64))\n    r as i32\n",
+        "func main() -> i32:\n    r := asm pure { \"mov $0, $1\" } out(\"=r\": u64) in(\"r\"(1u64))\n    r as i32\n",
+    };
+    for (const auto &snip : gatedSnippets) {
+        STAG_CHECK(compileExpectDiag(snip, false, "E7001"));
+    }
+
+    STAG_CHECK(compileExpectDiag("func f(@noalias x: i64) -> i64 = x\nfunc main() -> i32 = 0i32\n",
+                                 true, "E7002"));
+    STAG_CHECK(compileExpectDiag(R"STAG(
+func saxpy(@noalias dst: *mut i64, @noalias src: *i64):
+    *dst = *dst + *src
+func main() -> i32:
+    var x: i64 = 1
+    saxpy(&mut x, &x)
+    0i32
+)STAG",
+                                 true, "E7003"));
+    STAG_CHECK(compileExpectDiag(R"STAG(
+func g(a: i64, b: i64) -> i64 = a + b
+func f(a: i64) -> i64:
+    @musttail return g(a, 1)
+func main() -> i32 = 0i32
+)STAG",
+                                 true, "E7004"));
+    STAG_CHECK(compileExpectDiag(R"STAG(
+func f(n: i64) -> i64:
+    var k: i64 = 0
+    defer: k += 1
+    if n <= 0:
+        return k
+    @musttail return f(n - 1)
+func main() -> i32 = 0i32
+)STAG",
+                                 true, "E7004"));
+    STAG_CHECK(compileExpectDiag(R"STAG(
+record Guard:
+    v: i64
+attach Guard : Drop:
+    func drop(mut self):
+        _ := self.v
+func f(n: i64) -> i64:
+    g := Guard { v: n }
+    if n <= 0:
+        return g.v
+    @musttail return f(n - 1)
+func main() -> i32 = 0i32
+)STAG",
+                                 true, "E7004"));
+    STAG_CHECK(compileExpectDiag("func main() -> i32:\n    bit_cast[u64](1.0f32) as i32\n", true,
+                                 "E7005"));
+    STAG_CHECK(compileExpectDiag(
+        "func main() -> i32:\n    var v: vec[3]f32 = simd_splat[vec[3]f32](1.0f32)\n    0i32\n",
+        true, "E7005"));
+    STAG_CHECK(compileExpectDiag(
+        "func main() -> i32:\n    var x: i64 = 0\n    prefetch_read(&x, 9)\n    0i32\n", true,
+        "E7005"));
+    STAG_CHECK(compileExpectDiag(
+        "func main() -> i32:\n    var x: i64 = 0\n    _ := assume_aligned(&x, 3)\n    0i32\n",
+        true, "E7005"));
+    STAG_CHECK(compileExpectDiag(R"STAG(
+func main() -> i32:
+    dispatch 0 in [@a, @b]:
+        @a:
+            break 0i32
+)STAG",
+                                 true, "E7006"));
+}
+
+STAG_TEST(codegen_lowlevel_llvm_ir_lowering) {
+    const std::string src = R"STAG(
+func kernel_noalias(@noalias dst: *mut f32, @noalias src: *f32):
+    p := assume_aligned(src, 16)
+    prefetch_read(p, 3)
+    a := simd_load[vec[4]f32](p)
+    b := simd_splat[vec[4]f32](2.0f32)
+    c := simd_fma(a, b, a)
+    simd_store_nontemporal(dst, c)
+
+func tail_loop(n: i64, acc: i64) -> i64:
+    if unlikely(n <= 0):
+        return acc
+    @musttail return tail_loop(n - 1, acc + n)
+
+func vm_ir(op: i64) -> i64:
+    var x: i64 = op
+    dispatch x in [@done, @step]:
+        @done:
+            break x
+        @step:
+            x = x - 1
+            jump x
+
+func lowlevel_ir(p: *mut i64, buf: *mut u8, idx: vec[4]i32, base: *mut i32) -> i64:
+    assume(*p >= 0)
+    assume_range(*p, 0, 1000)
+    u := ptr_read_unaligned(p)
+    ptr_write_unaligned(p, u + 1)
+    v := ptr_read_volatile(p)
+    ptr_write_volatile(p, v + 1)
+    nt := ptr_read_nontemporal(p)
+    ptr_write_nontemporal(p, nt)
+    mem_zero_secure(buf, 16)
+    memory_fence()
+    compiler_fence()
+    cpu_pause()
+
+    s1 := select_branchless(u > 0, u, v)
+    s2 := ct_select(u > 0, s1, nt)
+    b0 := bit_clz(s2 as u64) + bit_ctz(s2 as u64) + bit_popcnt(s2 as u64)
+    b1 := bit_bswap(b0) ^ bit_reverse(b0) ^ bit_rotl(b0, 3u32) ^ bit_rotr(b0, 5u32)
+
+    va := simd_splat[vec[4]i32](10i32)
+    vb := simd_splat[vec[4]i32](20i32)
+    vs := simd_add_sat(va, vb)
+    sh := simd_shuffle(va, vb, [0, 4, 1, 5])
+    m := simd_gt(vs, sh)
+    g := simd_gather(base, idx, m, va)
+    simd_scatter(base, idx, m, g)
+
+    old := atomic_fetch_add(p, 1)
+    (prev, ok) := atomic_cas(p, old + 1, old + 2)
+    al := atomic_load_acquire(p)
+    atomic_store_release(p, al + prev)
+    black_box(b1 as i64 + (if ok: 1 else: 0))
+
+func main() -> i32:
+    var a: [4]f32 = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    var b: [4]f32 = [0.0f32; 4]
+    kernel_noalias(&mut b[0], &a[0])
+    var val: i64 = 5
+    var zbuf: [16]u8 = [1u8; 16]
+    var arr: [4]i32 = [1i32, 2i32, 3i32, 4i32]
+    iv := simd_from_array([0i32, 1i32, 2i32, 3i32])
+    r := lowlevel_ir(&mut val, &mut zbuf[0], iv, &mut arr[0])
+    (tail_loop(10, 0) + vm_ir(1) + r) as i32
+)STAG";
+
+    for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
+        Driver drv;
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.optLevel = opt;
+        opts.allowUnsafeLowLevel = true;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("<ll_ir>", src, opts, ctx, sm, diags);
+        if (!res.success || diags.hasErrors()) {
+            std::cerr << diags.renderToString(sm, false);
+        }
+        STAG_REQUIRE(res.success);
+        STAG_CHECK(!diags.hasErrors());
+        if (opt == OptLevel::O0) {
+            const std::string &ir = res.textOutput;
+            STAG_CHECK(ir.find("blockaddress(") != std::string::npos);
+            STAG_CHECK(ir.find("indirectbr ptr") != std::string::npos);
+            STAG_CHECK(ir.find("musttail call") != std::string::npos);
+            STAG_CHECK(ir.find("noalias") != std::string::npos);
+            STAG_CHECK(ir.find("<4 x float>") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.fma.v4f32") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.sadd.sat.v4i32") != std::string::npos);
+            STAG_CHECK(ir.find("shufflevector") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.masked.gather") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.masked.scatter") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.prefetch") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.assume") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.expect.i1") != std::string::npos);
+            STAG_CHECK(ir.find("!unpredictable") != std::string::npos);
+            STAG_CHECK(ir.find("!nontemporal") != std::string::npos);
+            STAG_CHECK(ir.find("load volatile") != std::string::npos);
+            STAG_CHECK(ir.find("store volatile") != std::string::npos);
+            STAG_CHECK(ir.find("align 1") != std::string::npos);
+            STAG_CHECK(ir.find("fence seq_cst") != std::string::npos);
+            STAG_CHECK(ir.find("atomicrmw add") != std::string::npos);
+            STAG_CHECK(ir.find("cmpxchg") != std::string::npos);
+            STAG_CHECK(ir.find("load atomic") != std::string::npos);
+            STAG_CHECK(ir.find("store atomic") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.ctlz") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.cttz") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.ctpop") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.bswap") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.bitreverse") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.fshl") != std::string::npos);
+            STAG_CHECK(ir.find("llvm.fshr") != std::string::npos);
+        }
+    }
+}
+
+STAG_TEST(lowlevel_formatter_roundtrip_all_styles) {
+    const std::string src = R"STAG(
+func kernel(@noalias dst: *mut f32, @restrict src: *f32):
+    v := simd_load[vec[4]f32](src)
+    simd_store(dst, v)
+
+func tail_step(n: i64, acc: i64) -> i64:
+    if n <= 0:
+        return acc
+    @musttail return tail_step(n - 1, acc + n)
+
+func vm_run(start: i64) -> i64:
+    var acc: i64 = 0
+    return dispatch start in [@a, @b, @done]:
+        @a:
+            acc += 10
+            jump 1
+        @b:
+            next := dispatch_addr(@done)
+            jump_addr(next)
+        @done:
+            break acc
+
+func main() -> i32:
+    x: u64 := 7u64
+    y: u64 := 3u64
+    r := asm intel pure { "add {acc}, {inc}" } inout(acc: "+r"(x)) in(inc: "r"(y)) clobber("cc")
+    (tail_step(4, vm_run(0)) + r as i64) as i32
+)STAG";
+
+    for (BlockStylePolicy style :
+         {BlockStylePolicy::Indent, BlockStylePolicy::Braces, BlockStylePolicy::End}) {
+        DiagnosticEngine d1;
+        FormatOptions opts;
+        opts.blockStyle = style;
+        auto f1 = formatSource(src, "<ll_fmt.stag>", d1, opts);
+        STAG_REQUIRE(f1.success && !d1.hasErrors());
+        STAG_CHECK(f1.formatted.find("{ ... }") == std::string::npos);
+        STAG_CHECK(f1.formatted.find("@noalias") != std::string::npos);
+        STAG_CHECK(f1.formatted.find("@musttail") != std::string::npos);
+        STAG_CHECK(f1.formatted.find("dispatch") != std::string::npos);
+        STAG_CHECK(f1.formatted.find("jump_addr") != std::string::npos);
+
+        // Strict idempotence: fmt(fmt(src)) == fmt(src)
+        DiagnosticEngine d2;
+        auto f2 = formatSource(f1.formatted, "<ll_fmt2.stag>", d2, opts);
+        STAG_REQUIRE(f2.success && !d2.hasErrors());
+        STAG_CHECK_EQ(f2.formatted, f1.formatted);
+
+        // Semantic equivalence: formatted output compiles cleanly under --allow-unsafe-lowlevel!
+        Driver drv;
+        CompileOptions cOpts;
+        cOpts.emit = EmitKind::LlvmIr;
+        cOpts.optLevel = OptLevel::O0;
+        cOpts.allowUnsafeLowLevel = true;
+        cOpts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine cDiags;
+        auto cRes = drv.compileBuffer("<ll_fmt_cg.stag>", f1.formatted, cOpts, ctx, sm, cDiags);
+        if (!cRes.success || cDiags.hasErrors()) {
+            std::cerr << cDiags.renderToString(sm, false) << "\nFormatted:\n" << f1.formatted << "\n";
+        }
+        STAG_CHECK(cRes.success && !cDiags.hasErrors());
+    }
+}
+
+STAG_TEST(codegen_whole_program_tree_shaking) {
+    const std::string src = R"STAG(
+record Guard:
+    id: i64
+
+attach Guard : Drop:
+    func drop(mut self):
+        _ := keep_from_drop(self.id)
+
+func keep_from_drop(v: i64) -> i64 = v + 1
+func keep_via_fnptr(x: i64) -> i64 = x * 2
+func dead_helper_a(x: i64) -> i64 = x + 100
+func dead_helper_b(x: i64) -> i64 = dead_helper_a(x) * 3
+
+static CALLBACK: func(i64) -> i64 = keep_via_fnptr
+
+extern "C" func exported_symbol(x: i64) -> i64 = x + 7
+
+func main() -> i32:
+    g := Guard { id: 5 }
+    f := CALLBACK
+    return (f(g.id) & 127) as i32
+)STAG";
+
+    SourceManager sm;
+    DiagnosticEngine diags;
+    ModuleLoader loader(sm, diags, {}, {}, "", /*enableEmbeddedKit=*/false);
+    ModuleGraph graph = loader.loadFromRootBuffer("<tree_shake.stag>", src);
+    STAG_REQUIRE(!diags.hasErrors());
+    SemanticAnalyzer sema(diags);
+    hir::Program prog = sema.analyze(graph);
+    STAG_REQUIRE(!diags.hasErrors());
+
+    llvm::LLVMContext ctx;
+    CodeGen cg(ctx, diags);
+    CodeGenOptions cgOpts;
+    cgOpts.wholeProgramExecutable = true;
+    auto mod = cg.emitModule(prog, "tree_shake", "", cgOpts, &sm);
+    STAG_REQUIRE(mod != nullptr && !diags.hasErrors());
+
+    // Dead helpers must be completely absent; reachable + drop + static fnptr + extern must remain.
+    STAG_CHECK(mod->getFunction("dead_helper_a") == nullptr);
+    STAG_CHECK(mod->getFunction("dead_helper_b") == nullptr);
+    STAG_CHECK(mod->getFunction("keep_from_drop") != nullptr);
+    STAG_CHECK(mod->getFunction("keep_via_fnptr") != nullptr);
+    STAG_CHECK(mod->getFunction("exported_symbol") != nullptr);
+    // Non-extern reachable helpers must be internalized for LLVM IPO.
+    STAG_CHECK(mod->getFunction("keep_from_drop")->hasInternalLinkage());
+    STAG_CHECK(mod->getFunction("exported_symbol")->hasExternalLinkage());
+}
+
+STAG_TEST(lowlevel_adversarial_negative_diagnostics) {
+    auto expectDiagCode = [](const std::string &src, const std::string &expectedCode) -> bool {
+        Driver drv;
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.optLevel = OptLevel::O0;
+        opts.allowUnsafeLowLevel = true;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        (void)drv.compileBuffer("<neg_ll.stag>", src, opts, ctx, sm, diags);
+        for (const auto &d : diags.diagnostics()) {
+            if (d.severity == Severity::Error && d.code == expectedCode) {
+                return true;
+            }
+        }
+        std::cerr << "Expected diagnostic " << expectedCode << ", got:\n"
+                  << diags.renderToString(sm, false) << "\n";
+        return false;
+    };
+
+    // 1. @musttail with >64-byte aggregate parameter by value -> E7004
+    STAG_CHECK(expectDiagCode(R"STAG(
+record Big128:
+    data: [16]i64
+func f(n: i64, x: Big128) -> i64:
+    if n <= 0:
+        return x.data[0]
+    @musttail return f(n - 1, x)
+func main() -> i32 = 0
+)STAG",
+                              "E7004"));
+
+    // 2. @musttail passing address of caller local -> E7004
+    STAG_CHECK(expectDiagCode(R"STAG(
+func g(p: *i64) -> i64:
+    x: i64 := 42
+    if *p > 0:
+        return *p
+    @musttail return g(&x)
+func main() -> i32 = 0
+)STAG",
+                              "E7004"));
+
+    // 3. @musttail indirect fn-ptr signature mismatch -> E7004
+    STAG_CHECK(expectDiagCode(R"STAG(
+func h(x: i64) -> i64 = x
+func f(a: i64, b: i64) -> i64:
+    fp: func(i64) -> i64 := h
+    @musttail return fp(a + b)
+func main() -> i32 = 0
+)STAG",
+                              "E7004"));
+
+    // 4. jump inside defer -> E2087
+    STAG_CHECK(expectDiagCode(R"STAG(
+func main() -> i32:
+    dispatch 0 in [@a, @b]:
+        @a:
+            defer jump 1
+            break
+        @b:
+            break
+    0
+)STAG",
+                              "E2087"));
+
+    // 5. dispatch_addr unknown label -> E7006
+    STAG_CHECK(expectDiagCode(R"STAG(
+func main() -> i32:
+    dispatch 0 in [@a]:
+        @a:
+            _ := dispatch_addr(@missing)
+            break
+    0
+)STAG",
+                              "E7006"));
+
+    // 6. @noalias aliasing through ptr_offset -> E7003
+    STAG_CHECK(expectDiagCode(R"STAG(
+func touch(@noalias a: *mut i64, @noalias b: *i64):
+    *a = *b
+func main() -> i32:
+    var arr: [4]i64 = [1, 2, 3, 4]
+    p := &mut arr[0]
+    touch(p, ptr_offset(p, 1))
+    0
+)STAG",
+                              "E7003"));
+
+    // 7. simd_shuffle out-of-range lane index -> E7005
+    STAG_CHECK(expectDiagCode(R"STAG(
+func main() -> i32:
+    a := simd_splat[vec[4]i32](1i32)
+    b := simd_splat[vec[4]i32](2i32)
+    _ := simd_shuffle(a, b, [0, 1, 2, 9])
+    0
+)STAG",
+                              "E7005"));
+
+    // 8. simd_shuffle non-power-of-2 mask length -> E7005
+    STAG_CHECK(expectDiagCode(R"STAG(
+func main() -> i32:
+    a := simd_splat[vec[4]i32](1i32)
+    b := simd_splat[vec[4]i32](2i32)
+    _ := simd_shuffle(a, b, [0, 1, 2])
+    0
+)STAG",
+                              "E7005"));
+
+    // 9. bit_bswap on 8-bit integer -> E7005
+    STAG_CHECK(expectDiagCode(R"STAG(
+func main() -> i32:
+    _ := bit_bswap(7u8)
+    0
+)STAG",
+                              "E7005"));
+
+    // 10. bit_cast on Drop record -> E7005
+    STAG_CHECK(expectDiagCode(R"STAG(
+record Owned:
+    v: i64
+attach Owned : Drop:
+    func drop(mut self):
+        _ := self.v
+func main() -> i32:
+    o := Owned { v: 1 }
+    _ := bit_cast[i64](o)
+    0
+)STAG",
+                              "E7005"));
+
+    // 11. Address of SIMD vector lane -> E7005
+    STAG_CHECK(expectDiagCode(R"STAG(
+func main() -> i32:
+    v := simd_splat[vec[4]i32](1i32)
+    _ := &v[0]
+    0
+)STAG",
+                              "E7005"));
+
+    // 12. asm pure with "memory" clobber -> E2053
+    STAG_CHECK(expectDiagCode(R"STAG(
+func main() -> i32:
+    asm pure { "nop" } clobber("memory")
+    0
+)STAG",
+                              "E2053"));
+
+    // 13. asm duplicate named operand -> E2055
+    STAG_CHECK(expectDiagCode(R"STAG(
+func main() -> i32:
+    x: u64 := 1u64
+    _ := asm pure { "mov {a}, {a}" } out(a: "=r": u64) in(a: "r"(x))
+    0
+)STAG",
+                              "E2055"));
 }

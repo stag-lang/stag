@@ -554,6 +554,10 @@ bool Parser::looksLikeTypeArgs(size_t offset, bool allowRecordLit) const noexcep
         if (k == TokenKind::KwZone) {
             return true;
         }
+        if (k == TokenKind::Ident && peek(idx).text == "vec" &&
+            peek(idx + 1).kind == TokenKind::LBracket) {
+            return true;
+        }
         if (k == TokenKind::LParen) {
             const TokenKind next = peek(idx + 1).kind;
             if (next == TokenKind::RParen || isTypeKeyword(next) || next == TokenKind::Star ||
@@ -2202,6 +2206,19 @@ std::optional<ast::FnDecl> Parser::parseFnDecl(bool isExtern, bool isPub, bool a
             firstParam = false;
 
             const Span pStart = peek().span;
+            bool pNoAlias = false;
+            Span pNoAliasSpan{};
+            while (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
+                const Token lbl = advance();
+                if (lbl.text == "noalias" || lbl.text == "restrict") {
+                    pNoAlias = true;
+                    pNoAliasSpan = lbl.span;
+                } else {
+                    diags_.error("E6002",
+                                 "unknown parameter attribute '@" + lbl.text + "'", lbl.span, {},
+                                 {"supported parameter attributes are '@noalias' and '@restrict'"});
+                }
+            }
             // Optional `in` borrow qualifier (e.g., `in z: zone`)
             (void)match(TokenKind::KwIn);
             const bool pMut = match(TokenKind::KwVar);
@@ -2222,7 +2239,8 @@ std::optional<ast::FnDecl> Parser::parseFnDecl(bool isExtern, bool isPub, bool a
             }
             fn.params.push_back(ast::Param{pMut, pName.text, pName.span, std::move(pType),
                                            std::move(defaultVal),
-                                           Span::merge(pStart, previous().span)});
+                                           Span::merge(pStart, previous().span), pNoAlias,
+                                           pNoAliasSpan});
             if (!match(TokenKind::Comma)) {
                 break;
             }
@@ -2383,7 +2401,29 @@ ast::TypeExprPtr Parser::parseType() {
     }
 
     // Named / module-qualified / generic type (`Point`, `mod.Point`, `List[i64]`, `mod.Map[K, V]`)
+    // plus explicit SIMD vector type (`vec[N]T`)
     if (check(TokenKind::Ident)) {
+        if (peek().text == "vec" && peek(1).kind == TokenKind::LBracket) {
+            advance(); // 'vec'
+            advance(); // '['
+            ast::ExprPtr lenExpr;
+            Span lenSpan;
+            {
+                GroupingGuard gg(*this);
+                lenExpr = parseExpr();
+                if (!lenExpr) return nullptr;
+                lenSpan = lenExpr->span;
+                if (!expect(TokenKind::RBracket, "E1022", "expected ']' in vector type")) {
+                    return nullptr;
+                }
+            }
+            auto elem = parseType();
+            if (!elem) return nullptr;
+            auto ty = std::make_unique<ast::TypeExpr>();
+            ty->span = Span::merge(startSpan, elem->span);
+            ty->node = ast::VectorTypeExpr{std::move(lenExpr), lenSpan, std::move(elem)};
+            return ty;
+        }
         const Token first = advance();
         ast::NamedTypeExpr named;
         if (match(TokenKind::Dot)) {
@@ -3579,13 +3619,33 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
     if (check(TokenKind::KwContinue)) return parseContinueExpr();
     if (check(TokenKind::KwReturn)) return parseReturnExpr();
     if (check(TokenKind::KwAsm)) return parseAsmExpr();
+    if (looksLikeDispatchExpr()) return parseDispatchExpr();
+    if (dispatchDepth_ > 0 && checkIdent("jump") && peek(1).kind != TokenKind::Eq &&
+        peek(1).kind != TokenKind::ColonEq && peek(1).kind != TokenKind::Dot) {
+        return parseJumpExpr(false);
+    }
+    if (checkIdent("jump_addr") && peek(1).kind == TokenKind::LParen) {
+        return parseJumpExpr(true);
+    }
+    if (checkIdent("dispatch_addr") && peek(1).kind == TokenKind::LParen) {
+        return parseDispatchAddrExpr();
+    }
 
     // Optimization hints before control-flow expressions (`@likely if ...:`, `@parallel for ...:`,
-    // `@vectorize @unroll(4) while ...:`, `@hint(parallel) @outer: for ...:`)
+    // `@vectorize @unroll(4) while ...:`, `@hint(parallel) @outer: for ...:`, `@musttail return ...`)
     if (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
         std::vector<ast::HintAttr> exprHints;
         (void)parseHints(exprHints);
         ast::ExprPtr targetExpr;
+        if (check(TokenKind::KwReturn)) {
+            targetExpr = parseReturnExpr();
+            if (targetExpr) {
+                if (auto *re = std::get_if<ast::ReturnExpr>(&targetExpr->node)) {
+                    re->hints = std::move(exprHints);
+                }
+            }
+            return targetExpr;
+        }
         if (check(TokenKind::KwIf)) {
             targetExpr = parseIfExpr();
             if (targetExpr) {
@@ -4634,7 +4694,206 @@ ast::ExprPtr Parser::parseReturnExpr() {
     }
     auto e = std::make_unique<ast::Expr>();
     e->span = Span::merge(startSpan, val ? val->span : previous().span);
-    e->node = ast::ReturnExpr{std::move(val)};
+    e->node = ast::ReturnExpr{std::move(val), {}};
+    return e;
+}
+
+bool Parser::looksLikeDispatchExpr() const noexcept {
+    if (!checkIdent("dispatch")) {
+        return false;
+    }
+    // Scan ahead on the same logical line for `in [@label`
+    int parenDepth = 0;
+    int bracketDepth = 0;
+    for (size_t i = 1; i < 64; ++i) {
+        const Token &t = peek(i);
+        if (t.kind == TokenKind::Eof || t.kind == TokenKind::Newline ||
+            t.kind == TokenKind::Semicolon || t.kind == TokenKind::Dedent) {
+            return false;
+        }
+        if (t.kind == TokenKind::LParen) {
+            ++parenDepth;
+        } else if (t.kind == TokenKind::RParen) {
+            if (parenDepth == 0) return false;
+            --parenDepth;
+        } else if (t.kind == TokenKind::LBracket) {
+            ++bracketDepth;
+        } else if (t.kind == TokenKind::RBracket) {
+            if (bracketDepth == 0) return false;
+            --bracketDepth;
+        } else if (parenDepth == 0 && bracketDepth == 0 && t.kind == TokenKind::KwIn) {
+            return peek(i + 1).kind == TokenKind::LBracket &&
+                   (peek(i + 2).kind == TokenKind::Label || peek(i + 2).kind == TokenKind::RBracket);
+        }
+    }
+    return false;
+}
+
+ast::ExprPtr Parser::parseDispatchExpr() {
+    const Span startSpan = advance().span; // consume `dispatch`
+    auto idxExpr = parseExpr(false);
+    if (!idxExpr) return nullptr;
+
+    if (!expect(TokenKind::KwIn, "E1098", "expected 'in' after dispatch index expression")) {
+        return nullptr;
+    }
+    if (!expect(TokenKind::LBracket, "E1098",
+                "expected '[' followed by '@label' targets in 'dispatch'")) {
+        return nullptr;
+    }
+
+    ast::DispatchExpr disp;
+    disp.indexExpr = std::move(idxExpr);
+    {
+        GroupingGuard gg(*this);
+        while (!isAtEnd() && !check(TokenKind::RBracket)) {
+            if (!check(TokenKind::Label)) {
+                diags_.error("E1098", "expected '@label' target inside 'dispatch' target list",
+                             peek().span);
+                return nullptr;
+            }
+            const Token lbl = advance();
+            disp.targets.push_back(lbl.text);
+            disp.targetSpans.push_back(lbl.span);
+            if (!match(TokenKind::Comma)) break;
+        }
+    }
+    if (!expect(TokenKind::RBracket, "E1098", "expected ']' after 'dispatch' target list")) {
+        return nullptr;
+    }
+
+    bool isBraceDispatch = false;
+    bool isFlatEndDispatch = false;
+    ast::BlockStyle style = ast::BlockStyle::Indent;
+    std::optional<BraceBlockGuard> bg;
+    if (match(TokenKind::LBrace)) {
+        isBraceDispatch = true;
+        style = ast::BlockStyle::Braces;
+        bg.emplace(*this);
+        skipLineSeparators();
+    } else {
+        if (!expect(TokenKind::Colon, "E1098", "expected ':' or '{' after 'dispatch' header")) {
+            return nullptr;
+        }
+        skipLineSeparators();
+        if (match(TokenKind::Indent)) {
+            style = ast::BlockStyle::Indent;
+        } else {
+            isFlatEndDispatch = true;
+            style = ast::BlockStyle::End;
+        }
+    }
+
+    auto atDispatchEnd = [&]() -> bool {
+        if (isAtEnd()) return true;
+        if (isBraceDispatch) return check(TokenKind::RBrace);
+        if (isFlatEndDispatch) return checkContextualEnd();
+        return check(TokenKind::Dedent) || checkContextualEnd();
+    };
+
+    disp.blockStyle = style;
+    ++dispatchDepth_;
+    while (!atDispatchEnd()) {
+        skipLineSeparators();
+        if (atDispatchEnd()) break;
+        const size_t beforePos = pos_;
+        const Span armStart = peek().span;
+        if (!check(TokenKind::Label)) {
+            diags_.error("E1098", "expected '@label:' arm inside 'dispatch' block", peek().span);
+            synchronizeLine();
+            if (pos_ == beforePos && !atDispatchEnd()) advance();
+            continue;
+        }
+        const Token lbl = advance();
+        auto blk = parseSuiteBlock(armStart, "'dispatch' arm");
+        if (!blk) {
+            --dispatchDepth_;
+            return nullptr;
+        }
+        disp.arms.push_back(
+            ast::DispatchArm{lbl.text, lbl.span, std::move(blk),
+                             Span::merge(armStart, previous().span)});
+        if (pos_ == beforePos && !atDispatchEnd()) advance();
+        skipLineSeparators();
+    }
+    --dispatchDepth_;
+
+    Span endSpan = previous().span;
+    if (isBraceDispatch) {
+        bg.reset();
+        if (!expect(TokenKind::RBrace, "E1098", "expected '}' to close 'dispatch' block")) {
+            return nullptr;
+        }
+        endSpan = previous().span;
+    } else if (isFlatEndDispatch) {
+        if (checkContextualEnd()) {
+            endSpan = advance().span;
+            skipLineSeparators();
+        } else {
+            diags_.error("E1098", "expected 'end' to close 'dispatch' block", peek().span);
+            return nullptr;
+        }
+    } else {
+        endSpan = check(TokenKind::Dedent) ? advance().span : previous().span;
+        if (checkContextualEnd()) {
+            endSpan = advance().span;
+            disp.blockStyle = ast::BlockStyle::End;
+            skipLineSeparators();
+        }
+    }
+
+    auto e = std::make_unique<ast::Expr>();
+    e->span = Span::merge(startSpan, endSpan);
+    e->node = std::move(disp);
+    return e;
+}
+
+ast::ExprPtr Parser::parseJumpExpr(bool isAddr) {
+    const Span startSpan = advance().span; // consume `jump` or `jump_addr`
+    ast::ExprPtr target;
+    if (isAddr) {
+        if (!expect(TokenKind::LParen, "E1098", "expected '(' after 'jump_addr'")) {
+            return nullptr;
+        }
+        {
+            GroupingGuard gg(*this);
+            target = parseExpr();
+            if (!target) return nullptr;
+        }
+        if (!expect(TokenKind::RParen, "E1098", "expected ')' after 'jump_addr' argument")) {
+            return nullptr;
+        }
+    } else {
+        target = parseExpr();
+        if (!target) return nullptr;
+    }
+    auto e = std::make_unique<ast::Expr>();
+    e->span = Span::merge(startSpan, previous().span);
+    e->node = ast::JumpExpr{std::move(target), isAddr};
+    return e;
+}
+
+ast::ExprPtr Parser::parseDispatchAddrExpr() {
+    const Span startSpan = advance().span; // consume `dispatch_addr`
+    if (!expect(TokenKind::LParen, "E1098", "expected '(' after 'dispatch_addr'")) {
+        return nullptr;
+    }
+    Token lbl;
+    {
+        GroupingGuard gg(*this);
+        if (!check(TokenKind::Label)) {
+            diags_.error("E1098", "expected '@label' argument in 'dispatch_addr(@label)'",
+                         peek().span);
+            return nullptr;
+        }
+        lbl = advance();
+    }
+    if (!expect(TokenKind::RParen, "E1098", "expected ')' after 'dispatch_addr' argument")) {
+        return nullptr;
+    }
+    auto e = std::make_unique<ast::Expr>();
+    e->span = Span::merge(startSpan, previous().span);
+    e->node = ast::DispatchAddrExpr{lbl.text, lbl.span};
     return e;
 }
 
@@ -4642,10 +4901,12 @@ ast::ExprPtr Parser::parseAsmExpr() {
     const Span startSpan = advance().span; // consume `asm`
     ast::AsmExpr asmExpr;
 
-    // Optional modifiers: `volatile`, `alignstack`, `intel`, `att`
+    // Optional modifiers: `volatile`, `pure`, `alignstack`, `intel`, `att`
     while (check(TokenKind::Ident)) {
         if (matchIdent("volatile")) {
             asmExpr.isVolatile = true;
+        } else if (matchIdent("pure")) {
+            asmExpr.isPure = true;
         } else if (matchIdent("alignstack")) {
             asmExpr.isAlignStack = true;
         } else if (matchIdent("intel")) {
@@ -4680,7 +4941,7 @@ ast::ExprPtr Parser::parseAsmExpr() {
         return nullptr;
     }
 
-    // Optional clauses: `in(...)`, `out(...)`, `clobber(...)`
+    // Optional clauses: `in(...)`, `out(...)`, `inout(...)`, `clobber(...)`
     while (!isAtEnd() && !check(TokenKind::Newline) && !check(TokenKind::Dedent) &&
            !isBraceNewlineBreak()) {
         if (match(TokenKind::KwIn)) {
@@ -4690,6 +4951,14 @@ ast::ExprPtr Parser::parseAsmExpr() {
             GroupingGuard gg(*this);
             while (!isAtEnd() && !check(TokenKind::RParen)) {
                 const Span iStart = peek().span;
+                std::optional<std::string> opName;
+                Span opNameSpan{};
+                if (check(TokenKind::Ident) && peek(1).kind == TokenKind::Colon) {
+                    const Token nTok = advance();
+                    advance(); // ':'
+                    opName = nTok.text;
+                    opNameSpan = nTok.span;
+                }
                 if (!check(TokenKind::StringLiteral)) {
                     diags_.error("E1097", "expected constraint string in asm 'in(...)'", peek().span);
                     return nullptr;
@@ -4704,7 +4973,8 @@ ast::ExprPtr Parser::parseAsmExpr() {
                     return nullptr;
                 }
                 asmExpr.inputs.push_back(ast::AsmInput{
-                    cTok.text, cTok.span, std::move(val), Span::merge(iStart, previous().span)});
+                    std::move(opName), opNameSpan, cTok.text, cTok.span, std::move(val),
+                    Span::merge(iStart, previous().span)});
                 if (!match(TokenKind::Comma)) break;
             }
             if (!expect(TokenKind::RParen, "E1097", "expected ')' to close asm 'in(...)'")) {
@@ -4717,6 +4987,14 @@ ast::ExprPtr Parser::parseAsmExpr() {
             GroupingGuard gg(*this);
             while (!isAtEnd() && !check(TokenKind::RParen)) {
                 const Span oStart = peek().span;
+                std::optional<std::string> opName;
+                Span opNameSpan{};
+                if (check(TokenKind::Ident) && peek(1).kind == TokenKind::Colon) {
+                    const Token nTok = advance();
+                    advance(); // ':'
+                    opName = nTok.text;
+                    opNameSpan = nTok.span;
+                }
                 if (!check(TokenKind::StringLiteral)) {
                     diags_.error("E1097", "expected constraint string in asm 'out(...)'",
                                  peek().span);
@@ -4729,10 +5007,49 @@ ast::ExprPtr Parser::parseAsmExpr() {
                 auto ty = parseType();
                 if (!ty) return nullptr;
                 asmExpr.outputs.push_back(ast::AsmOutput{
-                    cTok.text, cTok.span, std::move(ty), Span::merge(oStart, previous().span)});
+                    std::move(opName), opNameSpan, cTok.text, cTok.span, std::move(ty),
+                    Span::merge(oStart, previous().span)});
                 if (!match(TokenKind::Comma)) break;
             }
             if (!expect(TokenKind::RParen, "E1097", "expected ')' to close asm 'out(...)'")) {
+                return nullptr;
+            }
+        } else if (matchIdent("inout")) {
+            if (!expect(TokenKind::LParen, "E1097", "expected '(' after 'inout' in asm")) {
+                return nullptr;
+            }
+            GroupingGuard gg(*this);
+            while (!isAtEnd() && !check(TokenKind::RParen)) {
+                const Span ioStart = peek().span;
+                std::optional<std::string> opName;
+                Span opNameSpan{};
+                if (check(TokenKind::Ident) && peek(1).kind == TokenKind::Colon) {
+                    const Token nTok = advance();
+                    advance(); // ':'
+                    opName = nTok.text;
+                    opNameSpan = nTok.span;
+                }
+                if (!check(TokenKind::StringLiteral)) {
+                    diags_.error("E1097", "expected constraint string in asm 'inout(...)'",
+                                 peek().span);
+                    return nullptr;
+                }
+                const Token cTok = advance();
+                if (!expect(TokenKind::LParen, "E1097",
+                            "expected '(' after asm inout constraint")) {
+                    return nullptr;
+                }
+                auto val = parseExpr();
+                if (!val) return nullptr;
+                if (!expect(TokenKind::RParen, "E1097", "expected ')' after asm inout value")) {
+                    return nullptr;
+                }
+                asmExpr.inouts.push_back(ast::AsmInOut{
+                    std::move(opName), opNameSpan, cTok.text, cTok.span, std::move(val),
+                    Span::merge(ioStart, previous().span)});
+                if (!match(TokenKind::Comma)) break;
+            }
+            if (!expect(TokenKind::RParen, "E1097", "expected ')' to close asm 'inout(...)'")) {
                 return nullptr;
             }
         } else if (matchIdent("clobber")) {

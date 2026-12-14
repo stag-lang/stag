@@ -170,6 +170,25 @@ TypeLayout computeTypeLayoutImpl(const TypeRegistry &types, TypeId tid, const ll
         if (e.arrayInfo.length == 0 || el.size == 0) return {0, 1};
         return {el.size * e.arrayInfo.length, el.align};
     }
+    case TypeKind::Vector: {
+        llvm::Type *elemTy = nullptr;
+        switch (types.kindOf(e.vecInfo.element)) {
+        case TypeKind::I8:
+        case TypeKind::U8: elemTy = llvm::Type::getInt8Ty(ctx); break;
+        case TypeKind::I16:
+        case TypeKind::U16: elemTy = llvm::Type::getInt16Ty(ctx); break;
+        case TypeKind::I32:
+        case TypeKind::U32: elemTy = llvm::Type::getInt32Ty(ctx); break;
+        case TypeKind::I64:
+        case TypeKind::U64: elemTy = llvm::Type::getInt64Ty(ctx); break;
+        case TypeKind::F32: elemTy = llvm::Type::getFloatTy(ctx); break;
+        case TypeKind::F64: elemTy = llvm::Type::getDoubleTy(ctx); break;
+        case TypeKind::Bool: elemTy = llvm::Type::getInt1Ty(ctx); break;
+        default: return {0, 1};
+        }
+        auto *vTy = llvm::FixedVectorType::get(elemTy, e.vecInfo.lanes);
+        return {dl.getTypeAllocSize(vTy).getFixedValue(), dl.getABITypeAlign(vTy).value()};
+    }
     case TypeKind::Tuple: {
         uint64_t offset = 0;
         uint64_t maxAlign = 1;

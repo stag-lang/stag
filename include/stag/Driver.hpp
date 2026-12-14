@@ -16,6 +16,7 @@
 #pragma once
 
 #include "stag/Backend.hpp"
+#include "stag/BuildCache.hpp"
 #include "stag/Diagnostics.hpp"
 #include "stag/FormatConfig.hpp"
 #include "stag/Hir.hpp"
@@ -24,6 +25,7 @@
 
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Target/TargetMachine.h>
 
 #include <memory>
 #include <optional>
@@ -71,6 +73,11 @@ struct CompileOptions {
     bool testFailFast = false;
     std::string testFilter;
     bool debugInfo = false;
+    bool debugFast = false;   // --debug: fast unoptimized parallel incremental build
+    bool noCache = false;     // --no-cache: bypass incremental object cache
+    std::string cacheDir;     // --cache-dir=<dir>: override cache directory
+    bool timePasses = false;          // --time-passes: print per-phase compilation timings
+    bool allowUnsafeLowLevel = false; // --allow-unsafe-lowlevel: enable opt-in low-level extensions
     bool runtimeChecks = true;
     bool warningsAsErrors = false;
     bool verifyOnly = false;
@@ -78,11 +85,25 @@ struct CompileOptions {
     bool useColor = true;
 };
 
+struct CompileTimings {
+    double parseMs = 0.0;
+    double semaMs = 0.0;
+    double memMs = 0.0;
+    double hintsMs = 0.0;
+    double codegenMs = 0.0;
+    double optMs = 0.0;
+    double backendMs = 0.0;
+    double linkMs = 0.0;
+};
+
 struct CompileResult {
     bool success = false;
-    std::unique_ptr<llvm::Module> module; // Populated when compiling to IR in-memory
-    std::string textOutput;               // Populated for tokens/ast/hir/ir dumps
-    std::vector<std::string> testNames;   // Populated from root-module `test "..."` declarations
+    std::unique_ptr<llvm::Module> module;              // Populated when compiling to IR in-memory
+    std::unique_ptr<llvm::TargetMachine> targetMachine; // Reused by Backend when already constructed
+    std::string textOutput;                            // Populated for tokens/ast/hir/ir dumps
+    std::vector<std::string> testNames;                // Populated from root-module `test "..."` declarations
+    std::vector<CachedSourceFileEntry> loadedFiles;    // On-disk source & config files loaded
+    CompileTimings timings;
 };
 
 class Driver {

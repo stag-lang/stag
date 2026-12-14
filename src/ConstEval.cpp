@@ -1422,7 +1422,10 @@ private:
                 } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr> ||
                                      std::is_same_v<T, hir::IntrinsicExpr> ||
                                      std::is_same_v<T, hir::ZoneExpr> ||
-                                     std::is_same_v<T, hir::ZoneOpExpr>) {
+                                     std::is_same_v<T, hir::ZoneOpExpr> ||
+                                     std::is_same_v<T, hir::DispatchExpr> ||
+                                     std::is_same_v<T, hir::JumpExpr> ||
+                                     std::is_same_v<T, hir::DispatchAddrExpr>) {
                     diags_.error("E2078",
                                  "low-level pointer/zone/memory operations cannot be executed in "
                                  "compile-time evaluation",

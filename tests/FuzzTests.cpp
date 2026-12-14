@@ -20,6 +20,7 @@
 #include "stag/Lexer.hpp"
 #include "stag/Parser.hpp"
 #include "stag/Type.hpp"
+#include "../tools/fuzzer/stag_fuzz_synth.hpp"
 
 #include <llvm/IR/LLVMContext.h>
 
@@ -2705,6 +2706,90 @@ STAG_TEST(fuzz_phase18_smart_parallelizer_and_soundness_traps) {
             STAG_CHECK(res.textOutput.find("__stag_par_for") == std::string::npos);
         }
     }
+}
+
+STAG_TEST(fuzz_lowlevel_synthesizer_and_formatter_oracle) {
+    std::mt19937_64 rng(0x57A610C0DEULL);
+    Driver driver;
+    const int iters = 100 * fuzzScale();
+
+    int parseCleanCount = 0;
+    int lowLevelCleanCount = 0;
+
+    for (int iter = 0; iter < iters; ++iter) {
+        std::vector<uint8_t> bytes(96);
+        bytes[0] = 0x01;
+        for (size_t i = 1; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<uint8_t>(rng() & 0xFFU);
+        }
+        const std::string src = stag::fuzz::synthesizeStagProgram(bytes.data(), bytes.size());
+
+        // Check whether synthesized program parses cleanly (synthesizer also injects intentional
+        // error edges when genErrorEdge triggers).
+        SourceManager pSm;
+        DiagnosticEngine pDiags;
+        const FileId pFid = pSm.addBuffer("<ll_synth_parse.stag>", src);
+        auto pToks = Lexer(pFid, pSm.getFile(pFid)->content, pDiags).tokenize();
+        if (!pDiags.hasErrors()) {
+            (void)Parser(std::move(pToks), pDiags).parseProgram();
+        }
+        if (!pDiags.hasErrors()) {
+            ++parseCleanCount;
+            if (src.find("ll_vm") != std::string::npos || src.find("ll_simd") != std::string::npos ||
+                src.find("ll_bits") != std::string::npos || src.find("ll_tail") != std::string::npos ||
+                src.find("ll_atomics") != std::string::npos) {
+                ++lowLevelCleanCount;
+            }
+            // 1. Formatter round-trip & idempotence across all 3 block styles
+            DiagnosticEngine fd1;
+            FormatOptions fOpts;
+            const int st = iter % 3;
+            fOpts.blockStyle = (st == 0)   ? BlockStylePolicy::Indent
+                               : (st == 1) ? BlockStylePolicy::Braces
+                                           : BlockStylePolicy::End;
+            const FormatResult fr1 = formatSource(src, "<ll_synth.stag>", fd1, fOpts);
+            if (!fr1.success || fd1.hasErrors()) {
+                STAG_CHECK(false);
+                std::cerr << "Low-level synth format pass 1 failed at iter " << iter << "\n"
+                          << fd1.renderToString(pSm, false) << "\n" << src << "\n";
+                return;
+            }
+            DiagnosticEngine fd2;
+            const FormatResult fr2 = formatSource(fr1.formatted, "<ll_synth2.stag>", fd2, fOpts);
+            if (!fr2.success || fd2.hasErrors() || fr2.formatted != fr1.formatted) {
+                STAG_CHECK(false);
+                std::cerr << "Low-level synth format idempotence failed at iter " << iter << "\n"
+                          << "--- Pass 1 ---\n" << fr1.formatted << "\n--- Pass 2 ---\n"
+                          << fr2.formatted << "\n";
+                return;
+            }
+        }
+
+        // 2. Full compiler pipeline verification (O0 & O2, allowUnsafeLowLevel=true, zero ICEs)
+        for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
+            CompileOptions opts;
+            opts.emit = EmitKind::LlvmIr;
+            opts.optLevel = opt;
+            opts.allowUnsafeLowLevel = true;
+            opts.verifyOnly = true;
+            opts.enableEmbeddedKit = (src.find("use ") != std::string::npos);
+
+            llvm::LLVMContext ctx;
+            SourceManager sm;
+            DiagnosticEngine diags;
+            (void)driver.compileBuffer("<ll_synth>", src, opts, ctx, sm, diags);
+            if (hasInternalCompilerError(diags)) {
+                STAG_CHECK(false);
+                std::cerr << "Low-level synth ICE at iter " << iter << "\n"
+                          << diags.renderToString(sm, false) << "\nProgram:\n" << src << "\n";
+                return;
+            }
+        }
+    }
+    STAG_CHECK_MSG(parseCleanCount >= iters / 4,
+                   "parseCleanCount=" + std::to_string(parseCleanCount));
+    STAG_CHECK_MSG(lowLevelCleanCount >= iters / 8,
+                   "lowLevelCleanCount=" + std::to_string(lowLevelCleanCount));
 }
 
 int main() {

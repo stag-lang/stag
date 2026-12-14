@@ -16,6 +16,7 @@
 #include "stag/CodeGen.hpp"
 
 #include "stag/Backend.hpp"
+#include "stag/BuildCache.hpp"
 
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/Config/llvm-config.h>
@@ -31,6 +32,7 @@
 #include <cassert>
 #include <filesystem>
 #include <limits>
+#include <unordered_set>
 
 namespace stag {
 
@@ -77,6 +79,8 @@ llvm::Type *CodeGen::toLlvmType(TypeId type) const {
             return llvm::Type::getVoidTy(ctx_);
         }
         return llvm::ArrayType::get(toLlvmType(e.arrayInfo.element), e.arrayInfo.length);
+    case TypeKind::Vector:
+        return llvm::FixedVectorType::get(toLlvmType(e.vecInfo.element), e.vecInfo.lanes);
     case TypeKind::Record: {
         const RecordDef &rec = types().getRecord(e.recordId);
         if (!rec.isOpaque && types().isZeroSized(type)) {
@@ -113,18 +117,128 @@ llvm::Type *CodeGen::toLlvmType(TypeId type) const {
     }
 }
 
-llvm::FunctionType *CodeGen::toLlvmFnType(const hir::Function &fn) const {
-    std::vector<llvm::Type *> paramTypes;
-    paramTypes.reserve(fn.paramTypes.size());
-    for (TypeId pTy : fn.paramTypes) {
-        if (!types().isZeroSized(pTy)) {
-            paramTypes.push_back(types().isZone(pTy)
-                                     ? static_cast<llvm::Type *>(llvm::PointerType::getUnqual(ctx_))
-                                     : toLlvmType(pTy));
+bool CodeGen::isLargeAggregate(TypeId type) const {
+    if (types().isZeroSized(type)) {
+        return false;
+    }
+    const TypeEntry &e = types().get(type);
+    switch (e.kind) {
+    case TypeKind::Record: {
+        const RecordDef &rec = types().getRecord(e.recordId);
+        if (rec.isOpaque) {
+            return false;
+        }
+        break;
+    }
+    case TypeKind::Choice: {
+        const ChoiceDef &ch = types().getChoice(e.choiceId);
+        if (ch.isTagOnly) {
+            return false;
+        }
+        break;
+    }
+    case TypeKind::Array:
+        if (e.arrayInfo.length > 16) {
+            return true;
+        }
+        break;
+    case TypeKind::Tuple:
+        break;
+    default:
+        return false;
+    }
+
+    llvm::Type *lty = toLlvmType(type);
+    if (!lty || lty->isVoidTy()) {
+        return false;
+    }
+    const uint64_t allocSz = module_->getDataLayout().getTypeAllocSize(lty).getFixedValue();
+    return allocSz > 64ULL;
+}
+
+uint64_t CodeGen::typeAlignment(TypeId type) const {
+    if (types().isZeroSized(type)) {
+        return 1ULL;
+    }
+    if (types().isPackedRecord(type)) {
+        return 1ULL;
+    }
+    llvm::Type *lty = toLlvmType(type);
+    if (!lty || lty->isVoidTy()) {
+        return 1ULL;
+    }
+    return std::max<uint64_t>(1ULL, module_->getDataLayout().getABITypeAlign(lty).value());
+}
+
+bool CodeGen::usesInternalSRet(TypeId retType) const {
+    return isLargeAggregate(retType);
+}
+
+bool CodeGen::usesInternalIndirectParam(TypeId paramType) const {
+    return isLargeAggregate(paramType);
+}
+
+llvm::FunctionType *CodeGen::toInternalLlvmFnType(const std::vector<TypeId> &paramTypes,
+                                                  TypeId returnType) const {
+    std::vector<llvm::Type *> llvmParams;
+    llvmParams.reserve(paramTypes.size() + 1);
+    const bool hasSRet = usesInternalSRet(returnType);
+    if (hasSRet) {
+        llvmParams.push_back(llvm::PointerType::getUnqual(ctx_));
+    }
+    for (TypeId pTy : paramTypes) {
+        if (types().isZeroSized(pTy)) {
+            continue;
+        }
+        if (types().isZone(pTy) || usesInternalIndirectParam(pTy)) {
+            llvmParams.push_back(llvm::PointerType::getUnqual(ctx_));
+        } else {
+            llvmParams.push_back(toLlvmType(pTy));
         }
     }
-    llvm::Type *retTy = toLlvmType(fn.returnType);
-    return llvm::FunctionType::get(retTy, paramTypes, false);
+    llvm::Type *retTy = hasSRet ? llvm::Type::getVoidTy(ctx_) : toLlvmType(returnType);
+    return llvm::FunctionType::get(retTy, llvmParams, false);
+}
+
+llvm::FunctionType *CodeGen::toLlvmFnType(const hir::Function &fn) const {
+    return toInternalLlvmFnType(fn.paramTypes, fn.returnType);
+}
+
+void CodeGen::emitZeroInit(llvm::Value *dstPtr, TypeId type, uint64_t dstAlign) {
+    if (isTerminated() || !dstPtr || types().isZeroSized(type)) {
+        return;
+    }
+    llvm::Type *lty = toLlvmType(type);
+    const uint64_t sz = module_->getDataLayout().getTypeAllocSize(lty).getFixedValue();
+    const uint64_t al = dstAlign ? dstAlign : typeAlignment(type);
+    if (sz > 64ULL || isLargeAggregate(type)) {
+        builder_.CreateMemSet(dstPtr, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0),
+                              llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), sz),
+                              llvm::MaybeAlign(al));
+    } else {
+        llvm::StoreInst *st = builder_.CreateStore(llvm::Constant::getNullValue(lty), dstPtr);
+        st->setAlignment(llvm::Align(al));
+    }
+}
+
+void CodeGen::emitCopyValue(llvm::Value *dstPtr, llvm::Value *srcPtr, TypeId type,
+                            uint64_t dstAlign, uint64_t srcAlign) {
+    if (isTerminated() || !dstPtr || !srcPtr || types().isZeroSized(type)) {
+        return;
+    }
+    llvm::Type *lty = toLlvmType(type);
+    const uint64_t dAl = dstAlign ? dstAlign : typeAlignment(type);
+    const uint64_t sAl = srcAlign ? srcAlign : typeAlignment(type);
+    if (isLargeAggregate(type)) {
+        const uint64_t sz = module_->getDataLayout().getTypeAllocSize(lty).getFixedValue();
+        builder_.CreateMemCpy(dstPtr, llvm::MaybeAlign(dAl), srcPtr, llvm::MaybeAlign(sAl),
+                              llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), sz));
+    } else {
+        llvm::LoadInst *ld = builder_.CreateLoad(lty, srcPtr, "cp.val");
+        ld->setAlignment(llvm::Align(sAl));
+        llvm::StoreInst *st = builder_.CreateStore(ld, dstPtr);
+        st->setAlignment(llvm::Align(dAl));
+    }
 }
 
 uint32_t CodeGen::tuplePhysicalIndex(TypeId tupTy, uint32_t logicalIdx) const noexcept {
@@ -553,6 +667,17 @@ llvm::DIType *CodeGen::getOrCreateDIType(TypeId tid) {
         res = dib_->createArrayType(szBits, alignBits, elemDI, dib_->getOrCreateArray({subrange}));
         break;
     }
+    case TypeKind::Vector: {
+        llvm::Type *vecTy = toLlvmType(tid);
+        const uint64_t szBits = dl.getTypeAllocSizeInBits(vecTy).getFixedValue();
+        const uint32_t alignBits =
+            static_cast<uint32_t>(dl.getABITypeAlign(vecTy).value() * 8ULL);
+        llvm::DIType *elemDI = getOrCreateDIType(e.vecInfo.element);
+        llvm::Metadata *subrange =
+            dib_->getOrCreateSubrange(0, static_cast<int64_t>(e.vecInfo.lanes));
+        res = dib_->createVectorType(szBits, alignBits, elemDI, dib_->getOrCreateArray({subrange}));
+        break;
+    }
     case TypeKind::Record: {
         const RecordDef &rec = tr.getRecord(e.recordId);
         llvm::DIFile *rf = getOrCreateDIFile(rec.span.fileId);
@@ -744,6 +869,210 @@ std::unique_ptr<llvm::Module> CodeGen::emitModule(const hir::Program &program,
 
     initDebugInfo(moduleName);
     declareTypes(program);
+
+    // Whole-program reachability tree-shaking for standalone executables:
+    // skip codegen/optimization of unreachable non-extern library functions and internalize
+    // non-exported functions so LLVM IPO (Inliner, IPSCCP, DeadArgElim, GlobalDCE) can
+    // optimize aggressively for both compile speed and runtime throughput.
+    reachableFns_.assign(program.functions.size(), true);
+    if (options_.wholeProgramExecutable) {
+        reachableFns_.assign(program.functions.size(), false);
+        std::vector<hir::FnId> worklist;
+        std::unordered_set<TypeId> scannedDropTypes;
+
+        auto markFn = [&](hir::FnId id) {
+            if (id < reachableFns_.size() && !reachableFns_[id]) {
+                reachableFns_[id] = true;
+                worklist.push_back(id);
+            }
+        };
+        auto scanDropType = [&](TypeId tid, auto &&self) -> void {
+            if (!scannedDropTypes.insert(tid).second) return;
+            if (auto it = program.dropImplFns.find(tid); it != program.dropImplFns.end()) {
+                markFn(it->second);
+            }
+            const TypeEntry &e = program.types.get(tid);
+            switch (e.kind) {
+            case TypeKind::Array:
+                self(e.arrayInfo.element, self);
+                break;
+            case TypeKind::Tuple:
+                for (TypeId el : e.tupleInfo.elements) self(el, self);
+                break;
+            case TypeKind::Record: {
+                const RecordDef &rec = program.types.getRecord(e.recordId);
+                if (!rec.isOpaque && !rec.hasCycle) {
+                    for (const auto &f : rec.fields) self(f.type, self);
+                }
+                break;
+            }
+            case TypeKind::Choice: {
+                const ChoiceDef &ch = program.types.getChoice(e.choiceId);
+                if (!ch.hasCycle) {
+                    for (const auto &v : ch.variants) {
+                        if (v.kind == VariantKind::Tuple) {
+                            self(v.tuplePayloadType, self);
+                        } else if (v.kind == VariantKind::Record) {
+                            for (const auto &f : v.fields) self(f.type, self);
+                        }
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        };
+        auto scanConstVal = [&](const ConstValue &cv, auto &&self) -> void {
+            if (cv.kind == ConstKind::FnPtr) {
+                markFn(cv.fnId);
+            }
+            for (const auto &el : cv.elements) {
+                self(el, self);
+            }
+        };
+        auto scanExpr = [&](const hir::Expr &e, auto &&self) -> void {
+            scanDropType(e.type, scanDropType);
+            std::visit(
+                [&](const auto &n) {
+                    using T = std::decay_t<decltype(n)>;
+                    if constexpr (std::is_same_v<T, hir::FnRef>) {
+                        markFn(n.fn);
+                    } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                        markFn(n.callee);
+                        for (const auto &a : n.args) {
+                            if (a) self(*a, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::IndirectCallExpr>) {
+                        if (n.callee) self(*n.callee, self);
+                        for (const auto &a : n.args) {
+                            if (a) self(*a, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::UnaryExpr> ||
+                                         std::is_same_v<T, hir::AddrOfExpr> ||
+                                         std::is_same_v<T, hir::DerefExpr>) {
+                        if (n.operand) self(*n.operand, self);
+                    } else if constexpr (std::is_same_v<T, hir::FieldAccessExpr> ||
+                                         std::is_same_v<T, hir::TupleIndexExpr> ||
+                                         std::is_same_v<T, hir::SlicePropExpr>) {
+                        if (n.base) self(*n.base, self);
+                    } else if constexpr (std::is_same_v<T, hir::IndexExpr>) {
+                        if (n.base) self(*n.base, self);
+                        if (n.index) self(*n.index, self);
+                    } else if constexpr (std::is_same_v<T, hir::SliceExpr>) {
+                        if (n.base) self(*n.base, self);
+                        if (n.start) self(*n.start, self);
+                        if (n.end) self(*n.end, self);
+                    } else if constexpr (std::is_same_v<T, hir::RecordLitExpr>) {
+                        for (const auto &[_, v] : n.fieldInits) {
+                            if (v) self(*v, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::ChoiceLitExpr>) {
+                        if (n.tuplePayload) self(*n.tuplePayload, self);
+                        for (const auto &[_, v] : n.fieldInits) {
+                            if (v) self(*v, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::ArrayLitExpr> ||
+                                         std::is_same_v<T, hir::TupleLitExpr>) {
+                        for (const auto &el : n.elements) {
+                            if (el) self(*el, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::ArrayRepeatExpr>) {
+                        if (n.value) self(*n.value, self);
+                    } else if constexpr (std::is_same_v<T, hir::BinaryExpr>) {
+                        if (n.lhs) self(*n.lhs, self);
+                        if (n.rhs) self(*n.rhs, self);
+                    } else if constexpr (std::is_same_v<T, hir::AssignExpr>) {
+                        if (n.target) self(*n.target, self);
+                        if (n.value) self(*n.value, self);
+                    } else if constexpr (std::is_same_v<T, hir::CastExpr>) {
+                        if (n.expr) self(*n.expr, self);
+                    } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                        for (const auto &st : n.stmts) {
+                            if (const auto *b = std::get_if<hir::BindingStmt>(&st.node)) {
+                                if (b->init) self(*b->init, self);
+                            } else if (const auto *es = std::get_if<hir::ExprStmt>(&st.node)) {
+                                if (es->expr) self(*es->expr, self);
+                            } else if (const auto *df = std::get_if<hir::DeferStmt>(&st.node)) {
+                                if (df->action) self(*df->action, self);
+                            }
+                        }
+                        if (n.tail) self(*n.tail, self);
+                    } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                        if (n.condition) self(*n.condition, self);
+                        if (n.thenBranch) self(*n.thenBranch, self);
+                        if (n.elseBranch) self(*n.elseBranch, self);
+                    } else if constexpr (std::is_same_v<T, hir::WhenExpr>) {
+                        for (const auto &arm : n.arms) {
+                            if (arm.condition) self(*arm.condition, self);
+                            if (arm.body) self(*arm.body, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::WhenMatchExpr>) {
+                        if (n.subject) self(*n.subject, self);
+                        for (const auto &arm : n.arms) {
+                            if (arm.body) self(*arm.body, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::LoopExpr>) {
+                        if (n.condition) self(*n.condition, self);
+                        if (n.body) self(*n.body, self);
+                    } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                        if (n.indexExpr) self(*n.indexExpr, self);
+                        for (const auto &arm : n.arms) {
+                            if (arm.body) self(*arm.body, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                        if (n.target) self(*n.target, self);
+                    } else if constexpr (std::is_same_v<T, hir::BreakExpr> ||
+                                         std::is_same_v<T, hir::ReturnExpr>) {
+                        if (n.value) self(*n.value, self);
+                    } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
+                        for (const auto &in : n.inputs) {
+                            if (in) self(*in, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
+                        if (n.base) self(*n.base, self);
+                        if (n.offset) self(*n.offset, self);
+                    } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                        scanDropType(n.elemType, scanDropType);
+                        for (const auto &a : n.args) {
+                            if (a) self(*a, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
+                        if (n.body) self(*n.body, self);
+                    } else if constexpr (std::is_same_v<T, hir::ZoneOpExpr>) {
+                        scanDropType(n.elemType, scanDropType);
+                        if (n.arg0) self(*n.arg0, self);
+                        if (n.arg1) self(*n.arg1, self);
+                    }
+                },
+                e.node);
+        };
+
+        if (options_.testMode) {
+            for (const auto &t : program.tests) markFn(t.fnId);
+        } else if (program.mainFn != hir::kInvalidFnId) {
+            markFn(program.mainFn);
+        }
+        for (const auto &fn : program.functions) {
+            if (fn.isExtern && fn.hasBody) {
+                markFn(fn.id);
+            }
+        }
+        for (const auto &g : program.externGlobals) {
+            scanDropType(g.type, scanDropType);
+            if (g.init.has_value()) {
+                scanConstVal(*g.init, scanConstVal);
+            }
+        }
+        for (size_t wi = 0; wi < worklist.size(); ++wi) {
+            const hir::Function &fn = program.functions[worklist[wi]];
+            scanDropType(fn.returnType, scanDropType);
+            for (TypeId pt : fn.paramTypes) scanDropType(pt, scanDropType);
+            for (const auto &loc : fn.locals) scanDropType(loc.type, scanDropType);
+            if (fn.body) scanExpr(*fn.body, scanExpr);
+        }
+    }
+
     declareFunctions(program);
     if (diags_.hasErrors()) {
         return nullptr;
@@ -754,7 +1083,7 @@ std::unique_ptr<llvm::Module> CodeGen::emitModule(const hir::Program &program,
     }
 
     for (const auto &fn : program.functions) {
-        if (fn.hasBody) {
+        if (fn.hasBody && (!options_.wholeProgramExecutable || reachableFns_[fn.id])) {
             emitFunctionBody(program, fn);
         }
     }
@@ -1129,6 +1458,10 @@ void CodeGen::declareFunctions(const hir::Program &program) {
     const llvm::DataLayout &dl = module_->getDataLayout();
 
     for (const auto &fn : program.functions) {
+        if (options_.wholeProgramExecutable && !fn.isExtern && fn.hasBody &&
+            !reachableFns_[fn.id]) {
+            continue;
+        }
         llvm::FunctionType *fnTy = nullptr;
 
         if (fn.isExtern) {
@@ -1159,7 +1492,10 @@ void CodeGen::declareFunctions(const hir::Program &program) {
               hasRtArgs));
         const std::string irName =
             needsMainWrapper ? "__stag_main" : (fn.irName.empty() ? fn.name : fn.irName);
-        const auto linkage = (needsMainWrapper || fn.isInternal)
+        const bool internalizeInExe =
+            (options_.wholeProgramExecutable && !fn.isExtern && fn.hasBody &&
+             (needsMainWrapper || fn.id != program.mainFn));
+        const auto linkage = (needsMainWrapper || fn.isInternal || internalizeInExe)
                                  ? llvm::Function::InternalLinkage
                                  : llvm::Function::ExternalLinkage;
 
@@ -1172,72 +1508,133 @@ void CodeGen::declareFunctions(const hir::Program &program) {
             llvm::AttributeList attrs = llvmFn->getAttributes();
             applyCAbiAttrs(attrs, *fnCAbiSigs_[fn.id], /*isCallSite=*/false);
             llvmFn->setAttributes(attrs);
-        } else if (!fn.isExtern && fn.hasBody && fn.id < program.fnMemorySummaries.size()) {
-            // Apply compiler-proven SZSM memory attributes (LLVM 23 native attributes).
-            const hir::FnMemorySummary &sum = program.fnMemorySummaries[fn.id];
-            if (!sum.canTrap) {
-                switch (sum.effect) {
-                case hir::MemoryEffectKind::Pure:
-                    llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
-                        ctx_, llvm::MemoryEffects::none()));
-                    break;
-                case hir::MemoryEffectKind::ReadOnly:
-                    llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
-                        ctx_, llvm::MemoryEffects::readOnly()));
-                    break;
-                case hir::MemoryEffectKind::ArgMemRead:
-                    llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
-                        ctx_, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
-                    break;
-                case hir::MemoryEffectKind::ArgMemReadWrite:
-                    llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
-                        ctx_, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef)));
-                    break;
-                case hir::MemoryEffectKind::GlobalEffect:
+        } else if (!fn.isExtern) {
+            const bool hasInternalSRet = usesInternalSRet(fn.returnType);
+            bool hasInternalIndirectParam = false;
+            for (TypeId pTy : fn.paramTypes) {
+                if (usesInternalIndirectParam(pTy)) {
+                    hasInternalIndirectParam = true;
                     break;
                 }
             }
-            // Apply automatic and manual function-level optimization hints.
-            if (fn.hints.inlineHint == hir::InlineHintKind::Inline) {
-                if (fn.hints.inlineSource == hir::HintSource::Manual) {
-                    llvmFn->addFnAttr(llvm::Attribute::AlwaysInline);
-                } else {
-                    llvmFn->addFnAttr(llvm::Attribute::InlineHint);
+
+            if (hasInternalSRet) {
+                llvm::AttrBuilder sretAb(ctx_);
+                sretAb.addStructRetAttr(toLlvmType(fn.returnType));
+                sretAb.addAttribute(llvm::Attribute::NoAlias);
+                sretAb.addAlignmentAttr(llvm::Align(typeAlignment(fn.returnType)));
+                llvmFn->addParamAttrs(0, sretAb);
+            }
+
+            if (fn.hasBody && fn.id < program.fnMemorySummaries.size()) {
+                // Apply compiler-proven SZSM memory attributes (LLVM 23 native attributes).
+                // Functions lowered with hidden sret write to argument memory; functions lowered
+                // with indirect aggregate parameters read argument memory.
+                const hir::FnMemorySummary &sum = program.fnMemorySummaries[fn.id];
+                if (!sum.canTrap) {
+                    switch (sum.effect) {
+                    case hir::MemoryEffectKind::Pure:
+                        if (hasInternalSRet) {
+                            llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                                ctx_, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef)));
+                        } else if (hasInternalIndirectParam) {
+                            llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                                ctx_, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
+                        } else {
+                            llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                                ctx_, llvm::MemoryEffects::none()));
+                        }
+                        break;
+                    case hir::MemoryEffectKind::ReadOnly:
+                        if (!hasInternalSRet) {
+                            llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                                ctx_, llvm::MemoryEffects::readOnly()));
+                        }
+                        break;
+                    case hir::MemoryEffectKind::ArgMemRead:
+                        llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                            ctx_, llvm::MemoryEffects::argMemOnly(hasInternalSRet
+                                                                      ? llvm::ModRefInfo::ModRef
+                                                                      : llvm::ModRefInfo::Ref)));
+                        break;
+                    case hir::MemoryEffectKind::ArgMemReadWrite:
+                        llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                            ctx_, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef)));
+                        break;
+                    case hir::MemoryEffectKind::GlobalEffect:
+                        break;
+                    }
                 }
-            } else if (fn.hints.inlineHint == hir::InlineHintKind::NoInline) {
-                llvmFn->addFnAttr(llvm::Attribute::NoInline);
+                // Apply automatic and manual function-level optimization hints.
+                if (fn.hints.inlineHint == hir::InlineHintKind::Inline) {
+                    if (fn.hints.inlineSource == hir::HintSource::Manual) {
+                        llvmFn->addFnAttr(llvm::Attribute::AlwaysInline);
+                    } else {
+                        llvmFn->addFnAttr(llvm::Attribute::InlineHint);
+                    }
+                } else if (fn.hints.inlineHint == hir::InlineHintKind::NoInline) {
+                    llvmFn->addFnAttr(llvm::Attribute::NoInline);
+                }
+                if (fn.hints.tempHint == hir::TempHintKind::Hot) {
+                    llvmFn->addFnAttr(llvm::Attribute::Hot);
+                } else if (fn.hints.tempHint == hir::TempHintKind::Cold) {
+                    llvmFn->addFnAttr(llvm::Attribute::Cold);
+                }
+                if (fn.hints.pureHint && fn.hints.pureSource == hir::HintSource::Manual) {
+                    if (hasInternalSRet) {
+                        llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                            ctx_, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef)));
+                    } else if (hasInternalIndirectParam) {
+                        llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                            ctx_, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)));
+                    } else {
+                        llvmFn->addFnAttr(llvm::Attribute::getWithMemoryEffects(
+                            ctx_, llvm::MemoryEffects::none()));
+                    }
+                }
             }
-            if (fn.hints.tempHint == hir::TempHintKind::Hot) {
-                llvmFn->addFnAttr(llvm::Attribute::Hot);
-            } else if (fn.hints.tempHint == hir::TempHintKind::Cold) {
-                llvmFn->addFnAttr(llvm::Attribute::Cold);
-            }
-            if (fn.hints.pureHint && fn.hints.pureSource == hir::HintSource::Manual) {
-                llvmFn->addFnAttr(
-                    llvm::Attribute::getWithMemoryEffects(ctx_, llvm::MemoryEffects::none()));
-            }
-            // Per-parameter proven capabilities (skip zero-sized params to match LLVM arg indices).
-            unsigned llvmArgIdx = 0;
+
+            // Per-parameter attributes (skip zero-sized params and account for optional sret arg 0).
+            const bool hasSummary = fn.hasBody && fn.id < program.fnMemorySummaries.size();
+            unsigned llvmArgIdx = hasInternalSRet ? 1U : 0U;
             for (size_t p = 0; p < fn.paramTypes.size(); ++p) {
                 const TypeId pTy = fn.paramTypes[p];
                 if (types().isZeroSized(pTy)) continue;
-                if (p < sum.params.size() && types().isPointer(pTy)) {
-                    const auto &pm = sum.params[p];
-                    if (pm.noAliasProven) {
+                if (usesInternalIndirectParam(pTy)) {
+                    llvm::AttrBuilder ab(ctx_);
+                    ab.addAttribute(llvm::Attribute::ReadOnly);
+#if LLVM_VERSION_MAJOR >= 21
+                    ab.addAttribute(
+                        llvm::Attribute::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none()));
+#else
+                    ab.addAttribute(llvm::Attribute::NoCapture);
+#endif
+                    ab.addAlignmentAttr(llvm::Align(typeAlignment(pTy)));
+                    llvmFn->addParamAttrs(llvmArgIdx, ab);
+                } else if (types().isPointer(pTy)) {
+                    const bool manualNoAlias =
+                        (p < fn.paramNoAlias.size() && fn.paramNoAlias[p]);
+                    if (manualNoAlias) {
                         llvmFn->addParamAttr(llvmArgIdx, llvm::Attribute::NoAlias);
                     }
-                    if (!pm.captured && !pm.returned) {
+                    if (hasSummary && p < program.fnMemorySummaries[fn.id].params.size()) {
+                        const auto &pm = program.fnMemorySummaries[fn.id].params[p];
+                        if (pm.noAliasProven) {
+                            llvmFn->addParamAttr(llvmArgIdx, llvm::Attribute::NoAlias);
+                        }
+                        if (!pm.captured && !pm.returned) {
 #if LLVM_VERSION_MAJOR >= 21
-                        llvmFn->addParamAttr(
-                            llvmArgIdx,
-                            llvm::Attribute::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none()));
+                            llvmFn->addParamAttr(
+                                llvmArgIdx,
+                                llvm::Attribute::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none()));
 #else
-                        llvmFn->addParamAttr(llvmArgIdx, llvm::Attribute::NoCapture);
+                            llvmFn->addParamAttr(llvmArgIdx, llvm::Attribute::NoCapture);
 #endif
-                        if (pm.reads && !pm.writes) {
-                            llvmFn->addParamAttr(llvmArgIdx, llvm::Attribute::ReadOnly);
-                        } else if (!pm.reads && pm.writes) {
-                            llvmFn->addParamAttr(llvmArgIdx, llvm::Attribute::WriteOnly);
+                            if (pm.reads && !pm.writes) {
+                                llvmFn->addParamAttr(llvmArgIdx, llvm::Attribute::ReadOnly);
+                            } else if (!pm.reads && pm.writes) {
+                                llvmFn->addParamAttr(llvmArgIdx, llvm::Attribute::WriteOnly);
+                            }
                         }
                     }
                 }
@@ -1622,14 +2019,23 @@ llvm::Value *CodeGen::emitCAbiUnpackFromCoerced(const std::vector<llvm::Value *>
 }
 
 llvm::Value *CodeGen::emitCAbiCall(llvm::Value *calleePtr, const CAbiSignature &sig,
-                                   const std::vector<llvm::Value *> &argVals, TypeId resultType) {
+                                   const std::vector<llvm::Value *> &argVals, TypeId resultType,
+                                   llvm::Value *sretDstPtr, uint64_t sretDstAlign) {
     std::vector<llvm::Value *> llvmArgs;
     llvmArgs.reserve(argVals.size() + 2);
 
-    llvm::AllocaInst *sretSlot = nullptr;
+    llvm::Value *sretSlot = nullptr;
+    bool sretDirectToDst = false;
     if (sig.ret.kind == CAbiPassKind::SRet) {
-        sretSlot = createEntryAlloca(currentLlvmFn_, sig.ret.originalLlvmType, "cabi.sret");
-        sretSlot->setAlignment(llvm::Align(sig.ret.align));
+        if (sretDstPtr != nullptr && sretDstAlign >= sig.ret.align) {
+            sretSlot = sretDstPtr;
+            sretDirectToDst = true;
+        } else {
+            llvm::AllocaInst *tmpSret =
+                createEntryAlloca(currentLlvmFn_, sig.ret.originalLlvmType, "cabi.sret");
+            tmpSret->setAlignment(llvm::Align(sig.ret.align));
+            sretSlot = tmpSret;
+        }
         llvmArgs.push_back(sretSlot);
     }
 
@@ -1690,6 +2096,12 @@ llvm::Value *CodeGen::emitCAbiCall(llvm::Value *calleePtr, const CAbiSignature &
     case CAbiPassKind::Coerce:
         return emitCAbiUnpackFromCoerced({call}, sig.ret);
     case CAbiPassKind::SRet: {
+        if (sretDstPtr != nullptr) {
+            if (!sretDirectToDst) {
+                emitCopyValue(sretDstPtr, sretSlot, resultType, sretDstAlign, sig.ret.align);
+            }
+            return nullptr;
+        }
         llvm::LoadInst *ld =
             builder_.CreateLoad(sig.ret.originalLlvmType, sretSlot, "cabi.sret.val");
         ld->setAlignment(llvm::Align(sig.ret.align));
@@ -1760,6 +2172,7 @@ void CodeGen::emitFunctionBody(const hir::Program & /*program*/, const hir::Func
     currentLlvmFn_ = llvmFunctions_[hirFn.id];
     currentSRetPtr_ = nullptr;
     loopTargets_.clear();
+    dispatchTargets_.clear();
     deferStack_.clear();
 
     currentDIScope_ = nullptr;
@@ -1863,10 +2276,8 @@ void CodeGen::emitFunctionBody(const hir::Program & /*program*/, const hir::Func
                 const uint64_t loadAlign = (pInfo.useByVal && pInfo.byValAlign > 0)
                                                ? std::min(pInfo.align, pInfo.byValAlign)
                                                : pInfo.align;
-                llvm::LoadInst *loaded =
-                    builder_.CreateLoad(pInfo.originalLlvmType, arg, loc.name + ".val");
-                loaded->setAlignment(llvm::Align(std::max<uint64_t>(1ULL, loadAlign)));
-                builder_.CreateStore(loaded, localAllocas_[loc.id]);
+                emitCopyValue(localAllocas_[loc.id], arg, loc.type, typeAlignment(loc.type),
+                              std::max<uint64_t>(1ULL, loadAlign));
                 emitDebugLocalDeclare(loc, localAllocas_[loc.id], dbgArgNo++);
                 break;
             }
@@ -1875,19 +2286,31 @@ void CodeGen::emitFunctionBody(const hir::Program & /*program*/, const hir::Func
             }
         }
     } else {
-        size_t llvmArgIdx = 0;
+        unsigned llvmArgIdx = 0;
+        if (usesInternalSRet(hirFn.returnType)) {
+            currentSRetPtr_ = currentLlvmFn_->getArg(llvmArgIdx++);
+            currentSRetPtr_->setName("agg.result");
+        }
         uint32_t dbgArgNo = 1;
         for (const auto &loc : hirFn.locals) {
             if (!loc.isParam || types().isZeroSized(loc.type)) {
                 continue;
             }
-            llvm::Argument *arg = currentLlvmFn_->getArg(static_cast<unsigned>(llvmArgIdx++));
-            arg->setName(loc.name);
+            llvm::Argument *arg = currentLlvmFn_->getArg(llvmArgIdx++);
             if (types().isZone(loc.type)) {
+                arg->setName(loc.name);
                 localAllocas_[loc.id] = arg;
                 ++dbgArgNo;
                 continue;
             }
+            if (usesInternalIndirectParam(loc.type)) {
+                arg->setName(loc.name + ".ptr");
+                const uint64_t al = typeAlignment(loc.type);
+                emitCopyValue(localAllocas_[loc.id], arg, loc.type, al, al);
+                emitDebugLocalDeclare(loc, localAllocas_[loc.id], dbgArgNo++);
+                continue;
+            }
+            arg->setName(loc.name);
             builder_.CreateStore(arg, localAllocas_[loc.id]);
             emitDebugLocalDeclare(loc, localAllocas_[loc.id], dbgArgNo++);
         }
@@ -1904,9 +2327,18 @@ void CodeGen::emitFunctionBody(const hir::Program & /*program*/, const hir::Func
         }
     }
 
+    const bool useSRetDirect = (currentSRetPtr_ != nullptr && isLargeAggregate(hirFn.returnType));
     llvm::Value *bodyVal = nullptr;
     if (hirFn.body) {
-        bodyVal = emitExpr(*hirFn.body);
+        if (useSRetDirect) {
+            uint64_t sretAlign = typeAlignment(hirFn.returnType);
+            if (hirFn.isExtern && fnCAbiSigs_[hirFn.id].has_value()) {
+                sretAlign = fnCAbiSigs_[hirFn.id]->ret.align;
+            }
+            emitExprInto(*hirFn.body, currentSRetPtr_, sretAlign);
+        } else {
+            bodyVal = emitExpr(*hirFn.body);
+        }
     }
 
     if (!isTerminated()) {
@@ -1916,7 +2348,11 @@ void CodeGen::emitFunctionBody(const hir::Program & /*program*/, const hir::Func
 
     if (!isTerminated()) {
         setDebugLoc(hirFn.span);
-        emitFunctionReturn(bodyVal);
+        if (useSRetDirect) {
+            builder_.CreateRetVoid();
+        } else {
+            emitFunctionReturn(bodyVal);
+        }
     }
 
     builder_.SetCurrentDebugLocation(llvm::DebugLoc());
@@ -2043,6 +2479,421 @@ llvm::Value *CodeGen::emitAddress(const hir::Expr &place) {
     return nullptr;
 }
 
+void CodeGen::emitExprInto(const hir::Expr &expr, llvm::Value *dstPtr, uint64_t dstAlign) {
+    if (isTerminated()) {
+        return;
+    }
+    if (types().isNever(expr.type) || types().isZeroSized(expr.type)) {
+        (void)emitExpr(expr);
+        return;
+    }
+    setDebugLoc(expr.span);
+    const uint64_t align = dstAlign ? dstAlign : typeAlignment(expr.type);
+
+    if (!isLargeAggregate(expr.type)) {
+        llvm::Value *v = emitExpr(expr);
+        if (!isTerminated() && v != nullptr && dstPtr != nullptr) {
+            llvm::StoreInst *st = builder_.CreateStore(v, dstPtr);
+            st->setAlignment(llvm::Align(align));
+        }
+        return;
+    }
+
+    std::visit(
+        [&](const auto &node) {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, hir::LocalRef>) {
+                if (node.isMove && node.local < localDropFlags_.size() &&
+                    localDropFlags_[node.local] != nullptr) {
+                    builder_.CreateStore(llvm::ConstantInt::getFalse(ctx_),
+                                         localDropFlags_[node.local]);
+                }
+                emitCopyValue(dstPtr, localAllocas_[node.local], expr.type, align,
+                              typeAlignment(expr.type));
+            } else if constexpr (std::is_same_v<T, hir::GlobalRef>) {
+                const uint64_t srcAlign =
+                    types().isPackedRecord(expr.type) ? 1ULL : typeAlignment(expr.type);
+                emitCopyValue(dstPtr, llvmExternGlobals_[node.global], expr.type, align, srcAlign);
+            } else if constexpr (std::is_same_v<T, hir::DerefExpr>) {
+                llvm::Value *srcPtr = emitExpr(*node.operand);
+                if (!isTerminated() && srcPtr != nullptr) {
+                    const uint64_t srcAlign =
+                        types().isPackedRecord(expr.type) ? 1ULL : typeAlignment(expr.type);
+                    emitCopyValue(dstPtr, srcPtr, expr.type, align, srcAlign);
+                }
+            } else if constexpr (std::is_same_v<T, hir::FieldAccessExpr>) {
+                if (node.autoDeref || isAddressable(*node.base)) {
+                    llvm::Value *srcPtr = emitAddress(expr);
+                    if (!isTerminated() && srcPtr != nullptr) {
+                        const uint64_t srcAlign = (computePlaceAlignment(expr) == 1)
+                                                      ? 1ULL
+                                                      : typeAlignment(expr.type);
+                        emitCopyValue(dstPtr, srcPtr, expr.type, align, srcAlign);
+                    }
+                    return;
+                }
+                const uint64_t baseAlign = typeAlignment(node.base->type);
+                llvm::AllocaInst *baseTmp =
+                    createEntryAlloca(currentLlvmFn_, toLlvmType(node.base->type), "rec.rval.tmp");
+                baseTmp->setAlignment(llvm::Align(baseAlign));
+                emitExprInto(*node.base, baseTmp, baseAlign);
+                if (isTerminated()) return;
+                const RecordDef &rec = types().getRecord(node.recordId);
+                llvm::Value *fieldPtr = baseTmp;
+                if (!rec.isUnion) {
+                    const uint32_t llvmIdx = recordFieldToLlvmIdx_[node.recordId][node.fieldIndex];
+                    if (llvmIdx == kZeroSizedFieldIdx) return;
+                    fieldPtr = builder_.CreateStructGEP(llvmRecordTypes_[node.recordId], baseTmp,
+                                                        llvmIdx, "rec.rval.fld");
+                }
+                const uint64_t srcAlign = rec.isPacked ? 1ULL : typeAlignment(expr.type);
+                emitCopyValue(dstPtr, fieldPtr, expr.type, align, srcAlign);
+            } else if constexpr (std::is_same_v<T, hir::TupleIndexExpr>) {
+                if (node.autoDeref || isAddressable(*node.base)) {
+                    llvm::Value *srcPtr = emitAddress(expr);
+                    if (!isTerminated() && srcPtr != nullptr) {
+                        const uint64_t srcAlign = (computePlaceAlignment(expr) == 1)
+                                                      ? 1ULL
+                                                      : typeAlignment(expr.type);
+                        emitCopyValue(dstPtr, srcPtr, expr.type, align, srcAlign);
+                    }
+                    return;
+                }
+                const TypeId tupTy = node.base->type;
+                const uint64_t baseAlign = typeAlignment(tupTy);
+                llvm::AllocaInst *baseTmp =
+                    createEntryAlloca(currentLlvmFn_, toLlvmType(tupTy), "tup.rval.tmp");
+                baseTmp->setAlignment(llvm::Align(baseAlign));
+                emitExprInto(*node.base, baseTmp, baseAlign);
+                if (isTerminated()) return;
+                const uint32_t phys = tuplePhysicalIndex(tupTy, node.index);
+                if (phys == kZeroSizedFieldIdx) return;
+                llvm::Value *ep =
+                    builder_.CreateStructGEP(toLlvmType(tupTy), baseTmp, phys, "tup.rval.el");
+                emitCopyValue(dstPtr, ep, expr.type, align, typeAlignment(expr.type));
+            } else if constexpr (std::is_same_v<T, hir::IndexExpr>) {
+                if (types().isSlice(node.containerType) || types().isStr(node.containerType) ||
+                    node.autoDeref || isAddressable(*node.base)) {
+                    llvm::Value *srcPtr = emitAddress(expr);
+                    if (!isTerminated() && srcPtr != nullptr) {
+                        const uint64_t srcAlign = (computePlaceAlignment(expr) == 1)
+                                                      ? 1ULL
+                                                      : typeAlignment(expr.type);
+                        emitCopyValue(dstPtr, srcPtr, expr.type, align, srcAlign);
+                    }
+                    return;
+                }
+                const uint64_t baseAlign = typeAlignment(node.containerType);
+                llvm::Type *arrLlvmTy = toLlvmType(node.containerType);
+                llvm::AllocaInst *baseTmp =
+                    createEntryAlloca(currentLlvmFn_, arrLlvmTy, "arr.rval.tmp");
+                baseTmp->setAlignment(llvm::Align(baseAlign));
+                emitExprInto(*node.base, baseTmp, baseAlign);
+                if (isTerminated()) return;
+                llvm::Value *idxVal = emitExpr(*node.index);
+                if (isTerminated() || !idxVal) return;
+                if (options_.runtimeChecks) {
+                    llvm::Value *arrLen = llvm::ConstantInt::get(
+                        llvm::Type::getInt64Ty(ctx_),
+                        types().get(node.containerType).arrayInfo.length);
+                    llvm::Value *oob = builder_.CreateICmpUGE(idxVal, arrLen, "idx.oob");
+                    emitTrapIf(oob, "arr.bounds");
+                }
+                llvm::Value *zero = llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0);
+                llvm::Value *ep =
+                    builder_.CreateInBoundsGEP(arrLlvmTy, baseTmp, {zero, idxVal}, "elem.ptr");
+                emitCopyValue(dstPtr, ep, expr.type, align, typeAlignment(expr.type));
+            } else if constexpr (std::is_same_v<T, hir::RecordLitExpr>) {
+                llvm::StructType *stTy = llvmRecordTypes_[node.recordId];
+                const RecordDef &rec = types().getRecord(node.recordId);
+                if (rec.isUnion) {
+                    emitZeroInit(dstPtr, expr.type, align);
+                    if (!node.fieldInits.empty()) {
+                        emitExprInto(*node.fieldInits[0].second, dstPtr,
+                                     rec.isPacked ? 1ULL : align);
+                    }
+                    return;
+                }
+                for (const auto &[fieldIdx, valExpr] : node.fieldInits) {
+                    const uint32_t llvmIdx = recordFieldToLlvmIdx_[node.recordId][fieldIdx];
+                    if (llvmIdx == kZeroSizedFieldIdx) {
+                        (void)emitExpr(*valExpr);
+                    } else {
+                        llvm::Value *fp =
+                            builder_.CreateStructGEP(stTy, dstPtr, llvmIdx, "rec.f.ptr");
+                        const uint64_t fAlign =
+                            rec.isPacked ? 1ULL : std::min(align, typeAlignment(valExpr->type));
+                        emitExprInto(*valExpr, fp, fAlign);
+                    }
+                    if (isTerminated()) return;
+                }
+            } else if constexpr (std::is_same_v<T, hir::TupleLitExpr>) {
+                llvm::Type *tupTy = toLlvmType(expr.type);
+                for (uint32_t i = 0; i < node.elements.size(); ++i) {
+                    const uint32_t phys = tuplePhysicalIndex(expr.type, i);
+                    if (phys == kZeroSizedFieldIdx) {
+                        (void)emitExpr(*node.elements[i]);
+                    } else {
+                        llvm::Value *ep =
+                            builder_.CreateStructGEP(tupTy, dstPtr, phys, "tup.e.ptr");
+                        const uint64_t eAlign =
+                            std::min(align, typeAlignment(node.elements[i]->type));
+                        emitExprInto(*node.elements[i], ep, eAlign);
+                    }
+                    if (isTerminated()) return;
+                }
+            } else if constexpr (std::is_same_v<T, hir::ChoiceLitExpr>) {
+                const ChoiceDef &ch = types().getChoice(node.choiceId);
+                const ChoiceVariantInfo &vInfo = ch.variants[node.variantIndex];
+                llvm::StructType *choiceTy = llvmChoiceTypes_[node.choiceId];
+                emitZeroInit(dstPtr, expr.type, align);
+                llvm::Value *tagPtr =
+                    builder_.CreateStructGEP(choiceTy, dstPtr, 0, "choice.tag.ptr");
+                builder_.CreateStore(
+                    llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), node.variantIndex),
+                    tagPtr);
+                if (!vInfo.payloadZeroSized) {
+                    llvm::Value *payloadPtr =
+                        builder_.CreateStructGEP(choiceTy, dstPtr, 1, "choice.payload.ptr");
+                    if (vInfo.kind == VariantKind::Tuple && node.tuplePayload) {
+                        emitExprInto(*node.tuplePayload, payloadPtr,
+                                     std::min(align, typeAlignment(vInfo.tuplePayloadType)));
+                    } else if (vInfo.kind == VariantKind::Record) {
+                        auto *recPayloadTy = llvm::cast<llvm::StructType>(
+                            choiceVariantPayloadTypes_[node.choiceId][node.variantIndex]);
+                        for (const auto &[fIdx, exprPtr] : node.fieldInits) {
+                            const uint32_t llvmIdx =
+                                choiceVariantFieldToLlvmIdx_[node.choiceId][node.variantIndex]
+                                                            [fIdx];
+                            if (llvmIdx == kZeroSizedFieldIdx) {
+                                (void)emitExpr(*exprPtr);
+                            } else {
+                                llvm::Value *fp = builder_.CreateStructGEP(
+                                    recPayloadTy, payloadPtr, llvmIdx, "choice.f.ptr");
+                                emitExprInto(*exprPtr, fp,
+                                             std::min(align, typeAlignment(exprPtr->type)));
+                            }
+                            if (isTerminated()) return;
+                        }
+                    }
+                } else {
+                    if (vInfo.kind == VariantKind::Tuple && node.tuplePayload) {
+                        (void)emitExpr(*node.tuplePayload);
+                    } else if (vInfo.kind == VariantKind::Record) {
+                        for (const auto &[fIdx, exprPtr] : node.fieldInits) {
+                            (void)emitExpr(*exprPtr);
+                            if (isTerminated()) return;
+                        }
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, hir::ArrayLitExpr>) {
+                llvm::Type *arrTy = toLlvmType(expr.type);
+                llvm::Value *zero = llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0);
+                for (size_t i = 0; i < node.elements.size(); ++i) {
+                    llvm::Value *idx = llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), i);
+                    llvm::Value *ep = builder_.CreateInBoundsGEP(arrTy, dstPtr, {zero, idx});
+                    emitExprInto(*node.elements[i], ep,
+                                 std::min(align, typeAlignment(node.elements[i]->type)));
+                    if (isTerminated()) return;
+                }
+            } else if constexpr (std::is_same_v<T, hir::ArrayRepeatExpr>) {
+                auto *arrTy = llvm::cast<llvm::ArrayType>(toLlvmType(expr.type));
+                const TypeId elemTy = types().get(expr.type).arrayInfo.element;
+                const uint64_t elemAlign = std::min(align, typeAlignment(elemTy));
+                if (!isLargeAggregate(elemTy)) {
+                    llvm::Value *val = emitExpr(*node.value);
+                    if (isTerminated() || !val) return;
+                    if (auto *c = llvm::dyn_cast<llvm::Constant>(val)) {
+                        if (c->isNullValue()) {
+                            emitZeroInit(dstPtr, expr.type, align);
+                            return;
+                        }
+                    }
+                    if (val->getType()->isIntegerTy(8)) {
+                        const uint64_t sz =
+                            module_->getDataLayout().getTypeAllocSize(arrTy).getFixedValue();
+                        builder_.CreateMemSet(
+                            dstPtr, val, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), sz),
+                            llvm::MaybeAlign(align));
+                        return;
+                    }
+                    llvm::Type *i64Ty = llvm::Type::getInt64Ty(ctx_);
+                    llvm::AllocaInst *idxSlot =
+                        createEntryAlloca(currentLlvmFn_, i64Ty, "arr.rep.idx");
+                    builder_.CreateStore(llvm::ConstantInt::get(i64Ty, 0), idxSlot);
+                    llvm::BasicBlock *condBB =
+                        llvm::BasicBlock::Create(ctx_, "arr.rep.cond", currentLlvmFn_);
+                    llvm::BasicBlock *bodyBB =
+                        llvm::BasicBlock::Create(ctx_, "arr.rep.body", currentLlvmFn_);
+                    llvm::BasicBlock *doneBB =
+                        llvm::BasicBlock::Create(ctx_, "arr.rep.done", currentLlvmFn_);
+                    builder_.CreateBr(condBB);
+                    builder_.SetInsertPoint(condBB);
+                    llvm::Value *curIdx = builder_.CreateLoad(i64Ty, idxSlot, "i");
+                    llvm::Value *cond =
+                        builder_.CreateICmpULT(curIdx, llvm::ConstantInt::get(i64Ty, node.count));
+                    builder_.CreateCondBr(cond, bodyBB, doneBB);
+                    builder_.SetInsertPoint(bodyBB);
+                    llvm::Value *zero = llvm::ConstantInt::get(i64Ty, 0);
+                    llvm::Value *elemPtr =
+                        builder_.CreateInBoundsGEP(arrTy, dstPtr, {zero, curIdx});
+                    llvm::StoreInst *st = builder_.CreateStore(val, elemPtr);
+                    st->setAlignment(llvm::Align(elemAlign));
+                    builder_.CreateStore(
+                        builder_.CreateAdd(curIdx, llvm::ConstantInt::get(i64Ty, 1)), idxSlot);
+                    builder_.CreateBr(condBB);
+                    builder_.SetInsertPoint(doneBB);
+                    return;
+                }
+                // Large-aggregate element repeat: construct element 0 in-place, then memcpy 1..N-1.
+                if (node.count == 0) {
+                    (void)emitExpr(*node.value);
+                    return;
+                }
+                llvm::Type *i64Ty = llvm::Type::getInt64Ty(ctx_);
+                llvm::Value *zero = llvm::ConstantInt::get(i64Ty, 0);
+                llvm::Value *elem0Ptr = builder_.CreateInBoundsGEP(arrTy, dstPtr, {zero, zero});
+                emitExprInto(*node.value, elem0Ptr, elemAlign);
+                if (isTerminated() || node.count == 1) return;
+                llvm::AllocaInst *idxSlot =
+                    createEntryAlloca(currentLlvmFn_, i64Ty, "arr.rep.idx");
+                builder_.CreateStore(llvm::ConstantInt::get(i64Ty, 1), idxSlot);
+                llvm::BasicBlock *condBB =
+                    llvm::BasicBlock::Create(ctx_, "arr.rep.cond", currentLlvmFn_);
+                llvm::BasicBlock *bodyBB =
+                    llvm::BasicBlock::Create(ctx_, "arr.rep.body", currentLlvmFn_);
+                llvm::BasicBlock *doneBB =
+                    llvm::BasicBlock::Create(ctx_, "arr.rep.done", currentLlvmFn_);
+                builder_.CreateBr(condBB);
+                builder_.SetInsertPoint(condBB);
+                llvm::Value *curIdx = builder_.CreateLoad(i64Ty, idxSlot, "i");
+                llvm::Value *cond =
+                    builder_.CreateICmpULT(curIdx, llvm::ConstantInt::get(i64Ty, node.count));
+                builder_.CreateCondBr(cond, bodyBB, doneBB);
+                builder_.SetInsertPoint(bodyBB);
+                llvm::Value *elemPtr = builder_.CreateInBoundsGEP(arrTy, dstPtr, {zero, curIdx});
+                emitCopyValue(elemPtr, elem0Ptr, elemTy, elemAlign, elemAlign);
+                builder_.CreateStore(builder_.CreateAdd(curIdx, llvm::ConstantInt::get(i64Ty, 1)),
+                                     idxSlot);
+                builder_.CreateBr(condBB);
+                builder_.SetInsertPoint(doneBB);
+            } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                (void)emitCall(node, expr.type, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::IndirectCallExpr>) {
+                (void)emitIndirectCall(node, expr.type, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                (void)emitBlock(node, expr.span, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                (void)emitIf(node, expr.type, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::WhenExpr>) {
+                (void)emitWhen(node, expr.type, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::WhenMatchExpr>) {
+                (void)emitWhenMatch(node, expr.type, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::LoopExpr>) {
+                (void)emitLoop(node, expr.type, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                (void)emitDispatch(node, expr.type, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
+                (void)emitZone(node, expr.type, dstPtr, align);
+            } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
+                llvm::Value *v = emitAsm(node, expr.type);
+                if (!isTerminated() && v != nullptr) {
+                    if (node.outputTypes.size() > 1) {
+                        llvm::Type *tupTy = toLlvmType(expr.type);
+                        for (uint32_t i = 0; i < node.outputTypes.size(); ++i) {
+                            const uint32_t phys = tuplePhysicalIndex(expr.type, i);
+                            if (phys == kZeroSizedFieldIdx) continue;
+                            llvm::Value *el = builder_.CreateExtractValue(v, {i}, "asm.out.el");
+                            llvm::Value *ep =
+                                builder_.CreateStructGEP(tupTy, dstPtr, phys, "asm.out.ptr");
+                            const uint64_t eAlign =
+                                std::min(align, typeAlignment(node.outputTypes[i]));
+                            llvm::StoreInst *st = builder_.CreateStore(el, ep);
+                            st->setAlignment(llvm::Align(eAlign));
+                        }
+                    } else {
+                        llvm::StoreInst *st = builder_.CreateStore(v, dstPtr);
+                        st->setAlignment(llvm::Align(align));
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                if (node.kind == hir::IntrinsicKind::SimdToArray) {
+                    llvm::Value *v = emitExpr(*node.args[0]);
+                    if (!isTerminated() && v != nullptr) {
+                        const auto &vi = types().get(node.elemType).vecInfo;
+                        if (types().isBool(vi.element)) {
+                            llvm::Type *arrLlvmTy = toLlvmType(expr.type);
+                            llvm::Value *zero =
+                                llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0);
+                            for (uint32_t i = 0; i < vi.lanes; ++i) {
+                                llvm::Value *el = builder_.CreateExtractElement(v, i, "v2a.el");
+                                llvm::Value *ep = builder_.CreateInBoundsGEP(
+                                    arrLlvmTy, dstPtr,
+                                    {zero, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), i)});
+                                builder_.CreateStore(el, ep);
+                            }
+                        } else {
+                            llvm::StoreInst *st = builder_.CreateStore(v, dstPtr);
+                            st->setAlignment(llvm::Align(align));
+                        }
+                    }
+                    return;
+                }
+                if (node.kind == hir::IntrinsicKind::PtrRead ||
+                    node.kind == hir::IntrinsicKind::PtrReadUnaligned) {
+                    llvm::Value *src = emitExpr(*node.args[0]);
+                    if (!isTerminated() && src != nullptr) {
+                        const uint64_t srcAlign =
+                            (node.kind == hir::IntrinsicKind::PtrReadUnaligned ||
+                             types().isPackedRecord(expr.type))
+                                ? 1ULL
+                                : typeAlignment(expr.type);
+                        emitCopyValue(dstPtr, src, expr.type, align, srcAlign);
+                    }
+                    return;
+                }
+                if (node.kind == hir::IntrinsicKind::BitCast) {
+                    const TypeId srcTy = node.args[0]->type;
+                    if (!types().isZeroSized(srcTy)) {
+                        const uint64_t srcAlign = typeAlignment(srcTy);
+                        llvm::AllocaInst *tmp =
+                            createEntryAlloca(currentLlvmFn_, toLlvmType(srcTy), "bcast.src");
+                        tmp->setAlignment(llvm::Align(std::max(srcAlign, align)));
+                        emitExprInto(*node.args[0], tmp, srcAlign);
+                        if (!isTerminated()) {
+                            emitCopyValue(dstPtr, tmp, expr.type, align, srcAlign);
+                        }
+                    }
+                    return;
+                }
+                if (node.kind == hir::IntrinsicKind::BlackBox) {
+                    emitExprInto(*node.args[0], dstPtr, align);
+                    if (!isTerminated()) {
+                        llvm::Type *ptrTy = llvm::PointerType::getUnqual(ctx_);
+                        llvm::FunctionType *ft =
+                            llvm::FunctionType::get(llvm::Type::getVoidTy(ctx_), {ptrTy}, false);
+                        llvm::InlineAsm *ia = llvm::InlineAsm::get(
+                            ft, "", "r,~{memory}", /*hasSideEffects=*/true);
+                        builder_.CreateCall(ia, {dstPtr});
+                    }
+                    return;
+                }
+                llvm::Value *v = emitIntrinsic(node, expr.type);
+                if (!isTerminated() && v != nullptr) {
+                    llvm::StoreInst *st = builder_.CreateStore(v, dstPtr);
+                    st->setAlignment(llvm::Align(align));
+                }
+            } else {
+                llvm::Value *v = emitExpr(expr);
+                if (!isTerminated() && v != nullptr) {
+                    llvm::StoreInst *st = builder_.CreateStore(v, dstPtr);
+                    st->setAlignment(llvm::Align(align));
+                }
+            }
+        },
+        expr.node);
+}
+
 llvm::Value *CodeGen::emitExpr(const hir::Expr &expr) {
     if (isTerminated()) {
         return nullptr;
@@ -2100,18 +2951,20 @@ llvm::Value *CodeGen::emitExpr(const hir::Expr &expr) {
                     return nullptr;
                 }
                 if (node.allowRvalueTemp && !isAddressable(*node.operand)) {
-                    llvm::Value *val = emitExpr(*node.operand);
-                    if (isTerminated()) {
-                        return nullptr;
-                    }
                     if (types().isZeroSized(node.operand->type)) {
+                        (void)emitExpr(*node.operand);
+                        if (isTerminated()) {
+                            return nullptr;
+                        }
                         return createEntryAlloca(currentLlvmFn_, llvm::Type::getInt8Ty(ctx_),
                                                  "self.zst");
                     }
                     llvm::AllocaInst *tmp = createEntryAlloca(
                         currentLlvmFn_, toLlvmType(node.operand->type), "self.tmp");
-                    if (val != nullptr) {
-                        builder_.CreateStore(val, tmp);
+                    tmp->setAlignment(llvm::Align(typeAlignment(node.operand->type)));
+                    emitExprInto(*node.operand, tmp, typeAlignment(node.operand->type));
+                    if (isTerminated()) {
+                        return nullptr;
                     }
                     if (hirProgram_->needsDrop(node.operand->type) && !deferStack_.empty()) {
                         llvm::AllocaInst *flag = createEntryAlloca(
@@ -2193,6 +3046,12 @@ llvm::Value *CodeGen::emitExpr(const hir::Expr &expr) {
                 return emitContinue(node);
             } else if constexpr (std::is_same_v<T, hir::ReturnExpr>) {
                 return emitReturn(node);
+            } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                return emitDispatch(node, expr.type);
+            } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                return emitJump(node);
+            } else if constexpr (std::is_same_v<T, hir::DispatchAddrExpr>) {
+                return emitDispatchAddr(node);
             } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                 return emitAsm(node, expr.type);
             } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
@@ -2214,7 +3073,12 @@ llvm::Constant *CodeGen::emitStrConstConstant(const std::string &value) {
         gv = it->second;
     } else {
         llvm::Constant *strData = llvm::ConstantDataArray::getString(ctx_, value, /*AddNull=*/true);
-        const std::string name = ".str." + std::to_string(nextStrGlobalId_++);
+        const std::string baseName = ".str." + Sha256::hashString(value).substr(0, 16);
+        std::string name = baseName;
+        uint32_t suffix = 1;
+        while (module_->getNamedGlobal(name) != nullptr) {
+            name = baseName + "_" + std::to_string(suffix++);
+        }
         gv = new llvm::GlobalVariable(*module_, strData->getType(), /*isConstant=*/true,
                                       llvm::GlobalValue::PrivateLinkage, strData, name);
         gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
@@ -2286,6 +3150,13 @@ llvm::Value *CodeGen::emitUnary(const hir::UnaryExpr &u, TypeId resultType) {
 
     switch (u.op) {
     case ast::UnaryOp::Neg:
+        if (types().isVector(resultType)) {
+            const TypeId el = types().get(resultType).vecInfo.element;
+            if (types().isConcreteFloat(el)) {
+                return builder_.CreateFNeg(val, "vfneg");
+            }
+            return builder_.CreateNeg(val, "vneg");
+        }
         if (types().isConcreteFloat(resultType)) {
             return builder_.CreateFNeg(val, "fneg");
         }
@@ -2321,11 +3192,35 @@ llvm::Value *CodeGen::emitFieldAccess(const hir::Expr &expr, const hir::FieldAcc
     }
 
     // Rvalue record or union expression.
+    const RecordDef &rec = types().getRecord(fa.recordId);
+    if (isLargeAggregate(fa.base->type)) {
+        llvm::StructType *stTy = llvmRecordTypes_[fa.recordId];
+        const uint64_t baseAlign = typeAlignment(fa.base->type);
+        llvm::AllocaInst *tmp = createEntryAlloca(currentLlvmFn_, stTy, "rec.rval.tmp");
+        tmp->setAlignment(llvm::Align(baseAlign));
+        emitExprInto(*fa.base, tmp, baseAlign);
+        if (isTerminated() || types().isZeroSized(expr.type)) {
+            return nullptr;
+        }
+        llvm::Value *fieldPtr = tmp;
+        if (!rec.isUnion) {
+            const uint32_t llvmIdx = recordFieldToLlvmIdx_[fa.recordId][fa.fieldIndex];
+            if (llvmIdx == kZeroSizedFieldIdx) {
+                return nullptr;
+            }
+            fieldPtr = builder_.CreateStructGEP(stTy, tmp, llvmIdx, "rec.rval.fld");
+        }
+        llvm::LoadInst *ld = builder_.CreateLoad(toLlvmType(expr.type), fieldPtr, "field");
+        if (rec.isPacked) {
+            ld->setAlignment(llvm::Align(1));
+        }
+        return ld;
+    }
+
     llvm::Value *baseVal = emitExpr(*fa.base);
     if (isTerminated() || !baseVal || types().isZeroSized(expr.type)) {
         return nullptr;
     }
-    const RecordDef &rec = types().getRecord(fa.recordId);
     if (rec.isUnion) {
         llvm::StructType *uTy = llvmRecordTypes_[fa.recordId];
         llvm::AllocaInst *tmp = createEntryAlloca(currentLlvmFn_, uTy, "union.tmp");
@@ -2356,12 +3251,29 @@ llvm::Value *CodeGen::emitTupleIndex(const hir::Expr &expr, const hir::TupleInde
         return ld;
     }
 
+    const TypeId tupTy =
+        ti.autoDeref ? types().get(ti.base->type).ptrInfo.pointee : ti.base->type;
+    if (isLargeAggregate(tupTy)) {
+        const uint64_t baseAlign = typeAlignment(tupTy);
+        llvm::AllocaInst *tmp =
+            createEntryAlloca(currentLlvmFn_, toLlvmType(tupTy), "tup.rval.tmp");
+        tmp->setAlignment(llvm::Align(baseAlign));
+        emitExprInto(*ti.base, tmp, baseAlign);
+        if (isTerminated() || types().isZeroSized(expr.type)) {
+            return nullptr;
+        }
+        const uint32_t phys = tuplePhysicalIndex(tupTy, ti.index);
+        if (phys == kZeroSizedFieldIdx) {
+            return nullptr;
+        }
+        llvm::Value *ep = builder_.CreateStructGEP(toLlvmType(tupTy), tmp, phys, "tup.rval.el");
+        return builder_.CreateLoad(toLlvmType(expr.type), ep, "tup.elem");
+    }
+
     llvm::Value *baseVal = emitExpr(*ti.base);
     if (isTerminated() || !baseVal || types().isZeroSized(expr.type)) {
         return nullptr;
     }
-    const TypeId tupTy =
-        ti.autoDeref ? types().get(ti.base->type).ptrInfo.pointee : ti.base->type;
     const uint32_t phys = tuplePhysicalIndex(tupTy, ti.index);
     if (phys == kZeroSizedFieldIdx) {
         return nullptr;
@@ -2388,6 +3300,28 @@ llvm::Value *CodeGen::emitSliceProp(const hir::SlicePropExpr &sp) {
 }
 
 llvm::Value *CodeGen::emitIndex(const hir::Expr &expr, const hir::IndexExpr &ix) {
+    if (types().isVector(ix.containerType)) {
+        llvm::Value *vecVal = nullptr;
+        if (ix.autoDeref) {
+            llvm::Value *vp = emitExpr(*ix.base);
+            if (isTerminated() || !vp) return nullptr;
+            vecVal = builder_.CreateLoad(toLlvmType(ix.containerType), vp, "vec.deref");
+        } else {
+            vecVal = emitExpr(*ix.base);
+            if (isTerminated() || !vecVal) return nullptr;
+        }
+        llvm::Value *idxVal = emitExpr(*ix.index);
+        if (isTerminated() || !idxVal) return nullptr;
+        if (options_.runtimeChecks) {
+            const uint32_t lanes = types().get(ix.containerType).vecInfo.lanes;
+            llvm::Value *lanesConst =
+                llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), static_cast<uint64_t>(lanes));
+            llvm::Value *oob = builder_.CreateICmpUGE(idxVal, lanesConst, "vidx.oob");
+            emitTrapIf(oob, "vec.bounds");
+        }
+        return builder_.CreateExtractElement(vecVal, idxVal, "vec.lane");
+    }
+
     if (types().isSlice(ix.containerType) || types().isStr(ix.containerType) || ix.autoDeref ||
         isAddressable(*ix.base)) {
         llvm::Value *ptr = emitAddress(expr);
@@ -2402,12 +3336,16 @@ llvm::Value *CodeGen::emitIndex(const hir::Expr &expr, const hir::IndexExpr &ix)
     }
 
     // Rvalue fixed-size array expression (e.g. `[1, 2, 3][i]`): spill to a stack slot and GEP.
-    llvm::Value *baseVal = emitExpr(*ix.base);
+    llvm::Type *arrLlvmTy = toLlvmType(ix.containerType);
+    llvm::AllocaInst *tmpSlot = createEntryAlloca(currentLlvmFn_, arrLlvmTy, "arr.tmp");
+    const uint64_t arrAlign = typeAlignment(ix.containerType);
+    tmpSlot->setAlignment(llvm::Align(arrAlign));
+    emitExprInto(*ix.base, tmpSlot, arrAlign);
     if (isTerminated()) {
         return nullptr;
     }
     llvm::Value *idxVal = emitExpr(*ix.index);
-    if (isTerminated() || !baseVal || !idxVal) {
+    if (isTerminated() || !idxVal) {
         return nullptr;
     }
     if (options_.runtimeChecks) {
@@ -2420,9 +3358,6 @@ llvm::Value *CodeGen::emitIndex(const hir::Expr &expr, const hir::IndexExpr &ix)
         return nullptr;
     }
 
-    llvm::Type *arrLlvmTy = toLlvmType(ix.containerType);
-    llvm::AllocaInst *tmpSlot = createEntryAlloca(currentLlvmFn_, arrLlvmTy, "arr.tmp");
-    builder_.CreateStore(baseVal, tmpSlot);
     llvm::Value *zero = llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0);
     llvm::Value *elemPtr =
         builder_.CreateInBoundsGEP(arrLlvmTy, tmpSlot, {zero, idxVal}, "elem.ptr");
@@ -2792,6 +3727,54 @@ llvm::Value *CodeGen::emitBinaryOpValues(ast::BinaryOp op, TypeId operandType, l
         return nullptr;
     }
 
+    if (types().isVector(operandType)) {
+        const auto &vi = types().get(operandType).vecInfo;
+        const TypeId el = vi.element;
+        if (types().isConcreteFloat(el)) {
+            switch (op) {
+            case ast::BinaryOp::Add: return builder_.CreateFAdd(lhs, rhs, "vfadd");
+            case ast::BinaryOp::Sub: return builder_.CreateFSub(lhs, rhs, "vfsub");
+            case ast::BinaryOp::Mul: return builder_.CreateFMul(lhs, rhs, "vfmul");
+            case ast::BinaryOp::Div: return builder_.CreateFDiv(lhs, rhs, "vfdiv");
+            case ast::BinaryOp::Rem: return builder_.CreateFRem(lhs, rhs, "vfrem");
+            default: return nullptr;
+            }
+        }
+        const bool isSigned = types().isSignedInt(el);
+        switch (op) {
+        case ast::BinaryOp::Add: return builder_.CreateAdd(lhs, rhs, "vadd");
+        case ast::BinaryOp::Sub: return builder_.CreateSub(lhs, rhs, "vsub");
+        case ast::BinaryOp::Mul: return builder_.CreateMul(lhs, rhs, "vmul");
+        case ast::BinaryOp::Div:
+            return isSigned ? builder_.CreateSDiv(lhs, rhs, "vsdiv")
+                            : builder_.CreateUDiv(lhs, rhs, "vudiv");
+        case ast::BinaryOp::Rem:
+            return isSigned ? builder_.CreateSRem(lhs, rhs, "vsrem")
+                            : builder_.CreateURem(lhs, rhs, "vurem");
+        case ast::BinaryOp::BitAnd: return builder_.CreateAnd(lhs, rhs, "vand");
+        case ast::BinaryOp::BitOr: return builder_.CreateOr(lhs, rhs, "vor");
+        case ast::BinaryOp::BitXor: return builder_.CreateXor(lhs, rhs, "vxor");
+        case ast::BinaryOp::Shl: {
+            llvm::Constant *scalarMask = llvm::ConstantInt::get(
+                toLlvmType(el), static_cast<uint64_t>(types().bitWidth(el) - 1));
+            llvm::Value *mask = llvm::ConstantVector::getSplat(
+                llvm::ElementCount::getFixed(vi.lanes), scalarMask);
+            llvm::Value *amt = builder_.CreateAnd(rhs, mask, "vshl.amt");
+            return builder_.CreateShl(lhs, amt, "vshl");
+        }
+        case ast::BinaryOp::Shr: {
+            llvm::Constant *scalarMask = llvm::ConstantInt::get(
+                toLlvmType(el), static_cast<uint64_t>(types().bitWidth(el) - 1));
+            llvm::Value *mask = llvm::ConstantVector::getSplat(
+                llvm::ElementCount::getFixed(vi.lanes), scalarMask);
+            llvm::Value *amt = builder_.CreateAnd(rhs, mask, "vshr.amt");
+            return isSigned ? builder_.CreateAShr(lhs, amt, "vashr")
+                            : builder_.CreateLShr(lhs, amt, "vlshr");
+        }
+        default: return nullptr;
+        }
+    }
+
     if (types().isConcreteFloat(operandType)) {
         switch (op) {
         case ast::BinaryOp::Add: return builder_.CreateFAdd(lhs, rhs, "fadd");
@@ -2927,8 +3910,130 @@ llvm::Value *CodeGen::emitBinary(const hir::BinaryExpr &b, TypeId /*resultType*/
 }
 
 llvm::Value *CodeGen::emitAssign(const hir::AssignExpr &a) {
+    // Vector lane mutation (`v[i] = x` or `v[i] += x`): load vector, insert lane, store vector.
+    if (const auto *ix = std::get_if<hir::IndexExpr>(&a.target->node)) {
+        if (types().isVector(ix->containerType)) {
+            llvm::Value *vecPtr = ix->autoDeref ? emitExpr(*ix->base) : emitAddress(*ix->base);
+            if (isTerminated() || !vecPtr) return nullptr;
+            llvm::Value *idxVal = emitExpr(*ix->index);
+            if (isTerminated() || !idxVal) return nullptr;
+            llvm::Value *rhsVal = emitExpr(*a.value);
+            if (isTerminated() || !rhsVal) return nullptr;
+            const auto &vi = types().get(ix->containerType).vecInfo;
+            if (options_.runtimeChecks) {
+                llvm::Value *lanesConst = llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_),
+                                                                 static_cast<uint64_t>(vi.lanes));
+                llvm::Value *oob = builder_.CreateICmpUGE(idxVal, lanesConst, "vidx.oob");
+                emitTrapIf(oob, "vec.bounds");
+            }
+            llvm::Type *vecLlvmTy = toLlvmType(ix->containerType);
+            llvm::Value *curVec = builder_.CreateLoad(vecLlvmTy, vecPtr, "vec.cur");
+            llvm::Value *newLane = rhsVal;
+            if (a.op != ast::AssignOp::Assign) {
+                llvm::Value *curLane = builder_.CreateExtractElement(curVec, idxVal, "vec.cur.lane");
+                ast::BinaryOp binOp = ast::BinaryOp::Add;
+                switch (a.op) {
+                case ast::AssignOp::AddAssign: binOp = ast::BinaryOp::Add; break;
+                case ast::AssignOp::SubAssign: binOp = ast::BinaryOp::Sub; break;
+                case ast::AssignOp::MulAssign: binOp = ast::BinaryOp::Mul; break;
+                case ast::AssignOp::DivAssign: binOp = ast::BinaryOp::Div; break;
+                case ast::AssignOp::RemAssign: binOp = ast::BinaryOp::Rem; break;
+                case ast::AssignOp::BitAndAssign: binOp = ast::BinaryOp::BitAnd; break;
+                case ast::AssignOp::BitOrAssign: binOp = ast::BinaryOp::BitOr; break;
+                case ast::AssignOp::BitXorAssign: binOp = ast::BinaryOp::BitXor; break;
+                case ast::AssignOp::ShlAssign: binOp = ast::BinaryOp::Shl; break;
+                case ast::AssignOp::ShrAssign: binOp = ast::BinaryOp::Shr; break;
+                default: break;
+                }
+                newLane = emitBinaryOpValues(binOp, vi.element, curLane, rhsVal);
+            }
+            llvm::Value *updVec = builder_.CreateInsertElement(curVec, newLane, idxVal, "vec.upd");
+            builder_.CreateStore(updVec, vecPtr);
+            return nullptr;
+        }
+    }
+
     llvm::Value *targetPtr = emitAddress(*a.target);
     if (isTerminated()) {
+        return nullptr;
+    }
+
+    const TypeId targetTy = a.target->type;
+    if (a.op == ast::AssignOp::Assign && isLargeAggregate(targetTy)) {
+        const uint64_t dstAlign =
+            (computePlaceAlignment(*a.target) == 1) ? 1ULL : typeAlignment(targetTy);
+        const bool targetNeedsDrop = hirProgram_->needsDrop(targetTy);
+
+        // Zero-stack-overhead path for addressable non-Drop RHS: use memmove (overlap-safe).
+        if (!targetNeedsDrop && isAddressable(*a.value)) {
+            if (const auto *rhsLr = std::get_if<hir::LocalRef>(&a.value->node)) {
+                if (rhsLr->isMove && rhsLr->local < localDropFlags_.size() &&
+                    localDropFlags_[rhsLr->local] != nullptr) {
+                    builder_.CreateStore(llvm::ConstantInt::getFalse(ctx_),
+                                         localDropFlags_[rhsLr->local]);
+                }
+            }
+            llvm::Value *srcPtr = emitAddress(*a.value);
+            if (!isTerminated() && targetPtr && srcPtr) {
+                const uint64_t srcAlign =
+                    (computePlaceAlignment(*a.value) == 1) ? 1ULL : typeAlignment(targetTy);
+                const uint64_t sz =
+                    module_->getDataLayout().getTypeAllocSize(toLlvmType(targetTy)).getFixedValue();
+                builder_.CreateMemMove(targetPtr, llvm::MaybeAlign(dstAlign), srcPtr,
+                                       llvm::MaybeAlign(srcAlign),
+                                       llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), sz));
+            }
+            return nullptr;
+        }
+
+        // Zero-stack-overhead path for constant array repeat (e.g., `buf = [0; 4096]`).
+        if (!targetNeedsDrop) {
+            if (const auto *rep = std::get_if<hir::ArrayRepeatExpr>(&a.value->node)) {
+                if (rep->value && (std::holds_alternative<hir::IntConst>(rep->value->node) ||
+                                   std::holds_alternative<hir::FloatConst>(rep->value->node) ||
+                                   std::holds_alternative<hir::BoolConst>(rep->value->node) ||
+                                   std::holds_alternative<hir::NullConst>(rep->value->node))) {
+                    if (targetPtr) {
+                        emitExprInto(*a.value, targetPtr, dstAlign);
+                    }
+                    return nullptr;
+                }
+            }
+        }
+
+        // General path: construct RHS into temporary slot (handles self-aliasing & drop order).
+        const uint64_t tmpAlign = typeAlignment(targetTy);
+        llvm::AllocaInst *tmp =
+            createEntryAlloca(currentLlvmFn_, toLlvmType(targetTy), "assign.tmp");
+        tmp->setAlignment(llvm::Align(tmpAlign));
+        emitExprInto(*a.value, tmp, tmpAlign);
+        if (isTerminated()) {
+            return nullptr;
+        }
+        if (targetNeedsDrop) {
+            if (const auto *lr = std::get_if<hir::LocalRef>(&a.target->node)) {
+                emitDropLocal(lr->local);
+                if (isTerminated()) {
+                    return nullptr;
+                }
+                if (targetPtr) {
+                    emitCopyValue(targetPtr, tmp, targetTy, dstAlign, tmpAlign);
+                }
+                if (lr->local < localDropFlags_.size() && localDropFlags_[lr->local] != nullptr) {
+                    builder_.CreateStore(llvm::ConstantInt::getTrue(ctx_),
+                                         localDropFlags_[lr->local]);
+                }
+                return nullptr;
+            }
+            if (targetPtr) {
+                if (llvm::Function *glue = getOrEmitDropGlue(targetTy)) {
+                    builder_.CreateCall(glue, {targetPtr});
+                }
+            }
+        }
+        if (targetPtr) {
+            emitCopyValue(targetPtr, tmp, targetTy, dstAlign, tmpAlign);
+        }
         return nullptr;
     }
 
@@ -2937,7 +4042,6 @@ llvm::Value *CodeGen::emitAssign(const hir::AssignExpr &a) {
         return nullptr;
     }
 
-    const TypeId targetTy = a.target->type;
     if (a.op == ast::AssignOp::Assign && hirProgram_->needsDrop(targetTy)) {
         if (const auto *lr = std::get_if<hir::LocalRef>(&a.target->node)) {
             emitDropLocal(lr->local);
@@ -3082,7 +4186,8 @@ llvm::Value *CodeGen::emitCast(const hir::CastExpr &c) {
     return val;
 }
 
-llvm::Value *CodeGen::emitCall(const hir::CallExpr &c, TypeId resultType) {
+llvm::Value *CodeGen::emitCall(const hir::CallExpr &c, TypeId resultType,
+                               llvm::Value *dstPtr, uint64_t dstAlign) {
     llvm::Function *callee = llvmFunctions_[c.callee];
     const hir::Function &calleeHir = hirProgram_->functions[c.callee];
 
@@ -3109,18 +4214,66 @@ llvm::Value *CodeGen::emitCall(const hir::CallExpr &c, TypeId resultType) {
                 diags_.error("E8010", abiErr, calleeHir.span);
                 return nullptr;
             }
-            return emitCAbiCall(callee, *callSig, argVals, resultType);
+            return emitCAbiCall(callee, *callSig, argVals, resultType, dstPtr, dstAlign);
         }
-        return emitCAbiCall(callee, *fnCAbiSigs_[c.callee], argVals, resultType);
+        return emitCAbiCall(callee, *fnCAbiSigs_[c.callee], argVals, resultType, dstPtr, dstAlign);
+    }
+
+    const bool hasSRet = usesInternalSRet(calleeHir.returnType);
+    const uint64_t sretAlign = hasSRet ? typeAlignment(calleeHir.returnType) : 1ULL;
+    llvm::Value *sretSlot = nullptr;
+    bool sretDirectToDst = false;
+    if (hasSRet) {
+        if (dstPtr != nullptr && (dstAlign == 0 || dstAlign >= sretAlign)) {
+            sretSlot = dstPtr;
+            sretDirectToDst = true;
+        } else {
+            llvm::AllocaInst *tmpSret =
+                createEntryAlloca(currentLlvmFn_, toLlvmType(calleeHir.returnType), "sret.tmp");
+            tmpSret->setAlignment(llvm::Align(sretAlign));
+            sretSlot = tmpSret;
+        }
     }
 
     std::vector<llvm::Value *> argVals;
-    argVals.reserve(c.args.size());
+    argVals.reserve(c.args.size() + (hasSRet ? 1U : 0U));
+    if (hasSRet) {
+        argVals.push_back(sretSlot);
+    }
 
-    for (const auto &arg : c.args) {
+    for (size_t i = 0; i < c.args.size(); ++i) {
+        const auto &arg = c.args[i];
         if (types().isZone(arg->type)) {
             if (const auto *lr = std::get_if<hir::LocalRef>(&arg->node)) {
                 argVals.push_back(localAllocas_[lr->local]);
+            }
+            continue;
+        }
+        if (usesInternalIndirectParam(arg->type)) {
+            const uint64_t pAlign = typeAlignment(arg->type);
+            const bool isLastArg = (i + 1 == c.args.size());
+            if (isLastArg && isAddressable(*arg) && computePlaceAlignment(*arg) != 1) {
+                if (const auto *lr = std::get_if<hir::LocalRef>(&arg->node)) {
+                    if (lr->isMove && lr->local < localDropFlags_.size() &&
+                        localDropFlags_[lr->local] != nullptr) {
+                        builder_.CreateStore(llvm::ConstantInt::getFalse(ctx_),
+                                             localDropFlags_[lr->local]);
+                    }
+                }
+                llvm::Value *addr = emitAddress(*arg);
+                if (isTerminated()) {
+                    return nullptr;
+                }
+                argVals.push_back(addr);
+            } else {
+                llvm::AllocaInst *argTmp =
+                    createEntryAlloca(currentLlvmFn_, toLlvmType(arg->type), "arg.tmp");
+                argTmp->setAlignment(llvm::Align(pAlign));
+                emitExprInto(*arg, argTmp, pAlign);
+                if (isTerminated()) {
+                    return nullptr;
+                }
+                argVals.push_back(argTmp);
             }
             continue;
         }
@@ -3131,6 +4284,25 @@ llvm::Value *CodeGen::emitCall(const hir::CallExpr &c, TypeId resultType) {
         if (!types().isZeroSized(arg->type) && v != nullptr) {
             argVals.push_back(v);
         }
+    }
+
+    if (hasSRet) {
+        llvm::CallInst *call = builder_.CreateCall(callee, argVals);
+        llvm::AttrBuilder sretAb(ctx_);
+        sretAb.addStructRetAttr(toLlvmType(calleeHir.returnType));
+        sretAb.addAttribute(llvm::Attribute::NoAlias);
+        sretAb.addAlignmentAttr(llvm::Align(sretAlign));
+        call->addParamAttrs(0, sretAb);
+        if (dstPtr != nullptr) {
+            if (!sretDirectToDst) {
+                emitCopyValue(dstPtr, sretSlot, calleeHir.returnType, dstAlign, sretAlign);
+            }
+            return nullptr;
+        }
+        llvm::LoadInst *ld =
+            builder_.CreateLoad(toLlvmType(calleeHir.returnType), sretSlot, "call.sret.val");
+        ld->setAlignment(llvm::Align(sretAlign));
+        return ld;
     }
 
     if (types().isZeroSized(calleeHir.returnType)) {
@@ -3149,27 +4321,27 @@ llvm::Value *CodeGen::emitCall(const hir::CallExpr &c, TypeId resultType) {
     return call;
 }
 
-llvm::Value *CodeGen::emitIndirectCall(const hir::IndirectCallExpr &ic, TypeId resultType) {
+llvm::Value *CodeGen::emitIndirectCall(const hir::IndirectCallExpr &ic, TypeId resultType,
+                                       llvm::Value *dstPtr, uint64_t dstAlign) {
     llvm::Value *calleePtr = emitExpr(*ic.callee);
     if (isTerminated() || !calleePtr) {
         return nullptr;
     }
 
-    std::vector<llvm::Value *> argVals;
-    std::vector<TypeId> argTypes;
-    argVals.reserve(ic.args.size());
-    argTypes.reserve(ic.args.size());
-    for (const auto &arg : ic.args) {
-        llvm::Value *v = emitExpr(*arg);
-        if (isTerminated()) {
-            return nullptr;
-        }
-        argVals.push_back(v);
-        argTypes.push_back(arg->type);
-    }
-
     const FnPtrTypeInfo &fp = types().get(ic.callee->type).fnPtrInfo;
     if (ic.isExtern) {
+        std::vector<llvm::Value *> argVals;
+        std::vector<TypeId> argTypes;
+        argVals.reserve(ic.args.size());
+        argTypes.reserve(ic.args.size());
+        for (const auto &arg : ic.args) {
+            llvm::Value *v = emitExpr(*arg);
+            if (isTerminated()) {
+                return nullptr;
+            }
+            argVals.push_back(v);
+            argTypes.push_back(arg->type);
+        }
         std::string abiErr;
         auto sigOpt = classifyCAbiCall(
             llvm::Triple(module_->getTargetTriple()), fp.callingConv, module_->getDataLayout(), ctx_, types(),
@@ -3179,22 +4351,98 @@ llvm::Value *CodeGen::emitIndirectCall(const hir::IndirectCallExpr &ic, TypeId r
             diags_.error("E8010", abiErr, ic.callee->span);
             return nullptr;
         }
-        return emitCAbiCall(calleePtr, *sigOpt, argVals, resultType);
+        return emitCAbiCall(calleePtr, *sigOpt, argVals, resultType, dstPtr, dstAlign);
     }
 
-    std::vector<llvm::Type *> llvmParamTys;
-    std::vector<llvm::Value *> llvmArgs;
-    llvmParamTys.reserve(fp.params.size());
-    llvmArgs.reserve(fp.params.size());
-    for (size_t i = 0; i < fp.params.size(); ++i) {
-        if (!types().isZeroSized(fp.params[i]) && argVals[i] != nullptr) {
-            llvmParamTys.push_back(toLlvmType(fp.params[i]));
-            llvmArgs.push_back(argVals[i]);
+    const bool hasSRet = usesInternalSRet(fp.returnType);
+    const uint64_t sretAlign = hasSRet ? typeAlignment(fp.returnType) : 1ULL;
+    llvm::Value *sretSlot = nullptr;
+    bool sretDirectToDst = false;
+    if (hasSRet) {
+        if (dstPtr != nullptr && (dstAlign == 0 || dstAlign >= sretAlign)) {
+            sretSlot = dstPtr;
+            sretDirectToDst = true;
+        } else {
+            llvm::AllocaInst *tmpSret =
+                createEntryAlloca(currentLlvmFn_, toLlvmType(fp.returnType), "isret.tmp");
+            tmpSret->setAlignment(llvm::Align(sretAlign));
+            sretSlot = tmpSret;
         }
     }
 
-    llvm::FunctionType *fnTy =
-        llvm::FunctionType::get(toLlvmType(fp.returnType), llvmParamTys, false);
+    std::vector<llvm::Value *> llvmArgs;
+    llvmArgs.reserve(ic.args.size() + (hasSRet ? 1U : 0U));
+    if (hasSRet) {
+        llvmArgs.push_back(sretSlot);
+    }
+
+    for (size_t i = 0; i < fp.params.size() && i < ic.args.size(); ++i) {
+        const auto &arg = ic.args[i];
+        const TypeId pTy = fp.params[i];
+        if (types().isZeroSized(pTy)) {
+            (void)emitExpr(*arg);
+            if (isTerminated()) {
+                return nullptr;
+            }
+            continue;
+        }
+        if (usesInternalIndirectParam(pTy)) {
+            const uint64_t pAlign = typeAlignment(pTy);
+            const bool isLastArg = (i + 1 == ic.args.size());
+            if (isLastArg && isAddressable(*arg) && computePlaceAlignment(*arg) != 1) {
+                if (const auto *lr = std::get_if<hir::LocalRef>(&arg->node)) {
+                    if (lr->isMove && lr->local < localDropFlags_.size() &&
+                        localDropFlags_[lr->local] != nullptr) {
+                        builder_.CreateStore(llvm::ConstantInt::getFalse(ctx_),
+                                             localDropFlags_[lr->local]);
+                    }
+                }
+                llvm::Value *addr = emitAddress(*arg);
+                if (isTerminated()) {
+                    return nullptr;
+                }
+                llvmArgs.push_back(addr);
+            } else {
+                llvm::AllocaInst *argTmp =
+                    createEntryAlloca(currentLlvmFn_, toLlvmType(pTy), "iarg.tmp");
+                argTmp->setAlignment(llvm::Align(pAlign));
+                emitExprInto(*arg, argTmp, pAlign);
+                if (isTerminated()) {
+                    return nullptr;
+                }
+                llvmArgs.push_back(argTmp);
+            }
+            continue;
+        }
+        llvm::Value *v = emitExpr(*arg);
+        if (isTerminated()) {
+            return nullptr;
+        }
+        if (v != nullptr) {
+            llvmArgs.push_back(v);
+        }
+    }
+
+    llvm::FunctionType *fnTy = toInternalLlvmFnType(fp.params, fp.returnType);
+
+    if (hasSRet) {
+        llvm::CallInst *call = builder_.CreateCall(fnTy, calleePtr, llvmArgs);
+        llvm::AttrBuilder sretAb(ctx_);
+        sretAb.addStructRetAttr(toLlvmType(fp.returnType));
+        sretAb.addAttribute(llvm::Attribute::NoAlias);
+        sretAb.addAlignmentAttr(llvm::Align(sretAlign));
+        call->addParamAttrs(0, sretAb);
+        if (dstPtr != nullptr) {
+            if (!sretDirectToDst) {
+                emitCopyValue(dstPtr, sretSlot, fp.returnType, dstAlign, sretAlign);
+            }
+            return nullptr;
+        }
+        llvm::LoadInst *ld =
+            builder_.CreateLoad(toLlvmType(fp.returnType), sretSlot, "icall.sret.val");
+        ld->setAlignment(llvm::Align(sretAlign));
+        return ld;
+    }
 
     if (types().isZeroSized(fp.returnType)) {
         builder_.CreateCall(fnTy, calleePtr, llvmArgs);
@@ -3513,7 +4761,8 @@ void CodeGen::emitDefersDownTo(size_t targetDepth) {
     }
 }
 
-llvm::Value *CodeGen::emitBlock(const hir::BlockExpr &b, Span blockSpan) {
+llvm::Value *CodeGen::emitBlock(const hir::BlockExpr &b, Span blockSpan,
+                                llvm::Value *dstPtr, uint64_t dstAlign) {
     deferStack_.emplace_back();
 
     llvm::DIScope *prevScope = currentDIScope_;
@@ -3535,15 +4784,24 @@ llvm::Value *CodeGen::emitBlock(const hir::BlockExpr &b, Span blockSpan) {
         }
         setDebugLoc(stmt.span);
         if (const auto *bind = std::get_if<hir::BindingStmt>(&stmt.node)) {
-            llvm::Value *initVal = emitExpr(*bind->init);
-            if (isTerminated()) {
-                break;
-            }
             const hir::LocalDecl &loc = currentHirFn_->locals[bind->local];
-            if (!types().isZeroSized(loc.type) && initVal != nullptr) {
+            if (!types().isZeroSized(loc.type) && isLargeAggregate(loc.type)) {
+                emitExprInto(*bind->init, localAllocas_[bind->local], typeAlignment(loc.type));
+                if (isTerminated()) {
+                    break;
+                }
                 setDebugLoc(stmt.span);
-                builder_.CreateStore(initVal, localAllocas_[bind->local]);
                 emitDebugLocalDeclare(loc, localAllocas_[bind->local]);
+            } else {
+                llvm::Value *initVal = emitExpr(*bind->init);
+                if (isTerminated()) {
+                    break;
+                }
+                if (!types().isZeroSized(loc.type) && initVal != nullptr) {
+                    setDebugLoc(stmt.span);
+                    builder_.CreateStore(initVal, localAllocas_[bind->local]);
+                    emitDebugLocalDeclare(loc, localAllocas_[bind->local]);
+                }
             }
             if (hirProgram_->needsDrop(loc.type) &&
                 loc.dropElision != hir::DropElision::AlwaysMoved) {
@@ -3554,9 +4812,22 @@ llvm::Value *CodeGen::emitBlock(const hir::BlockExpr &b, Span blockSpan) {
                 deferStack_.back().actions.push_back(CleanupAction{nullptr, bind->local});
             }
         } else if (const auto *es = std::get_if<hir::ExprStmt>(&stmt.node)) {
-            llvm::Value *v = emitExpr(*es->expr);
-            if (!isTerminated() && hirProgram_->needsDrop(es->expr->type)) {
-                emitDropValue(v, es->expr->type);
+            if (isLargeAggregate(es->expr->type)) {
+                const uint64_t al = typeAlignment(es->expr->type);
+                llvm::AllocaInst *tmp =
+                    createEntryAlloca(currentLlvmFn_, toLlvmType(es->expr->type), "discard.tmp");
+                tmp->setAlignment(llvm::Align(al));
+                emitExprInto(*es->expr, tmp, al);
+                if (!isTerminated() && hirProgram_->needsDrop(es->expr->type)) {
+                    if (llvm::Function *glue = getOrEmitDropGlue(es->expr->type)) {
+                        builder_.CreateCall(glue, {tmp});
+                    }
+                }
+            } else {
+                llvm::Value *v = emitExpr(*es->expr);
+                if (!isTerminated() && hirProgram_->needsDrop(es->expr->type)) {
+                    emitDropValue(v, es->expr->type);
+                }
             }
         } else if (const auto *def = std::get_if<hir::DeferStmt>(&stmt.node)) {
             if (def->action) {
@@ -3568,7 +4839,11 @@ llvm::Value *CodeGen::emitBlock(const hir::BlockExpr &b, Span blockSpan) {
 
     llvm::Value *tailVal = nullptr;
     if (!isTerminated() && b.tail) {
-        tailVal = emitExpr(*b.tail);
+        if (dstPtr != nullptr && isLargeAggregate(b.tail->type)) {
+            emitExprInto(*b.tail, dstPtr, dstAlign);
+        } else {
+            tailVal = emitExpr(*b.tail);
+        }
     }
 
     DeferScope scope = std::move(deferStack_.back());
@@ -3587,7 +4862,8 @@ llvm::Value *CodeGen::emitBlock(const hir::BlockExpr &b, Span blockSpan) {
     return isTerminated() ? nullptr : tailVal;
 }
 
-llvm::Value *CodeGen::emitIf(const hir::IfExpr &ifExpr, TypeId resultType) {
+llvm::Value *CodeGen::emitIf(const hir::IfExpr &ifExpr, TypeId resultType,
+                             llvm::Value *dstPtr, uint64_t dstAlign) {
     llvm::Value *condVal = emitExpr(*ifExpr.condition);
     if (isTerminated() || !condVal) {
         return nullptr;
@@ -3613,6 +4889,7 @@ llvm::Value *CodeGen::emitIf(const hir::IfExpr &ifExpr, TypeId resultType) {
         condBr->setMetadata(llvm::LLVMContext::MD_prof, weights);
     }
 
+    const bool writeToDst = (dstPtr != nullptr && isLargeAggregate(resultType));
     std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>> incomings;
 
     if (!ifExpr.elseBranch) {
@@ -3620,7 +4897,12 @@ llvm::Value *CodeGen::emitIf(const hir::IfExpr &ifExpr, TypeId resultType) {
     }
 
     builder_.SetInsertPoint(thenBB);
-    llvm::Value *thenVal = emitExpr(*ifExpr.thenBranch);
+    llvm::Value *thenVal = nullptr;
+    if (writeToDst) {
+        emitExprInto(*ifExpr.thenBranch, dstPtr, dstAlign);
+    } else {
+        thenVal = emitExpr(*ifExpr.thenBranch);
+    }
     if (!isTerminated()) {
         incomings.emplace_back(thenVal, builder_.GetInsertBlock());
         builder_.CreateBr(mergeBB);
@@ -3628,7 +4910,12 @@ llvm::Value *CodeGen::emitIf(const hir::IfExpr &ifExpr, TypeId resultType) {
 
     if (ifExpr.elseBranch) {
         builder_.SetInsertPoint(elseBB);
-        llvm::Value *elseVal = emitExpr(*ifExpr.elseBranch);
+        llvm::Value *elseVal = nullptr;
+        if (writeToDst) {
+            emitExprInto(*ifExpr.elseBranch, dstPtr, dstAlign);
+        } else {
+            elseVal = emitExpr(*ifExpr.elseBranch);
+        }
         if (!isTerminated()) {
             incomings.emplace_back(elseVal, builder_.GetInsertBlock());
             builder_.CreateBr(mergeBB);
@@ -3644,7 +4931,7 @@ llvm::Value *CodeGen::emitIf(const hir::IfExpr &ifExpr, TypeId resultType) {
     mergeBB->insertInto(currentLlvmFn_);
     builder_.SetInsertPoint(mergeBB);
 
-    if (types().isZeroSized(resultType)) {
+    if (writeToDst || types().isZeroSized(resultType)) {
         return nullptr;
     }
 
@@ -3656,11 +4943,13 @@ llvm::Value *CodeGen::emitIf(const hir::IfExpr &ifExpr, TypeId resultType) {
     return phi;
 }
 
-llvm::Value *CodeGen::emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType) {
+llvm::Value *CodeGen::emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType,
+                               llvm::Value *dstPtr, uint64_t dstAlign) {
     if (whenExpr.arms.empty()) {
         return nullptr;
     }
 
+    const bool writeToDst = (dstPtr != nullptr && isLargeAggregate(resultType));
     llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(ctx_, "when.merge");
     std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>> incomings;
 
@@ -3670,7 +4959,12 @@ llvm::Value *CodeGen::emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType)
         }
         const auto &arm = whenExpr.arms[i];
         if (arm.isElse) {
-            llvm::Value *bodyVal = emitExpr(*arm.body);
+            llvm::Value *bodyVal = nullptr;
+            if (writeToDst) {
+                emitExprInto(*arm.body, dstPtr, dstAlign);
+            } else {
+                bodyVal = emitExpr(*arm.body);
+            }
             if (!isTerminated()) {
                 incomings.emplace_back(bodyVal, builder_.GetInsertBlock());
                 builder_.CreateBr(mergeBB);
@@ -3696,7 +4990,12 @@ llvm::Value *CodeGen::emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType)
         }
 
         builder_.SetInsertPoint(bodyBB);
-        llvm::Value *bodyVal = emitExpr(*arm.body);
+        llvm::Value *bodyVal = nullptr;
+        if (writeToDst) {
+            emitExprInto(*arm.body, dstPtr, dstAlign);
+        } else {
+            bodyVal = emitExpr(*arm.body);
+        }
         if (!isTerminated()) {
             incomings.emplace_back(bodyVal, builder_.GetInsertBlock());
             builder_.CreateBr(mergeBB);
@@ -3718,7 +5017,7 @@ llvm::Value *CodeGen::emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType)
     mergeBB->insertInto(currentLlvmFn_);
     builder_.SetInsertPoint(mergeBB);
 
-    if (types().isZeroSized(resultType)) {
+    if (writeToDst || types().isZeroSized(resultType)) {
         return nullptr;
     }
 
@@ -3730,16 +5029,26 @@ llvm::Value *CodeGen::emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType)
     return phi;
 }
 
-llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultType) {
+llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultType,
+                                    llvm::Value *dstPtr, uint64_t dstAlign) {
+    const bool writeToDst = (dstPtr != nullptr && isLargeAggregate(resultType));
     const bool subjIsPtr = types().isPointer(wm.subject->type);
     const TypeId subjTy =
         subjIsPtr ? types().get(wm.subject->type).ptrInfo.pointee : wm.subject->type;
     llvm::Value *subjVal = nullptr;
     llvm::Value *borrowedSubjAddr = nullptr;
+    llvm::AllocaInst *preSubjSlot = nullptr;
     if (subjIsPtr) {
         borrowedSubjAddr = emitExpr(*wm.subject);
     } else if (wm.borrowsSubject) {
         borrowedSubjAddr = emitAddress(*wm.subject);
+    } else if (types().isChoice(subjTy) && isLargeAggregate(subjTy)) {
+        const ChoiceId cid = types().get(subjTy).choiceId;
+        llvm::StructType *choiceTy = llvmChoiceTypes_[cid];
+        const uint64_t al = typeAlignment(subjTy);
+        preSubjSlot = createEntryAlloca(currentLlvmFn_, choiceTy, "match.subj");
+        preSubjSlot->setAlignment(llvm::Align(al));
+        emitExprInto(*wm.subject, preSubjSlot, al);
     } else {
         subjVal = emitExpr(*wm.subject);
     }
@@ -3767,7 +5076,12 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
             }
             const auto &arm = wm.arms[i];
             if (arm.kind == hir::MatchArmKind::Else) {
-                llvm::Value *bodyVal = emitExpr(*arm.body);
+                llvm::Value *bodyVal = nullptr;
+                if (writeToDst) {
+                    emitExprInto(*arm.body, dstPtr, dstAlign);
+                } else {
+                    bodyVal = emitExpr(*arm.body);
+                }
                 if (!isTerminated()) {
                     incomings.emplace_back(bodyVal, builder_.GetInsertBlock());
                     builder_.CreateBr(mergeBB);
@@ -3789,7 +5103,12 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
             }
 
             builder_.SetInsertPoint(armBB);
-            llvm::Value *bodyVal = emitExpr(*arm.body);
+            llvm::Value *bodyVal = nullptr;
+            if (writeToDst) {
+                emitExprInto(*arm.body, dstPtr, dstAlign);
+            } else {
+                bodyVal = emitExpr(*arm.body);
+            }
             if (!isTerminated()) {
                 incomings.emplace_back(bodyVal, builder_.GetInsertBlock());
                 builder_.CreateBr(mergeBB);
@@ -3810,7 +5129,7 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
 
         mergeBB->insertInto(currentLlvmFn_);
         builder_.SetInsertPoint(mergeBB);
-        if (types().isZeroSized(resultType)) {
+        if (writeToDst || types().isZeroSized(resultType)) {
             return nullptr;
         }
         llvm::PHINode *phi = builder_.CreatePHI(
@@ -3825,6 +5144,10 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
     if (types().isZeroSized(subjTy)) {
         for (const auto &arm : wm.arms) {
             if (arm.kind == hir::MatchArmKind::Else) {
+                if (writeToDst) {
+                    emitExprInto(*arm.body, dstPtr, dstAlign);
+                    return nullptr;
+                }
                 return emitExpr(*arm.body);
             }
         }
@@ -3838,7 +5161,7 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
     // Choice, integer, or bool subject: lower via LLVM `switch`.
     llvm::Value *discrim = nullptr;
     llvm::Value *payloadPtr = nullptr;
-    llvm::AllocaInst *subjSlot = nullptr;
+    llvm::AllocaInst *subjSlot = preSubjSlot;
     const bool subjNeedsDrop =
         !wm.borrowsSubject && types().isChoice(subjTy) && hirProgram_->needsDrop(subjTy);
 
@@ -3870,8 +5193,10 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
             }
         } else {
             llvm::StructType *choiceTy = llvmChoiceTypes_[cid];
-            subjSlot = createEntryAlloca(currentLlvmFn_, choiceTy, "match.subj");
-            builder_.CreateStore(subjVal, subjSlot);
+            if (subjSlot == nullptr) {
+                subjSlot = createEntryAlloca(currentLlvmFn_, choiceTy, "match.subj");
+                builder_.CreateStore(subjVal, subjSlot);
+            }
             llvm::Value *tagPtr = builder_.CreateStructGEP(choiceTy, subjSlot, 0, "match.tag.ptr");
             discrim = builder_.CreateLoad(llvm::Type::getInt32Ty(ctx_), tagPtr, "match.tag");
             payloadPtr = builder_.CreateStructGEP(choiceTy, subjSlot, 1, "match.payload.ptr");
@@ -3902,6 +5227,10 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
 
     if (caseArmIndices.empty()) {
         if (elseIdx.has_value()) {
+            if (writeToDst) {
+                emitExprInto(*wm.arms[*elseIdx].body, dstPtr, dstAlign);
+                return nullptr;
+            }
             return emitExpr(*wm.arms[*elseIdx].body);
         }
         if (types().isNever(resultType)) {
@@ -3955,9 +5284,7 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
                 if (dst != nullptr) {
                     if (arm.tupleBindDeref) {
                         if (!vInfo.payloadZeroSized && payloadPtr != nullptr) {
-                            llvm::Value *pv = builder_.CreateLoad(
-                                toLlvmType(vInfo.tuplePayloadType), payloadPtr, "match.deref");
-                            builder_.CreateStore(pv, dst);
+                            emitCopyValue(dst, payloadPtr, vInfo.tuplePayloadType);
                         }
                     } else {
                         llvm::Value *ptrVal =
@@ -3996,10 +5323,7 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
                 if (!vInfo.payloadZeroSized && payloadPtr != nullptr) {
                     llvm::Value *dst = localAllocas_[*arm.tupleBindLocal];
                     if (dst != nullptr) {
-                        llvm::Value *pv =
-                            builder_.CreateLoad(toLlvmType(vInfo.tuplePayloadType), payloadPtr,
-                                                "match.bind");
-                        builder_.CreateStore(pv, dst);
+                        emitCopyValue(dst, payloadPtr, vInfo.tuplePayloadType);
                     }
                 }
                 if (hirProgram_->needsDrop(currentHirFn_->locals[*arm.tupleBindLocal].type) &&
@@ -4035,9 +5359,7 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
                         if (llvmIdx != kZeroSizedFieldIdx && dst != nullptr) {
                             llvm::Value *fp = builder_.CreateStructGEP(recPayloadTy, payloadPtr,
                                                                        llvmIdx, "match.f.ptr");
-                            llvm::Value *fv = builder_.CreateLoad(
-                                toLlvmType(vInfo.fields[fIdx].type), fp, "match.f");
-                            builder_.CreateStore(fv, dst);
+                            emitCopyValue(dst, fp, vInfo.fields[fIdx].type);
                         }
                     }
                     if (hirProgram_->needsDrop(currentHirFn_->locals[locId].type) &&
@@ -4075,7 +5397,12 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
             }
         }
 
-        llvm::Value *bodyVal = emitExpr(*arm.body);
+        llvm::Value *bodyVal = nullptr;
+        if (writeToDst) {
+            emitExprInto(*arm.body, dstPtr, dstAlign);
+        } else {
+            bodyVal = emitExpr(*arm.body);
+        }
         DeferScope armScope = std::move(deferStack_.back());
         deferStack_.pop_back();
         if (!isTerminated()) {
@@ -4097,7 +5424,12 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
                 builder_.CreateCall(sGlue, {subjSlot});
             }
         }
-        llvm::Value *elseVal = emitExpr(*wm.arms[*elseIdx].body);
+        llvm::Value *elseVal = nullptr;
+        if (writeToDst) {
+            emitExprInto(*wm.arms[*elseIdx].body, dstPtr, dstAlign);
+        } else {
+            elseVal = emitExpr(*wm.arms[*elseIdx].body);
+        }
         if (!isTerminated()) {
             incomings.emplace_back(elseVal, builder_.GetInsertBlock());
             builder_.CreateBr(mergeBB);
@@ -4116,7 +5448,7 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
     mergeBB->insertInto(currentLlvmFn_);
     builder_.SetInsertPoint(mergeBB);
 
-    if (types().isZeroSized(resultType)) {
+    if (writeToDst || types().isZeroSized(resultType)) {
         return nullptr;
     }
 
@@ -4128,7 +5460,8 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
     return phi;
 }
 
-llvm::Value *CodeGen::emitLoop(const hir::LoopExpr &loopExpr, TypeId resultType) {
+llvm::Value *CodeGen::emitLoop(const hir::LoopExpr &loopExpr, TypeId resultType,
+                               llvm::Value *dstPtr, uint64_t dstAlign) {
     llvm::BasicBlock *aliasMergeBB = nullptr;
     if (loopExpr.condition && options_.parMode != hir::ParMode::Off && !inParallelWorker_ &&
         loopExpr.parCert.has_value() && loopExpr.parCert->willParallelize) {
@@ -4358,9 +5691,17 @@ llvm::Value *CodeGen::emitLoop(const hir::LoopExpr &loopExpr, TypeId resultType)
     llvm::BasicBlock *bodyBB = llvm::BasicBlock::Create(ctx_, "loop.body", currentLlvmFn_);
     llvm::BasicBlock *exitBB = llvm::BasicBlock::Create(ctx_, "loop.exit");
 
+    const bool writeToDst = (dstPtr != nullptr && isLargeAggregate(resultType));
     builder_.CreateBr(bodyBB);
-    loopTargets_.push_back(
-        LoopTarget{loopExpr.id, bodyBB, exitBB, resultType, deferStack_.size(), {}});
+    LoopTarget initTarget;
+    initTarget.id = loopExpr.id;
+    initTarget.continueBB = bodyBB;
+    initTarget.breakBB = exitBB;
+    initTarget.resultType = resultType;
+    initTarget.deferStackDepth = deferStack_.size();
+    initTarget.breakDstPtr = writeToDst ? dstPtr : nullptr;
+    initTarget.breakDstAlign = writeToDst ? dstAlign : 0;
+    loopTargets_.push_back(std::move(initTarget));
 
     builder_.SetInsertPoint(bodyBB);
     (void)emitExpr(*loopExpr.body);
@@ -4371,7 +5712,7 @@ llvm::Value *CodeGen::emitLoop(const hir::LoopExpr &loopExpr, TypeId resultType)
     LoopTarget target = std::move(loopTargets_.back());
     loopTargets_.pop_back();
 
-    if (target.breakIncomings.empty()) {
+    if (target.breakIncomings.empty() && !target.hasBreakToDst) {
         delete exitBB;
         builder_.ClearInsertionPoint();
         return nullptr;
@@ -4380,7 +5721,7 @@ llvm::Value *CodeGen::emitLoop(const hir::LoopExpr &loopExpr, TypeId resultType)
     exitBB->insertInto(currentLlvmFn_);
     builder_.SetInsertPoint(exitBB);
 
-    if (types().isZeroSized(resultType)) {
+    if (writeToDst || types().isZeroSized(resultType)) {
         return nullptr;
     }
 
@@ -4393,9 +5734,23 @@ llvm::Value *CodeGen::emitLoop(const hir::LoopExpr &loopExpr, TypeId resultType)
 }
 
 llvm::Value *CodeGen::emitBreak(const hir::BreakExpr &brk) {
+    llvm::Value *targetDstPtr = nullptr;
+    uint64_t targetDstAlign = 0;
+    for (auto it = loopTargets_.rbegin(); it != loopTargets_.rend(); ++it) {
+        if (it->id == brk.target) {
+            targetDstPtr = it->breakDstPtr;
+            targetDstAlign = it->breakDstAlign;
+            break;
+        }
+    }
+
     llvm::Value *val = nullptr;
     if (brk.value) {
-        val = emitExpr(*brk.value);
+        if (targetDstPtr != nullptr && isLargeAggregate(brk.value->type)) {
+            emitExprInto(*brk.value, targetDstPtr, targetDstAlign);
+        } else {
+            val = emitExpr(*brk.value);
+        }
         if (isTerminated()) {
             return nullptr;
         }
@@ -4412,7 +5767,11 @@ llvm::Value *CodeGen::emitBreak(const hir::BreakExpr &brk) {
             // Re-lookup target in loopTargets_ after emitDefersDownTo in case defers contained loops.
             for (auto jt = loopTargets_.rbegin(); jt != loopTargets_.rend(); ++jt) {
                 if (jt->id == brk.target) {
-                    jt->breakIncomings.emplace_back(val, builder_.GetInsertBlock());
+                    if (jt->breakDstPtr != nullptr) {
+                        jt->hasBreakToDst = true;
+                    } else {
+                        jt->breakIncomings.emplace_back(val, builder_.GetInsertBlock());
+                    }
                     break;
                 }
             }
@@ -4442,11 +5801,45 @@ llvm::Value *CodeGen::emitContinue(const hir::ContinueExpr &cont) {
 }
 
 llvm::Value *CodeGen::emitReturn(const hir::ReturnExpr &ret) {
+    const bool useSRetDirect =
+        (currentSRetPtr_ != nullptr && isLargeAggregate(currentHirFn_->returnType));
     llvm::Value *val = nullptr;
     if (ret.value) {
-        val = emitExpr(*ret.value);
+        if (useSRetDirect) {
+            uint64_t sretAlign = typeAlignment(currentHirFn_->returnType);
+            if (currentHirFn_->isExtern && fnCAbiSigs_[currentHirFn_->id].has_value()) {
+                sretAlign = fnCAbiSigs_[currentHirFn_->id]->ret.align;
+            }
+            emitExprInto(*ret.value, currentSRetPtr_, sretAlign);
+        } else {
+            val = emitExpr(*ret.value);
+        }
         if (isTerminated()) {
             return nullptr;
+        }
+    }
+
+    if (ret.isMustTail) {
+        llvm::BasicBlock *curBB = builder_.GetInsertBlock();
+        if (curBB != nullptr && !curBB->empty()) {
+            if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&curBB->back())) {
+                const bool retMatches =
+                    useSRetDirect ? ci->getType()->isVoidTy()
+                                  : (ci->getType() == currentLlvmFn_->getReturnType());
+                const bool ccMatches =
+                    (ci->getCallingConv() == currentLlvmFn_->getCallingConv()) &&
+                    (!ci->getFunctionType()->isVarArg() && !currentLlvmFn_->isVarArg());
+                if (retMatches && ccMatches) {
+                    ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
+                    if (useSRetDirect || ci->getType()->isVoidTy()) {
+                        builder_.CreateRetVoid();
+                    } else {
+                        builder_.CreateRet(ci);
+                    }
+                    builder_.ClearInsertionPoint();
+                    return nullptr;
+                }
+            }
         }
     }
 
@@ -4455,9 +5848,191 @@ llvm::Value *CodeGen::emitReturn(const hir::ReturnExpr &ret) {
         return nullptr;
     }
 
-    emitFunctionReturn(val);
+    if (useSRetDirect) {
+        builder_.CreateRetVoid();
+    } else {
+        emitFunctionReturn(val);
+    }
     builder_.ClearInsertionPoint();
     return nullptr;
+}
+
+llvm::Value *CodeGen::emitDispatch(const hir::DispatchExpr &disp, TypeId resultType,
+                                   llvm::Value *dstPtr, uint64_t dstAlign) {
+    llvm::Value *initIdx = emitExpr(*disp.indexExpr);
+    if (isTerminated() || !initIdx) {
+        return nullptr;
+    }
+
+    const size_t nArms = disp.arms.size();
+    llvm::Type *i64Ty = llvm::Type::getInt64Ty(ctx_);
+    llvm::Type *ptrTy = llvm::PointerType::getUnqual(ctx_);
+
+    // Create one basic block per dispatch arm + a single exit block.
+    std::vector<llvm::BasicBlock *> armBlocks;
+    armBlocks.reserve(nArms);
+    std::vector<llvm::Constant *> blockAddrs;
+    blockAddrs.reserve(nArms);
+    for (size_t i = 0; i < nArms; ++i) {
+        llvm::BasicBlock *armBB =
+            llvm::BasicBlock::Create(ctx_, "disp." + disp.arms[i].label, currentLlvmFn_);
+        armBlocks.push_back(armBB);
+        blockAddrs.push_back(llvm::BlockAddress::get(currentLlvmFn_, armBB));
+    }
+
+    llvm::ArrayType *tableTy = llvm::ArrayType::get(ptrTy, nArms);
+    llvm::Constant *tableInit = llvm::ConstantArray::get(tableTy, blockAddrs);
+    const std::string tableName =
+        "__stag_disp_tbl_" + std::to_string(nextDispatchTableId_++);
+    auto *tableGV = new llvm::GlobalVariable(*module_, tableTy, /*isConstant=*/true,
+                                             llvm::GlobalValue::PrivateLinkage, tableInit,
+                                             tableName);
+    tableGV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+
+    // Cast initial index to i64, bounds-check unless --unchecked, and emit entry indirectbr.
+    llvm::Value *idx64 = initIdx;
+    if (idx64->getType() != i64Ty) {
+        idx64 = types().isSignedInt(disp.indexExpr->type)
+                    ? builder_.CreateSExt(idx64, i64Ty, "disp.idx64")
+                    : builder_.CreateZExt(idx64, i64Ty, "disp.idx64");
+    }
+    if (options_.runtimeChecks) {
+        llvm::Value *oob = builder_.CreateICmpUGE(
+            idx64, llvm::ConstantInt::get(i64Ty, static_cast<uint64_t>(nArms)), "disp.oob");
+        emitTrapIf(oob, "dispatch.bounds");
+    }
+    llvm::Value *zero = llvm::ConstantInt::get(i64Ty, 0);
+    llvm::Value *slotPtr = builder_.CreateInBoundsGEP(tableTy, tableGV, {zero, idx64}, "disp.slot");
+    llvm::Value *targetAddr = builder_.CreateLoad(ptrTy, slotPtr, "disp.addr");
+    llvm::IndirectBrInst *entryBr =
+        builder_.CreateIndirectBr(targetAddr, static_cast<unsigned>(nArms));
+    for (llvm::BasicBlock *bb : armBlocks) {
+        entryBr->addDestination(bb);
+    }
+
+    llvm::BasicBlock *exitBB = llvm::BasicBlock::Create(ctx_, "disp.exit");
+    const bool writeToDst = (dstPtr != nullptr && isLargeAggregate(resultType));
+
+    LoopTarget loopTarget;
+    loopTarget.id = disp.breakLoopId;
+    loopTarget.continueBB = armBlocks[0];
+    loopTarget.breakBB = exitBB;
+    loopTarget.resultType = resultType;
+    loopTarget.deferStackDepth = deferStack_.size();
+    loopTarget.breakDstPtr = writeToDst ? dstPtr : nullptr;
+    loopTarget.breakDstAlign = writeToDst ? dstAlign : 0;
+    loopTargets_.push_back(std::move(loopTarget));
+
+    DispatchTarget dispTarget;
+    dispTarget.id = disp.id;
+    dispTarget.deferStackDepth = deferStack_.size();
+    dispTarget.tableGlobal = tableGV;
+    dispTarget.tableType = tableTy;
+    dispTarget.armBlocks = armBlocks;
+    dispatchTargets_.push_back(std::move(dispTarget));
+
+    bool anyFallthrough = false;
+    for (size_t i = 0; i < nArms; ++i) {
+        builder_.SetInsertPoint(armBlocks[i]);
+        (void)emitExpr(*disp.arms[i].body);
+        if (!isTerminated()) {
+            anyFallthrough = true;
+            builder_.CreateBr(exitBB);
+        }
+    }
+
+    dispatchTargets_.pop_back();
+    LoopTarget finalTarget = std::move(loopTargets_.back());
+    loopTargets_.pop_back();
+
+    if (!anyFallthrough && finalTarget.breakIncomings.empty() && !finalTarget.hasBreakToDst) {
+        delete exitBB;
+        builder_.ClearInsertionPoint();
+        return nullptr;
+    }
+
+    exitBB->insertInto(currentLlvmFn_);
+    builder_.SetInsertPoint(exitBB);
+
+    if (writeToDst || types().isZeroSized(resultType)) {
+        return nullptr;
+    }
+
+    llvm::PHINode *phi = builder_.CreatePHI(
+        toLlvmType(resultType), static_cast<unsigned>(finalTarget.breakIncomings.size()),
+        "disp.res");
+    for (const auto &[val, pred] : finalTarget.breakIncomings) {
+        phi->addIncoming(val, pred);
+    }
+    return phi;
+}
+
+llvm::Value *CodeGen::emitJump(const hir::JumpExpr &jmp) {
+    llvm::Value *targetVal = emitExpr(*jmp.target);
+    if (isTerminated() || !targetVal) {
+        return nullptr;
+    }
+
+    const DispatchTarget *found = nullptr;
+    for (auto it = dispatchTargets_.rbegin(); it != dispatchTargets_.rend(); ++it) {
+        if (it->id == jmp.targetDispatch) {
+            found = &(*it);
+            break;
+        }
+    }
+    if (!found) {
+        return nullptr;
+    }
+
+    const size_t targetDeferDepth = found->deferStackDepth;
+    llvm::GlobalVariable *tableGV = found->tableGlobal;
+    llvm::ArrayType *tableTy = found->tableType;
+    std::vector<llvm::BasicBlock *> armBlocks = found->armBlocks;
+
+    // Unwind any arm-local defers/zones/Drops before transferring control to the next arm.
+    emitDefersDownTo(targetDeferDepth);
+    if (isTerminated()) {
+        return nullptr;
+    }
+
+    llvm::Type *i64Ty = llvm::Type::getInt64Ty(ctx_);
+    llvm::Type *ptrTy = llvm::PointerType::getUnqual(ctx_);
+    llvm::Value *targetAddr = targetVal;
+    if (!jmp.isAddr) {
+        llvm::Value *idx64 = targetVal;
+        if (idx64->getType() != i64Ty) {
+            idx64 = types().isSignedInt(jmp.target->type)
+                        ? builder_.CreateSExt(idx64, i64Ty, "jmp.idx64")
+                        : builder_.CreateZExt(idx64, i64Ty, "jmp.idx64");
+        }
+        if (options_.runtimeChecks) {
+            llvm::Value *oob = builder_.CreateICmpUGE(
+                idx64, llvm::ConstantInt::get(i64Ty, static_cast<uint64_t>(armBlocks.size())),
+                "jmp.oob");
+            emitTrapIf(oob, "dispatch.bounds");
+        }
+        llvm::Value *zero = llvm::ConstantInt::get(i64Ty, 0);
+        llvm::Value *slotPtr =
+            builder_.CreateInBoundsGEP(tableTy, tableGV, {zero, idx64}, "jmp.slot");
+        targetAddr = builder_.CreateLoad(ptrTy, slotPtr, "jmp.addr");
+    }
+
+    llvm::IndirectBrInst *ibr =
+        builder_.CreateIndirectBr(targetAddr, static_cast<unsigned>(armBlocks.size()));
+    for (llvm::BasicBlock *bb : armBlocks) {
+        ibr->addDestination(bb);
+    }
+    builder_.ClearInsertionPoint();
+    return nullptr;
+}
+
+llvm::Value *CodeGen::emitDispatchAddr(const hir::DispatchAddrExpr &da) {
+    for (auto it = dispatchTargets_.rbegin(); it != dispatchTargets_.rend(); ++it) {
+        if (it->id == da.targetDispatch && da.armIndex < it->armBlocks.size()) {
+            return llvm::BlockAddress::get(currentLlvmFn_, it->armBlocks[da.armIndex]);
+        }
+    }
+    return llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(ctx_));
 }
 
 llvm::Value *CodeGen::emitAsm(const hir::AsmExpr &asmExpr, TypeId resultType) {
@@ -4475,7 +6050,18 @@ llvm::Value *CodeGen::emitAsm(const hir::AsmExpr &asmExpr, TypeId resultType) {
         argTypes.push_back(v->getType());
     }
 
-    llvm::Type *retTy = asmExpr.hasOutput ? toLlvmType(resultType) : llvm::Type::getVoidTy(ctx_);
+    llvm::Type *retTy = llvm::Type::getVoidTy(ctx_);
+    if (asmExpr.outputTypes.size() > 1) {
+        std::vector<llvm::Type *> outTys;
+        outTys.reserve(asmExpr.outputTypes.size());
+        for (TypeId ot : asmExpr.outputTypes) {
+            outTys.push_back(toLlvmType(ot));
+        }
+        retTy = llvm::StructType::get(ctx_, outTys, /*isPacked=*/false);
+    } else if (asmExpr.hasOutput) {
+        retTy = toLlvmType(resultType);
+    }
+
     llvm::FunctionType *fnTy = llvm::FunctionType::get(retTy, argTypes, false);
     const auto dialect =
         asmExpr.isIntelDialect ? llvm::InlineAsm::AD_Intel : llvm::InlineAsm::AD_ATT;
@@ -4545,6 +6131,19 @@ llvm::Value *CodeGen::emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resul
     case hir::IntrinsicKind::PtrWrite: {
         llvm::Value *dst = emitExpr(*intr.args[0]);
         if (isTerminated() || !dst) return nullptr;
+        if (!types().isZeroSized(intr.elemType) && isLargeAggregate(intr.elemType)) {
+            const uint64_t tmpAlign = typeAlignment(intr.elemType);
+            const uint64_t dstAlign =
+                types().isPackedRecord(intr.elemType) ? 1ULL : tmpAlign;
+            llvm::AllocaInst *tmp =
+                createEntryAlloca(currentLlvmFn_, toLlvmType(intr.elemType), "ptrw.tmp");
+            tmp->setAlignment(llvm::Align(tmpAlign));
+            emitExprInto(*intr.args[1], tmp, tmpAlign);
+            if (!isTerminated()) {
+                emitCopyValue(dst, tmp, intr.elemType, dstAlign, tmpAlign);
+            }
+            return nullptr;
+        }
         llvm::Value *val = emitExpr(*intr.args[1]);
         if (isTerminated()) return nullptr;
         if (!types().isZeroSized(intr.elemType) && val != nullptr) {
@@ -4564,6 +6163,22 @@ llvm::Value *CodeGen::emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resul
         return nullptr;
     }
     case hir::IntrinsicKind::Forget: {
+        if (isLargeAggregate(intr.args[0]->type)) {
+            if (const auto *lr = std::get_if<hir::LocalRef>(&intr.args[0]->node)) {
+                if (lr->isMove && lr->local < localDropFlags_.size() &&
+                    localDropFlags_[lr->local] != nullptr) {
+                    builder_.CreateStore(llvm::ConstantInt::getFalse(ctx_),
+                                         localDropFlags_[lr->local]);
+                }
+            } else {
+                const uint64_t al = typeAlignment(intr.args[0]->type);
+                llvm::AllocaInst *tmp = createEntryAlloca(
+                    currentLlvmFn_, toLlvmType(intr.args[0]->type), "forget.tmp");
+                tmp->setAlignment(llvm::Align(al));
+                emitExprInto(*intr.args[0], tmp, al);
+            }
+            return nullptr;
+        }
         (void)emitExpr(*intr.args[0]);
         return nullptr;
     }
@@ -4659,6 +6274,826 @@ llvm::Value *CodeGen::emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resul
         llvm::Function *mathFn =
             llvm::Intrinsic::getOrInsertDeclaration(module_.get(), id, {fpTy});
         return builder_.CreateCall(mathFn, vals, "math.intr");
+    }
+
+    // -------------------------------------------------------------------------
+    // Low-level opt-in hardware & systems intrinsics (--allow-unsafe-lowlevel)
+    // -------------------------------------------------------------------------
+    case hir::IntrinsicKind::PtrReadUnaligned:
+    case hir::IntrinsicKind::PtrReadVolatile:
+    case hir::IntrinsicKind::PtrReadNonTemporal: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr || types().isZeroSized(intr.elemType)) return nullptr;
+        llvm::Type *elemTy = toLlvmType(intr.elemType);
+        const bool isVol = (intr.kind == hir::IntrinsicKind::PtrReadVolatile);
+        llvm::LoadInst *ld = builder_.CreateLoad(elemTy, ptr, isVol, "ptr.rd");
+        if (intr.kind == hir::IntrinsicKind::PtrReadUnaligned) {
+            ld->setAlignment(llvm::Align(1));
+        } else {
+            ld->setAlignment(llvm::Align(typeAlignment(intr.elemType)));
+        }
+        if (intr.kind == hir::IntrinsicKind::PtrReadNonTemporal) {
+            llvm::MDNode *ntMd = llvm::MDNode::get(
+                ctx_, {llvm::ConstantAsMetadata::get(
+                          llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 1))});
+            ld->setMetadata(llvm::LLVMContext::MD_nontemporal, ntMd);
+        }
+        return ld;
+    }
+    case hir::IntrinsicKind::PtrWriteUnaligned:
+    case hir::IntrinsicKind::PtrWriteVolatile:
+    case hir::IntrinsicKind::PtrWriteNonTemporal: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        if (types().isZeroSized(intr.elemType)) {
+            (void)emitExpr(*intr.args[1]);
+            return nullptr;
+        }
+        if (intr.kind == hir::IntrinsicKind::PtrWriteUnaligned && isLargeAggregate(intr.elemType)) {
+            const uint64_t tmpAl = typeAlignment(intr.elemType);
+            llvm::AllocaInst *tmp =
+                createEntryAlloca(currentLlvmFn_, toLlvmType(intr.elemType), "unalign.wr");
+            tmp->setAlignment(llvm::Align(tmpAl));
+            emitExprInto(*intr.args[1], tmp, tmpAl);
+            if (!isTerminated()) {
+                emitCopyValue(ptr, tmp, intr.elemType, 1ULL, tmpAl);
+            }
+            return nullptr;
+        }
+        llvm::Value *val = emitExpr(*intr.args[1]);
+        if (isTerminated() || !val) return nullptr;
+        const bool isVol = (intr.kind == hir::IntrinsicKind::PtrWriteVolatile);
+        llvm::StoreInst *st = builder_.CreateStore(val, ptr, isVol);
+        if (intr.kind == hir::IntrinsicKind::PtrWriteUnaligned) {
+            st->setAlignment(llvm::Align(1));
+        } else {
+            st->setAlignment(llvm::Align(typeAlignment(intr.elemType)));
+        }
+        if (intr.kind == hir::IntrinsicKind::PtrWriteNonTemporal) {
+            llvm::MDNode *ntMd = llvm::MDNode::get(
+                ctx_, {llvm::ConstantAsMetadata::get(
+                          llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 1))});
+            st->setMetadata(llvm::LLVMContext::MD_nontemporal, ntMd);
+        }
+        return nullptr;
+    }
+    case hir::IntrinsicKind::MemZeroSecure: {
+        llvm::Value *dst = emitExpr(*intr.args[0]);
+        if (isTerminated() || !dst) return nullptr;
+        llvm::Value *cnt = emitExpr(*intr.args[1]);
+        if (isTerminated() || !cnt) return nullptr;
+        if (options_.runtimeChecks) {
+            llvm::Value *neg =
+                builder_.CreateICmpSLT(cnt, llvm::ConstantInt::get(i64Ty, 0), "zsec.cnt.neg");
+            emitTrapIf(neg, "mem_zero_secure.count");
+        }
+        llvm::Value *zeroByte = llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0);
+        builder_.CreateMemSet(dst, zeroByte, cnt, llvm::MaybeAlign(1), /*isVolatile=*/true);
+        llvm::Type *ptrTy = llvm::PointerType::getUnqual(ctx_);
+        llvm::FunctionType *ft =
+            llvm::FunctionType::get(llvm::Type::getVoidTy(ctx_), {ptrTy}, false);
+        llvm::InlineAsm *barrier =
+            llvm::InlineAsm::get(ft, "", "r,~{memory}", /*hasSideEffects=*/true);
+        builder_.CreateCall(barrier, {dst});
+        return nullptr;
+    }
+    case hir::IntrinsicKind::PrefetchRead:
+    case hir::IntrinsicKind::PrefetchWrite: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        llvm::Type *i32Ty = llvm::Type::getInt32Ty(ctx_);
+        llvm::Type *ptrTy = llvm::PointerType::getUnqual(ctx_);
+        llvm::Function *pfFn =
+            llvm::Intrinsic::getOrInsertDeclaration(module_.get(), llvm::Intrinsic::prefetch,
+                                                    {ptrTy});
+        const int64_t loc = intr.intImmediates.empty() ? 3 : intr.intImmediates[0];
+        llvm::Value *rw =
+            llvm::ConstantInt::get(i32Ty, intr.kind == hir::IntrinsicKind::PrefetchWrite ? 1 : 0);
+        llvm::Value *locality = llvm::ConstantInt::get(i32Ty, static_cast<uint64_t>(loc));
+        llvm::Value *cacheType = llvm::ConstantInt::get(i32Ty, 1); // data cache
+        builder_.CreateCall(pfFn, {ptr, rw, locality, cacheType});
+        return nullptr;
+    }
+    case hir::IntrinsicKind::Assume: {
+        llvm::Value *cond = emitExpr(*intr.args[0]);
+        if (isTerminated() || !cond) return nullptr;
+        llvm::Function *assumeFn =
+            llvm::Intrinsic::getOrInsertDeclaration(module_.get(), llvm::Intrinsic::assume);
+        builder_.CreateCall(assumeFn, {cond});
+        return nullptr;
+    }
+    case hir::IntrinsicKind::AssumeAligned: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        const uint64_t al =
+            intr.intImmediates.empty() ? 1ULL : static_cast<uint64_t>(intr.intImmediates[0]);
+        llvm::Function *assumeFn =
+            llvm::Intrinsic::getOrInsertDeclaration(module_.get(), llvm::Intrinsic::assume);
+        llvm::Value *bundleArgs[2] = {ptr, llvm::ConstantInt::get(i64Ty, al)};
+        llvm::OperandBundleDef alignBundle("align", bundleArgs);
+        builder_.CreateCall(assumeFn, {llvm::ConstantInt::getTrue(ctx_)}, {alignBundle});
+        return ptr;
+    }
+    case hir::IntrinsicKind::AssumeRange: {
+        llvm::Value *val = emitExpr(*intr.args[0]);
+        if (isTerminated() || !val) return nullptr;
+        const int64_t lo = intr.intImmediates.size() > 0 ? intr.intImmediates[0] : 0;
+        const int64_t hi = intr.intImmediates.size() > 1 ? intr.intImmediates[1] : 0;
+        const bool isSigned = types().isSignedInt(intr.elemType);
+        llvm::Value *loC = llvm::ConstantInt::get(val->getType(), static_cast<uint64_t>(lo), isSigned);
+        llvm::Value *hiC = llvm::ConstantInt::get(val->getType(), static_cast<uint64_t>(hi), isSigned);
+        llvm::Value *ge = isSigned ? builder_.CreateICmpSGE(val, loC, "rng.ge")
+                                   : builder_.CreateICmpUGE(val, loC, "rng.ge");
+        llvm::Value *le = isSigned ? builder_.CreateICmpSLE(val, hiC, "rng.le")
+                                   : builder_.CreateICmpULE(val, hiC, "rng.le");
+        llvm::Value *inRng = builder_.CreateAnd(ge, le, "rng.ok");
+        llvm::Function *assumeFn =
+            llvm::Intrinsic::getOrInsertDeclaration(module_.get(), llvm::Intrinsic::assume);
+        builder_.CreateCall(assumeFn, {inRng});
+        return nullptr;
+    }
+    case hir::IntrinsicKind::UnreachableUnchecked: {
+        builder_.CreateUnreachable();
+        builder_.ClearInsertionPoint();
+        return nullptr;
+    }
+    case hir::IntrinsicKind::ExpectLikely:
+    case hir::IntrinsicKind::ExpectUnlikely: {
+        llvm::Value *cond = emitExpr(*intr.args[0]);
+        if (isTerminated() || !cond) return nullptr;
+        llvm::Type *i1Ty = llvm::Type::getInt1Ty(ctx_);
+        llvm::Function *expFn =
+            llvm::Intrinsic::getOrInsertDeclaration(module_.get(), llvm::Intrinsic::expect, {i1Ty});
+        llvm::Value *expectedVal =
+            (intr.kind == hir::IntrinsicKind::ExpectLikely) ? llvm::ConstantInt::getTrue(ctx_)
+                                                            : llvm::ConstantInt::getFalse(ctx_);
+        return builder_.CreateCall(expFn, {cond, expectedVal}, "expect");
+    }
+    case hir::IntrinsicKind::CpuPause: {
+        const llvm::Triple triple(module_->getTargetTriple());
+        const char *asmStr = "";
+        if (triple.isX86()) {
+            asmStr = "pause";
+        } else if (triple.isAArch64() || triple.isARM()) {
+            asmStr = "yield";
+        }
+        llvm::FunctionType *ft = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx_), false);
+        llvm::InlineAsm *ia = llvm::InlineAsm::get(ft, asmStr, "", /*hasSideEffects=*/true);
+        builder_.CreateCall(ia);
+        return nullptr;
+    }
+    case hir::IntrinsicKind::CompilerFence: {
+        llvm::FunctionType *ft = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx_), false);
+        llvm::InlineAsm *ia =
+            llvm::InlineAsm::get(ft, "", "~{memory}", /*hasSideEffects=*/true);
+        builder_.CreateCall(ia);
+        return nullptr;
+    }
+    case hir::IntrinsicKind::MemoryFence: {
+        builder_.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+        return nullptr;
+    }
+    case hir::IntrinsicKind::BlackBox: {
+        if (types().isZeroSized(resultType)) {
+            (void)emitExpr(*intr.args[0]);
+            return nullptr;
+        }
+        llvm::Type *valTy = toLlvmType(resultType);
+        const uint64_t al = typeAlignment(resultType);
+        llvm::AllocaInst *slot = createEntryAlloca(currentLlvmFn_, valTy, "bb.slot");
+        slot->setAlignment(llvm::Align(al));
+        emitExprInto(*intr.args[0], slot, al);
+        if (isTerminated()) return nullptr;
+        llvm::Type *ptrTy = llvm::PointerType::getUnqual(ctx_);
+        llvm::FunctionType *ft =
+            llvm::FunctionType::get(llvm::Type::getVoidTy(ctx_), {ptrTy}, false);
+        llvm::InlineAsm *ia =
+            llvm::InlineAsm::get(ft, "", "r,~{memory}", /*hasSideEffects=*/true);
+        builder_.CreateCall(ia, {slot});
+        llvm::LoadInst *ld = builder_.CreateLoad(valTy, slot, "bb.val");
+        ld->setAlignment(llvm::Align(al));
+        return ld;
+    }
+    case hir::IntrinsicKind::SelectBranchless: {
+        llvm::Value *cond = emitExpr(*intr.args[0]);
+        if (isTerminated() || !cond) return nullptr;
+        llvm::Value *tVal = emitExpr(*intr.args[1]);
+        if (isTerminated() || !tVal) return nullptr;
+        llvm::Value *fVal = emitExpr(*intr.args[2]);
+        if (isTerminated() || !fVal) return nullptr;
+        llvm::Value *sel = builder_.CreateSelect(cond, tVal, fVal, "sel.bl");
+        if (auto *inst = llvm::dyn_cast<llvm::Instruction>(sel)) {
+            inst->setMetadata(llvm::LLVMContext::MD_unpredictable, llvm::MDNode::get(ctx_, {}));
+        }
+        return sel;
+    }
+    case hir::IntrinsicKind::CtSelect: {
+        llvm::Value *cond = emitExpr(*intr.args[0]);
+        if (isTerminated() || !cond) return nullptr;
+        llvm::Value *tVal = emitExpr(*intr.args[1]);
+        if (isTerminated() || !tVal) return nullptr;
+        llvm::Value *fVal = emitExpr(*intr.args[2]);
+        if (isTerminated() || !fVal) return nullptr;
+
+        // Data-oblivious constant-time select: mask = 0 - zext(cond), passed through opaque
+        // single-register inline asm identity so LLVM cannot rewrite it into a branch or cmov.
+        llvm::Value *cond64 = builder_.CreateZExt(cond, i64Ty, "ct.c64");
+        llvm::Value *mask64 =
+            builder_.CreateSub(llvm::ConstantInt::get(i64Ty, 0), cond64, "ct.mask64");
+        llvm::FunctionType *idFt = llvm::FunctionType::get(i64Ty, {i64Ty}, false);
+        llvm::InlineAsm *opaque =
+            llvm::InlineAsm::get(idFt, "", "=r,0", /*hasSideEffects=*/true);
+        llvm::Value *opaqueMask64 = builder_.CreateCall(opaque, {mask64}, "ct.omask64");
+
+        if (types().isPointer(resultType)) {
+            llvm::Value *ti = builder_.CreatePtrToInt(tVal, i64Ty, "ct.ti");
+            llvm::Value *fi = builder_.CreatePtrToInt(fVal, i64Ty, "ct.fi");
+            llvm::Value *invMask = builder_.CreateNot(opaqueMask64, "ct.inv");
+            llvm::Value *resI = builder_.CreateOr(builder_.CreateAnd(ti, opaqueMask64),
+                                                  builder_.CreateAnd(fi, invMask), "ct.resi");
+            return builder_.CreateIntToPtr(resI, tVal->getType(), "ct.res");
+        }
+        llvm::Type *intTy = tVal->getType();
+        llvm::Value *mask =
+            (intTy == i64Ty) ? opaqueMask64 : builder_.CreateTrunc(opaqueMask64, intTy, "ct.mask");
+        llvm::Value *invMask = builder_.CreateNot(mask, "ct.inv");
+        return builder_.CreateOr(builder_.CreateAnd(tVal, mask), builder_.CreateAnd(fVal, invMask),
+                                 "ct.res");
+    }
+    case hir::IntrinsicKind::BitClz:
+    case hir::IntrinsicKind::BitCtz:
+    case hir::IntrinsicKind::BitPopcnt:
+    case hir::IntrinsicKind::BitBswap:
+    case hir::IntrinsicKind::BitReverse: {
+        llvm::Value *v = emitExpr(*intr.args[0]);
+        if (isTerminated() || !v) return nullptr;
+        llvm::Type *vTy = v->getType();
+        if (intr.kind == hir::IntrinsicKind::BitClz || intr.kind == hir::IntrinsicKind::BitCtz) {
+            const llvm::Intrinsic::ID id = (intr.kind == hir::IntrinsicKind::BitClz)
+                                               ? llvm::Intrinsic::ctlz
+                                               : llvm::Intrinsic::cttz;
+            llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(module_.get(), id, {vTy});
+            return builder_.CreateCall(fn, {v, llvm::ConstantInt::getFalse(ctx_)}, "bit.cnt");
+        }
+        const llvm::Intrinsic::ID id = (intr.kind == hir::IntrinsicKind::BitPopcnt)
+                                           ? llvm::Intrinsic::ctpop
+                                           : (intr.kind == hir::IntrinsicKind::BitBswap)
+                                                 ? llvm::Intrinsic::bswap
+                                                 : llvm::Intrinsic::bitreverse;
+        llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(module_.get(), id, {vTy});
+        return builder_.CreateCall(fn, {v}, "bit.op");
+    }
+    case hir::IntrinsicKind::BitRotl:
+    case hir::IntrinsicKind::BitRotr: {
+        llvm::Value *v = emitExpr(*intr.args[0]);
+        if (isTerminated() || !v) return nullptr;
+        llvm::Value *amt = emitExpr(*intr.args[1]);
+        if (isTerminated() || !amt) return nullptr;
+        llvm::Type *vTy = v->getType();
+        if (auto *fvTy = llvm::dyn_cast<llvm::FixedVectorType>(vTy)) {
+            llvm::Type *elTy = fvTy->getElementType();
+            if (amt->getType() != vTy) {
+                if (!amt->getType()->isVectorTy()) {
+                    if (amt->getType() != elTy) {
+                        const unsigned srcBits = amt->getType()->getIntegerBitWidth();
+                        const unsigned dstBits = elTy->getIntegerBitWidth();
+                        amt = (srcBits < dstBits) ? builder_.CreateZExt(amt, elTy, "rot.amt")
+                                                  : builder_.CreateTrunc(amt, elTy, "rot.amt");
+                    }
+                    amt = builder_.CreateVectorSplat(fvTy->getNumElements(), amt, "rot.splat");
+                }
+            }
+        } else if (amt->getType() != vTy) {
+            const unsigned srcBits = amt->getType()->getIntegerBitWidth();
+            const unsigned dstBits = vTy->getIntegerBitWidth();
+            if (srcBits < dstBits) {
+                amt = builder_.CreateZExt(amt, vTy, "rot.amt");
+            } else {
+                amt = builder_.CreateTrunc(amt, vTy, "rot.amt");
+            }
+        }
+        const llvm::Intrinsic::ID id = (intr.kind == hir::IntrinsicKind::BitRotl)
+                                           ? llvm::Intrinsic::fshl
+                                           : llvm::Intrinsic::fshr;
+        llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(module_.get(), id, {vTy});
+        return builder_.CreateCall(fn, {v, v, amt}, "bit.rot");
+    }
+    case hir::IntrinsicKind::BitPdep:
+    case hir::IntrinsicKind::BitPext: {
+        llvm::Value *src = emitExpr(*intr.args[0]);
+        if (isTerminated() || !src) return nullptr;
+        llvm::Value *maskInit = emitExpr(*intr.args[1]);
+        if (isTerminated() || !maskInit) return nullptr;
+        llvm::Type *intTy = src->getType();
+        llvm::Value *zero = llvm::ConstantInt::get(intTy, 0);
+        llvm::Value *one = llvm::ConstantInt::get(intTy, 1);
+
+        llvm::BasicBlock *entryBB = builder_.GetInsertBlock();
+        llvm::BasicBlock *loopBB = llvm::BasicBlock::Create(ctx_, "bit.pm.loop", currentLlvmFn_);
+        llvm::BasicBlock *doneBB = llvm::BasicBlock::Create(ctx_, "bit.pm.done", currentLlvmFn_);
+
+        llvm::Value *nonZeroInit = builder_.CreateICmpNE(maskInit, zero, "pm.nz");
+        builder_.CreateCondBr(nonZeroInit, loopBB, doneBB);
+
+        builder_.SetInsertPoint(loopBB);
+        llvm::PHINode *mPhi = builder_.CreatePHI(intTy, 2, "pm.m");
+        llvm::PHINode *resPhi = builder_.CreatePHI(intTy, 2, "pm.res");
+        llvm::PHINode *auxPhi = builder_.CreatePHI(intTy, 2, "pm.aux");
+        mPhi->addIncoming(maskInit, entryBB);
+        resPhi->addIncoming(zero, entryBB);
+        auxPhi->addIncoming(intr.kind == hir::IntrinsicKind::BitPdep ? zero : one, entryBB);
+
+        llvm::Value *negM = builder_.CreateSub(zero, mPhi, "pm.negm");
+        llvm::Value *lsb = builder_.CreateAnd(mPhi, negM, "pm.lsb");
+        llvm::Value *nextRes = nullptr;
+        llvm::Value *nextAux = nullptr;
+        if (intr.kind == hir::IntrinsicKind::BitPdep) {
+            llvm::Value *shifted = builder_.CreateLShr(src, auxPhi, "pdep.sh");
+            llvm::Value *bit = builder_.CreateAnd(shifted, one, "pdep.bit");
+            llvm::Value *bmask = builder_.CreateSub(zero, bit, "pdep.bmask");
+            nextRes = builder_.CreateOr(resPhi, builder_.CreateAnd(bmask, lsb), "pdep.nres");
+            nextAux = builder_.CreateAdd(auxPhi, one, "pdep.nk");
+        } else {
+            llvm::Value *hasBit = builder_.CreateICmpNE(builder_.CreateAnd(src, lsb), zero, "pext.hb");
+            llvm::Value *bmask = builder_.CreateSub(zero, builder_.CreateZExt(hasBit, intTy), "pext.bmask");
+            nextRes = builder_.CreateOr(resPhi, builder_.CreateAnd(bmask, auxPhi), "pext.nres");
+            nextAux = builder_.CreateShl(auxPhi, one, "pext.ndst");
+        }
+        llvm::Value *nextM = builder_.CreateAnd(mPhi, builder_.CreateSub(mPhi, one), "pm.nm");
+        mPhi->addIncoming(nextM, loopBB);
+        resPhi->addIncoming(nextRes, loopBB);
+        auxPhi->addIncoming(nextAux, loopBB);
+        llvm::Value *more = builder_.CreateICmpNE(nextM, zero, "pm.more");
+        builder_.CreateCondBr(more, loopBB, doneBB);
+
+        builder_.SetInsertPoint(doneBB);
+        llvm::PHINode *outPhi = builder_.CreatePHI(intTy, 2, "pm.out");
+        outPhi->addIncoming(zero, entryBB);
+        outPhi->addIncoming(nextRes, loopBB);
+        return outPhi;
+    }
+    case hir::IntrinsicKind::BitCast: {
+        if (types().isZeroSized(resultType)) {
+            (void)emitExpr(*intr.args[0]);
+            return nullptr;
+        }
+        const TypeId srcTy = intr.args[0]->type;
+        llvm::Type *srcLlvmTy = toLlvmType(srcTy);
+        llvm::Type *dstLlvmTy = toLlvmType(resultType);
+        if ((srcLlvmTy->isIntegerTy() || srcLlvmTy->isFloatingPointTy() || srcLlvmTy->isVectorTy()) &&
+            (dstLlvmTy->isIntegerTy() || dstLlvmTy->isFloatingPointTy() || dstLlvmTy->isVectorTy())) {
+            llvm::Value *v = emitExpr(*intr.args[0]);
+            if (isTerminated() || !v) return nullptr;
+            if (srcLlvmTy == dstLlvmTy) return v;
+            return builder_.CreateBitCast(v, dstLlvmTy, "bcast");
+        }
+        const uint64_t al = std::max(typeAlignment(srcTy), typeAlignment(resultType));
+        llvm::AllocaInst *slot = createEntryAlloca(currentLlvmFn_, srcLlvmTy, "bcast.slot");
+        slot->setAlignment(llvm::Align(al));
+        emitExprInto(*intr.args[0], slot, al);
+        if (isTerminated()) return nullptr;
+        llvm::LoadInst *ld = builder_.CreateLoad(dstLlvmTy, slot, "bcast.val");
+        ld->setAlignment(llvm::Align(al));
+        return ld;
+    }
+
+    // 4. Native SIMD vector operations
+    case hir::IntrinsicKind::SimdSplat: {
+        llvm::Value *scalar = emitExpr(*intr.args[0]);
+        if (isTerminated() || !scalar) return nullptr;
+        const auto &vi = types().get(resultType).vecInfo;
+        return builder_.CreateVectorSplat(vi.lanes, scalar, "simd.splat");
+    }
+    case hir::IntrinsicKind::SimdFromArray: {
+        const auto &vi = types().get(resultType).vecInfo;
+        llvm::Type *arrLlvmTy = toLlvmType(intr.args[0]->type);
+        llvm::Type *vecLlvmTy = toLlvmType(resultType);
+        const uint64_t arrAl = typeAlignment(intr.args[0]->type);
+        const uint64_t vecAl = typeAlignment(resultType);
+        llvm::AllocaInst *slot = createEntryAlloca(currentLlvmFn_, arrLlvmTy, "a2v.slot");
+        slot->setAlignment(llvm::Align(std::max(arrAl, vecAl)));
+        emitExprInto(*intr.args[0], slot, arrAl);
+        if (isTerminated()) return nullptr;
+        if (types().isBool(vi.element)) {
+            llvm::Value *vec = llvm::PoisonValue::get(vecLlvmTy);
+            llvm::Value *zero = llvm::ConstantInt::get(i64Ty, 0);
+            for (uint32_t i = 0; i < vi.lanes; ++i) {
+                llvm::Value *ep = builder_.CreateInBoundsGEP(
+                    arrLlvmTy, slot, {zero, llvm::ConstantInt::get(i64Ty, i)});
+                llvm::Value *el = builder_.CreateLoad(llvm::Type::getInt1Ty(ctx_), ep, "a2v.el");
+                vec = builder_.CreateInsertElement(vec, el, i, "a2v.ins");
+            }
+            return vec;
+        }
+        llvm::LoadInst *ld = builder_.CreateLoad(vecLlvmTy, slot, "a2v.vec");
+        ld->setAlignment(llvm::Align(std::max(arrAl, vecAl)));
+        return ld;
+    }
+    case hir::IntrinsicKind::SimdToArray: {
+        llvm::Value *v = emitExpr(*intr.args[0]);
+        if (isTerminated() || !v) return nullptr;
+        const auto &vi = types().get(intr.elemType).vecInfo;
+        llvm::Type *arrLlvmTy = toLlvmType(resultType);
+        const uint64_t arrAl = typeAlignment(resultType);
+        const uint64_t vecAl = typeAlignment(intr.elemType);
+        llvm::AllocaInst *slot = createEntryAlloca(currentLlvmFn_, arrLlvmTy, "v2a.slot");
+        slot->setAlignment(llvm::Align(std::max(arrAl, vecAl)));
+        if (types().isBool(vi.element)) {
+            llvm::Value *zero = llvm::ConstantInt::get(i64Ty, 0);
+            for (uint32_t i = 0; i < vi.lanes; ++i) {
+                llvm::Value *el = builder_.CreateExtractElement(v, i, "v2a.el");
+                llvm::Value *ep = builder_.CreateInBoundsGEP(
+                    arrLlvmTy, slot, {zero, llvm::ConstantInt::get(i64Ty, i)});
+                builder_.CreateStore(el, ep);
+            }
+        } else {
+            llvm::StoreInst *st = builder_.CreateStore(v, slot);
+            st->setAlignment(llvm::Align(std::max(arrAl, vecAl)));
+        }
+        llvm::LoadInst *ld = builder_.CreateLoad(arrLlvmTy, slot, "v2a.arr");
+        ld->setAlignment(llvm::Align(arrAl));
+        return ld;
+    }
+    case hir::IntrinsicKind::SimdLoad:
+    case hir::IntrinsicKind::SimdLoadUnaligned: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        const auto &vi = types().get(resultType).vecInfo;
+        llvm::Type *vecLlvmTy = toLlvmType(resultType);
+        if (types().isBool(vi.element)) {
+            llvm::Type *i1Ty = llvm::Type::getInt1Ty(ctx_);
+            llvm::Value *vec = llvm::PoisonValue::get(vecLlvmTy);
+            for (uint32_t i = 0; i < vi.lanes; ++i) {
+                llvm::Value *ep =
+                    builder_.CreateConstInBoundsGEP1_64(i1Ty, ptr, i, "vld.b.ep");
+                llvm::Value *el = builder_.CreateLoad(i1Ty, ep, "vld.b.el");
+                vec = builder_.CreateInsertElement(vec, el, i, "vld.b.ins");
+            }
+            return vec;
+        }
+        llvm::LoadInst *ld = builder_.CreateLoad(vecLlvmTy, ptr, "simd.ld");
+        if (intr.kind == hir::IntrinsicKind::SimdLoadUnaligned) {
+            ld->setAlignment(llvm::Align(1));
+        } else {
+            ld->setAlignment(llvm::Align(typeAlignment(resultType)));
+        }
+        return ld;
+    }
+    case hir::IntrinsicKind::SimdStore:
+    case hir::IntrinsicKind::SimdStoreUnaligned:
+    case hir::IntrinsicKind::SimdStoreNonTemporal: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        llvm::Value *v = emitExpr(*intr.args[1]);
+        if (isTerminated() || !v) return nullptr;
+        const auto &vi = types().get(intr.elemType).vecInfo;
+        if (types().isBool(vi.element)) {
+            llvm::Type *i1Ty = llvm::Type::getInt1Ty(ctx_);
+            for (uint32_t i = 0; i < vi.lanes; ++i) {
+                llvm::Value *el = builder_.CreateExtractElement(v, i, "vst.b.el");
+                llvm::Value *ep =
+                    builder_.CreateConstInBoundsGEP1_64(i1Ty, ptr, i, "vst.b.ep");
+                builder_.CreateStore(el, ep);
+            }
+            return nullptr;
+        }
+        llvm::StoreInst *st = builder_.CreateStore(v, ptr);
+        if (intr.kind == hir::IntrinsicKind::SimdStoreUnaligned) {
+            st->setAlignment(llvm::Align(1));
+        } else {
+            st->setAlignment(llvm::Align(typeAlignment(intr.elemType)));
+        }
+        if (intr.kind == hir::IntrinsicKind::SimdStoreNonTemporal) {
+            llvm::MDNode *ntMd = llvm::MDNode::get(
+                ctx_, {llvm::ConstantAsMetadata::get(
+                          llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 1))});
+            st->setMetadata(llvm::LLVMContext::MD_nontemporal, ntMd);
+        }
+        return nullptr;
+    }
+    case hir::IntrinsicKind::SimdEq:
+    case hir::IntrinsicKind::SimdNe:
+    case hir::IntrinsicKind::SimdLt:
+    case hir::IntrinsicKind::SimdLe:
+    case hir::IntrinsicKind::SimdGt:
+    case hir::IntrinsicKind::SimdGe: {
+        llvm::Value *a = emitExpr(*intr.args[0]);
+        if (isTerminated() || !a) return nullptr;
+        llvm::Value *b = emitExpr(*intr.args[1]);
+        if (isTerminated() || !b) return nullptr;
+        const TypeId el = types().get(intr.elemType).vecInfo.element;
+        if (types().isConcreteFloat(el)) {
+            switch (intr.kind) {
+            case hir::IntrinsicKind::SimdEq: return builder_.CreateFCmpOEQ(a, b, "vfeq");
+            case hir::IntrinsicKind::SimdNe: return builder_.CreateFCmpUNE(a, b, "vfne");
+            case hir::IntrinsicKind::SimdLt: return builder_.CreateFCmpOLT(a, b, "vflt");
+            case hir::IntrinsicKind::SimdLe: return builder_.CreateFCmpOLE(a, b, "vfle");
+            case hir::IntrinsicKind::SimdGt: return builder_.CreateFCmpOGT(a, b, "vfgt");
+            case hir::IntrinsicKind::SimdGe: return builder_.CreateFCmpOGE(a, b, "vfge");
+            default: return nullptr;
+            }
+        }
+        const bool isSigned = types().isSignedInt(el);
+        switch (intr.kind) {
+        case hir::IntrinsicKind::SimdEq: return builder_.CreateICmpEQ(a, b, "vieq");
+        case hir::IntrinsicKind::SimdNe: return builder_.CreateICmpNE(a, b, "vine");
+        case hir::IntrinsicKind::SimdLt:
+            return isSigned ? builder_.CreateICmpSLT(a, b, "vislt")
+                            : builder_.CreateICmpULT(a, b, "viult");
+        case hir::IntrinsicKind::SimdLe:
+            return isSigned ? builder_.CreateICmpSLE(a, b, "visle")
+                            : builder_.CreateICmpULE(a, b, "viule");
+        case hir::IntrinsicKind::SimdGt:
+            return isSigned ? builder_.CreateICmpSGT(a, b, "visgt")
+                            : builder_.CreateICmpUGT(a, b, "viugt");
+        case hir::IntrinsicKind::SimdGe:
+            return isSigned ? builder_.CreateICmpSGE(a, b, "visge")
+                            : builder_.CreateICmpUGE(a, b, "viuge");
+        default: return nullptr;
+        }
+    }
+    case hir::IntrinsicKind::SimdSelect: {
+        llvm::Value *m = emitExpr(*intr.args[0]);
+        if (isTerminated() || !m) return nullptr;
+        llvm::Value *a = emitExpr(*intr.args[1]);
+        if (isTerminated() || !a) return nullptr;
+        llvm::Value *b = emitExpr(*intr.args[2]);
+        if (isTerminated() || !b) return nullptr;
+        return builder_.CreateSelect(m, a, b, "simd.sel");
+    }
+    case hir::IntrinsicKind::SimdBitmask: {
+        llvm::Value *m = emitExpr(*intr.args[0]);
+        if (isTerminated() || !m) return nullptr;
+        const uint32_t lanes = types().get(intr.elemType).vecInfo.lanes;
+        llvm::Value *bits =
+            builder_.CreateBitCast(m, llvm::Type::getIntNTy(ctx_, lanes), "simd.bm");
+        if (lanes == 64) return bits;
+        return builder_.CreateZExt(bits, i64Ty, "simd.bm64");
+    }
+    case hir::IntrinsicKind::SimdAny: {
+        llvm::Value *m = emitExpr(*intr.args[0]);
+        if (isTerminated() || !m) return nullptr;
+        return builder_.CreateOrReduce(m);
+    }
+    case hir::IntrinsicKind::SimdAll: {
+        llvm::Value *m = emitExpr(*intr.args[0]);
+        if (isTerminated() || !m) return nullptr;
+        return builder_.CreateAndReduce(m);
+    }
+    case hir::IntrinsicKind::SimdFma: {
+        llvm::Value *a = emitExpr(*intr.args[0]);
+        if (isTerminated() || !a) return nullptr;
+        llvm::Value *b = emitExpr(*intr.args[1]);
+        if (isTerminated() || !b) return nullptr;
+        llvm::Value *c = emitExpr(*intr.args[2]);
+        if (isTerminated() || !c) return nullptr;
+        llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(
+            module_.get(), llvm::Intrinsic::fma, {a->getType()});
+        return builder_.CreateCall(fn, {a, b, c}, "simd.fma");
+    }
+    case hir::IntrinsicKind::SimdSqrt:
+    case hir::IntrinsicKind::SimdFloor:
+    case hir::IntrinsicKind::SimdCeil:
+    case hir::IntrinsicKind::SimdAbs: {
+        llvm::Value *v = emitExpr(*intr.args[0]);
+        if (isTerminated() || !v) return nullptr;
+        const TypeId el = types().get(intr.elemType).vecInfo.element;
+        if (intr.kind == hir::IntrinsicKind::SimdAbs && types().isSignedInt(el)) {
+            llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(
+                module_.get(), llvm::Intrinsic::abs, {v->getType()});
+            return builder_.CreateCall(fn, {v, llvm::ConstantInt::getFalse(ctx_)}, "simd.iabs");
+        }
+        const llvm::Intrinsic::ID id = (intr.kind == hir::IntrinsicKind::SimdSqrt) ? llvm::Intrinsic::sqrt
+                                       : (intr.kind == hir::IntrinsicKind::SimdFloor) ? llvm::Intrinsic::floor
+                                       : (intr.kind == hir::IntrinsicKind::SimdCeil)  ? llvm::Intrinsic::ceil
+                                                                                      : llvm::Intrinsic::fabs;
+        llvm::Function *fn =
+            llvm::Intrinsic::getOrInsertDeclaration(module_.get(), id, {v->getType()});
+        return builder_.CreateCall(fn, {v}, "simd.un");
+    }
+    case hir::IntrinsicKind::SimdMin:
+    case hir::IntrinsicKind::SimdMax:
+    case hir::IntrinsicKind::SimdAddSat:
+    case hir::IntrinsicKind::SimdSubSat: {
+        llvm::Value *a = emitExpr(*intr.args[0]);
+        if (isTerminated() || !a) return nullptr;
+        llvm::Value *b = emitExpr(*intr.args[1]);
+        if (isTerminated() || !b) return nullptr;
+        const TypeId el = types().get(intr.elemType).vecInfo.element;
+        llvm::Intrinsic::ID id = llvm::Intrinsic::minnum;
+        if (intr.kind == hir::IntrinsicKind::SimdMin) {
+            id = types().isConcreteFloat(el) ? llvm::Intrinsic::minnum
+                 : types().isSignedInt(el)   ? llvm::Intrinsic::smin
+                                             : llvm::Intrinsic::umin;
+        } else if (intr.kind == hir::IntrinsicKind::SimdMax) {
+            id = types().isConcreteFloat(el) ? llvm::Intrinsic::maxnum
+                 : types().isSignedInt(el)   ? llvm::Intrinsic::smax
+                                             : llvm::Intrinsic::umax;
+        } else if (intr.kind == hir::IntrinsicKind::SimdAddSat) {
+            id = types().isSignedInt(el) ? llvm::Intrinsic::sadd_sat : llvm::Intrinsic::uadd_sat;
+        } else {
+            id = types().isSignedInt(el) ? llvm::Intrinsic::ssub_sat : llvm::Intrinsic::usub_sat;
+        }
+        llvm::Function *fn =
+            llvm::Intrinsic::getOrInsertDeclaration(module_.get(), id, {a->getType()});
+        return builder_.CreateCall(fn, {a, b}, "simd.bin");
+    }
+    case hir::IntrinsicKind::SimdReduceAdd:
+    case hir::IntrinsicKind::SimdReduceMul:
+    case hir::IntrinsicKind::SimdReduceMin:
+    case hir::IntrinsicKind::SimdReduceMax:
+    case hir::IntrinsicKind::SimdReduceAnd:
+    case hir::IntrinsicKind::SimdReduceOr:
+    case hir::IntrinsicKind::SimdReduceXor: {
+        llvm::Value *v = emitExpr(*intr.args[0]);
+        if (isTerminated() || !v) return nullptr;
+        const TypeId el = types().get(intr.elemType).vecInfo.element;
+        llvm::Type *elTy = toLlvmType(el);
+        switch (intr.kind) {
+        case hir::IntrinsicKind::SimdReduceAdd:
+            if (types().isConcreteFloat(el)) {
+                return builder_.CreateFAddReduce(llvm::ConstantFP::get(elTy, 0.0), v);
+            }
+            return builder_.CreateAddReduce(v);
+        case hir::IntrinsicKind::SimdReduceMul:
+            if (types().isConcreteFloat(el)) {
+                return builder_.CreateFMulReduce(llvm::ConstantFP::get(elTy, 1.0), v);
+            }
+            return builder_.CreateMulReduce(v);
+        case hir::IntrinsicKind::SimdReduceMin:
+            if (types().isConcreteFloat(el)) {
+                return builder_.CreateFPMinReduce(v);
+            }
+            return builder_.CreateIntMinReduce(v, types().isSignedInt(el));
+        case hir::IntrinsicKind::SimdReduceMax:
+            if (types().isConcreteFloat(el)) {
+                return builder_.CreateFPMaxReduce(v);
+            }
+            return builder_.CreateIntMaxReduce(v, types().isSignedInt(el));
+        case hir::IntrinsicKind::SimdReduceAnd:
+            return builder_.CreateAndReduce(v);
+        case hir::IntrinsicKind::SimdReduceOr:
+            return builder_.CreateOrReduce(v);
+        case hir::IntrinsicKind::SimdReduceXor:
+            return builder_.CreateXorReduce(v);
+        default:
+            return nullptr;
+        }
+    }
+    case hir::IntrinsicKind::SimdShuffle: {
+        llvm::Value *a = emitExpr(*intr.args[0]);
+        if (isTerminated() || !a) return nullptr;
+        llvm::Value *b = emitExpr(*intr.args[1]);
+        if (isTerminated() || !b) return nullptr;
+        llvm::SmallVector<int, 64> mask;
+        mask.reserve(intr.intImmediates.size());
+        for (int64_t idx : intr.intImmediates) {
+            mask.push_back(idx < 0 ? llvm::PoisonMaskElem : static_cast<int>(idx));
+        }
+        return builder_.CreateShuffleVector(a, b, mask, "simd.shuf");
+    }
+    case hir::IntrinsicKind::SimdBitcast: {
+        llvm::Value *v = emitExpr(*intr.args[0]);
+        if (isTerminated() || !v) return nullptr;
+        return builder_.CreateBitCast(v, toLlvmType(resultType), "simd.bcast");
+    }
+    case hir::IntrinsicKind::SimdGather: {
+        llvm::Value *basePtr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !basePtr) return nullptr;
+        llvm::Value *idxVec = emitExpr(*intr.args[1]);
+        if (isTerminated() || !idxVec) return nullptr;
+        llvm::Value *maskVec = emitExpr(*intr.args[2]);
+        if (isTerminated() || !maskVec) return nullptr;
+        llvm::Value *passthru = emitExpr(*intr.args[3]);
+        if (isTerminated() || !passthru) return nullptr;
+        const auto &vi = types().get(resultType).vecInfo;
+        llvm::Type *elemLlvmTy = toLlvmType(vi.element);
+        llvm::Type *vecLlvmTy = toLlvmType(resultType);
+        llvm::Value *ptrVec = builder_.CreateGEP(elemLlvmTy, basePtr, {idxVec}, "gather.ptrs");
+        const uint64_t elAl = typeAlignment(vi.element);
+        return builder_.CreateMaskedGather(vecLlvmTy, ptrVec, llvm::Align(elAl), maskVec, passthru,
+                                           "simd.gather");
+    }
+    case hir::IntrinsicKind::SimdScatter: {
+        llvm::Value *basePtr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !basePtr) return nullptr;
+        llvm::Value *idxVec = emitExpr(*intr.args[1]);
+        if (isTerminated() || !idxVec) return nullptr;
+        llvm::Value *maskVec = emitExpr(*intr.args[2]);
+        if (isTerminated() || !maskVec) return nullptr;
+        llvm::Value *valVec = emitExpr(*intr.args[3]);
+        if (isTerminated() || !valVec) return nullptr;
+        const auto &vi = types().get(intr.elemType).vecInfo;
+        llvm::Type *elemLlvmTy = toLlvmType(vi.element);
+        llvm::Value *ptrVec = builder_.CreateGEP(elemLlvmTy, basePtr, {idxVec}, "scatter.ptrs");
+        const uint64_t elAl = typeAlignment(vi.element);
+        builder_.CreateMaskedScatter(valVec, ptrVec, llvm::Align(elAl), maskVec);
+        return nullptr;
+    }
+
+    // 5. Lock-free hardware atomics
+    case hir::IntrinsicKind::AtomicLoadSeqCst:
+    case hir::IntrinsicKind::AtomicLoadAcquire:
+    case hir::IntrinsicKind::AtomicLoadRelaxed: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        const bool isBool = types().isBool(intr.elemType);
+        llvm::Type *elemTy = isBool ? llvm::Type::getInt8Ty(ctx_) : toLlvmType(intr.elemType);
+        const llvm::AtomicOrdering ord =
+            (intr.kind == hir::IntrinsicKind::AtomicLoadSeqCst)
+                ? llvm::AtomicOrdering::SequentiallyConsistent
+                : (intr.kind == hir::IntrinsicKind::AtomicLoadAcquire)
+                      ? llvm::AtomicOrdering::Acquire
+                      : llvm::AtomicOrdering::Monotonic;
+        llvm::LoadInst *ld = builder_.CreateLoad(elemTy, ptr, "atom.ld");
+        ld->setAlignment(llvm::Align(typeAlignment(intr.elemType)));
+        ld->setAtomic(ord);
+        if (isBool) {
+            return builder_.CreateICmpNE(ld, llvm::ConstantInt::get(elemTy, 0), "atom.b");
+        }
+        return ld;
+    }
+    case hir::IntrinsicKind::AtomicStoreSeqCst:
+    case hir::IntrinsicKind::AtomicStoreRelease:
+    case hir::IntrinsicKind::AtomicStoreRelaxed: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        llvm::Value *val = emitExpr(*intr.args[1]);
+        if (isTerminated() || !val) return nullptr;
+        if (types().isBool(intr.elemType)) {
+            val = builder_.CreateZExt(val, llvm::Type::getInt8Ty(ctx_), "atom.b8");
+        }
+        const llvm::AtomicOrdering ord =
+            (intr.kind == hir::IntrinsicKind::AtomicStoreSeqCst)
+                ? llvm::AtomicOrdering::SequentiallyConsistent
+                : (intr.kind == hir::IntrinsicKind::AtomicStoreRelease)
+                      ? llvm::AtomicOrdering::Release
+                      : llvm::AtomicOrdering::Monotonic;
+        llvm::StoreInst *st = builder_.CreateStore(val, ptr);
+        st->setAlignment(llvm::Align(typeAlignment(intr.elemType)));
+        st->setAtomic(ord);
+        return nullptr;
+    }
+    case hir::IntrinsicKind::AtomicCasSeqCst: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        llvm::Value *expVal = emitExpr(*intr.args[1]);
+        if (isTerminated() || !expVal) return nullptr;
+        llvm::Value *desVal = emitExpr(*intr.args[2]);
+        if (isTerminated() || !desVal) return nullptr;
+        const bool isBool = types().isBool(intr.elemType);
+        if (isBool) {
+            llvm::Type *i8Ty = llvm::Type::getInt8Ty(ctx_);
+            expVal = builder_.CreateZExt(expVal, i8Ty, "cas.exp8");
+            desVal = builder_.CreateZExt(desVal, i8Ty, "cas.des8");
+        }
+        llvm::AtomicCmpXchgInst *cx = builder_.CreateAtomicCmpXchg(
+            ptr, expVal, desVal, llvm::Align(typeAlignment(intr.elemType)),
+            llvm::AtomicOrdering::SequentiallyConsistent,
+            llvm::AtomicOrdering::SequentiallyConsistent);
+        llvm::Value *prevVal = builder_.CreateExtractValue(cx, {0}, "cas.prev");
+        if (isBool) {
+            prevVal = builder_.CreateICmpNE(
+                prevVal, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0), "cas.prev.b");
+        }
+        llvm::Value *okVal = builder_.CreateExtractValue(cx, {1}, "cas.ok");
+        llvm::Value *res = llvm::PoisonValue::get(toLlvmType(resultType));
+        res = builder_.CreateInsertValue(res, prevVal, {0}, "cas.t0");
+        res = builder_.CreateInsertValue(res, okVal, {1}, "cas.t1");
+        return res;
+    }
+    case hir::IntrinsicKind::AtomicXchgSeqCst:
+    case hir::IntrinsicKind::AtomicFetchAdd:
+    case hir::IntrinsicKind::AtomicFetchSub:
+    case hir::IntrinsicKind::AtomicFetchAnd:
+    case hir::IntrinsicKind::AtomicFetchOr:
+    case hir::IntrinsicKind::AtomicFetchXor: {
+        llvm::Value *ptr = emitExpr(*intr.args[0]);
+        if (isTerminated() || !ptr) return nullptr;
+        llvm::Value *val = emitExpr(*intr.args[1]);
+        if (isTerminated() || !val) return nullptr;
+        const bool isBool = types().isBool(intr.elemType);
+        if (isBool) {
+            val = builder_.CreateZExt(val, llvm::Type::getInt8Ty(ctx_), "rmw.b8");
+        }
+        llvm::AtomicRMWInst::BinOp op = llvm::AtomicRMWInst::Xchg;
+        switch (intr.kind) {
+        case hir::IntrinsicKind::AtomicXchgSeqCst: op = llvm::AtomicRMWInst::Xchg; break;
+        case hir::IntrinsicKind::AtomicFetchAdd: op = llvm::AtomicRMWInst::Add; break;
+        case hir::IntrinsicKind::AtomicFetchSub: op = llvm::AtomicRMWInst::Sub; break;
+        case hir::IntrinsicKind::AtomicFetchAnd: op = llvm::AtomicRMWInst::And; break;
+        case hir::IntrinsicKind::AtomicFetchOr: op = llvm::AtomicRMWInst::Or; break;
+        case hir::IntrinsicKind::AtomicFetchXor: op = llvm::AtomicRMWInst::Xor; break;
+        default: break;
+        }
+        llvm::Value *old = builder_.CreateAtomicRMW(op, ptr, val,
+                                                    llvm::Align(typeAlignment(intr.elemType)),
+                                                    llvm::AtomicOrdering::SequentiallyConsistent);
+        if (isBool) {
+            return builder_.CreateICmpNE(
+                old, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0), "rmw.b");
+        }
+        return old;
     }
     }
     return nullptr;
@@ -4894,7 +7329,8 @@ void CodeGen::emitDestroyZoneLocal(hir::LocalId lid) {
     builder_.CreateCall(destroyFn, {localAllocas_[lid]});
 }
 
-llvm::Value *CodeGen::emitZone(const hir::ZoneExpr &ze, TypeId /*resultType*/) {
+llvm::Value *CodeGen::emitZone(const hir::ZoneExpr &ze, TypeId resultType,
+                               llvm::Value *dstPtr, uint64_t dstAlign) {
     if (ze.handleLocal >= localAllocas_.size() || localAllocas_[ze.handleLocal] == nullptr) {
         return nullptr;
     }
@@ -4919,7 +7355,15 @@ llvm::Value *CodeGen::emitZone(const hir::ZoneExpr &ze, TypeId /*resultType*/) {
     deferStack_.back().actions.push_back(
         CleanupAction{nullptr, hir::kInvalidLocalId, ze.handleLocal});
 
-    llvm::Value *res = ze.body ? emitExpr(*ze.body) : nullptr;
+    const bool writeToDst = (dstPtr != nullptr && isLargeAggregate(resultType));
+    llvm::Value *res = nullptr;
+    if (ze.body) {
+        if (writeToDst) {
+            emitExprInto(*ze.body, dstPtr, dstAlign);
+        } else {
+            res = emitExpr(*ze.body);
+        }
+    }
 
     DeferScope scope = std::move(deferStack_.back());
     deferStack_.pop_back();
@@ -4948,9 +7392,10 @@ llvm::Value *CodeGen::emitZoneOp(const hir::ZoneOpExpr &zo, TypeId /*resultType*
         return builder_.CreateLoad(i64Ty, usedSlot, "zone.used");
     }
     case hir::ZoneOpKind::New: {
-        llvm::Value *val = zo.arg0 ? emitExpr(*zo.arg0) : nullptr;
-        if (isTerminated()) return nullptr;
         const bool isZst = types().isZeroSized(zo.elemType);
+        const bool isLarge = !isZst && isLargeAggregate(zo.elemType);
+        llvm::Value *val = (!isLarge && zo.arg0) ? emitExpr(*zo.arg0) : nullptr;
+        if (isTerminated()) return nullptr;
         llvm::Type *elemLlvmTy = isZst ? llvm::Type::getInt8Ty(ctx_) : toLlvmType(zo.elemType);
         const uint64_t elemSize = isZst ? 1ULL : std::max<uint64_t>(1ULL, dl.getTypeAllocSize(elemLlvmTy));
         const uint64_t elemAlign =
@@ -4961,7 +7406,10 @@ llvm::Value *CodeGen::emitZoneOp(const hir::ZoneOpExpr &zo, TypeId /*resultType*
             allocFn,
             {zPtr, llvm::ConstantInt::get(i64Ty, elemSize), llvm::ConstantInt::get(i64Ty, elemAlign)},
             "zone.new");
-        if (!isZst && val) {
+        if (isLarge && zo.arg0) {
+            emitExprInto(*zo.arg0, objPtr, elemAlign);
+            if (isTerminated()) return nullptr;
+        } else if (!isZst && val) {
             builder_.CreateStore(val, objPtr);
         }
         if (hirProgram_->needsDrop(zo.elemType)) {
@@ -4990,9 +7438,21 @@ llvm::Value *CodeGen::emitZoneOp(const hir::ZoneOpExpr &zo, TypeId /*resultType*
     case hir::ZoneOpKind::Fill: {
         llvm::Value *cnt = zo.arg0 ? emitExpr(*zo.arg0) : nullptr;
         if (isTerminated() || !cnt) return nullptr;
+        const bool isZst = types().isZeroSized(zo.elemType);
+        const bool isLargeFill = (zo.kind == hir::ZoneOpKind::Fill) && !isZst &&
+                                 isLargeAggregate(zo.elemType);
         llvm::Value *fillVal = nullptr;
-        if (zo.kind == hir::ZoneOpKind::Fill) {
-            fillVal = zo.arg1 ? emitExpr(*zo.arg1) : nullptr;
+        llvm::AllocaInst *fillTmp = nullptr;
+        if (zo.kind == hir::ZoneOpKind::Fill && zo.arg1) {
+            if (isLargeFill) {
+                const uint64_t al = typeAlignment(zo.elemType);
+                fillTmp =
+                    createEntryAlloca(currentLlvmFn_, toLlvmType(zo.elemType), "zfill.tmp");
+                fillTmp->setAlignment(llvm::Align(al));
+                emitExprInto(*zo.arg1, fillTmp, al);
+            } else {
+                fillVal = emitExpr(*zo.arg1);
+            }
             if (isTerminated()) return nullptr;
         }
         if (options_.runtimeChecks) {
@@ -5000,7 +7460,6 @@ llvm::Value *CodeGen::emitZoneOp(const hir::ZoneOpExpr &zo, TypeId /*resultType*
                 builder_.CreateICmpSLT(cnt, llvm::ConstantInt::get(i64Ty, 0), "zalloc.neg");
             emitTrapIf(neg, "zone.alloc.neg");
         }
-        const bool isZst = types().isZeroSized(zo.elemType);
         if (isZst) {
             llvm::Value *agg = llvm::PoisonValue::get(sliceStructTy_);
             agg = builder_.CreateInsertValue(agg, nullPtr, 0);
@@ -5030,7 +7489,7 @@ llvm::Value *CodeGen::emitZoneOp(const hir::ZoneOpExpr &zo, TypeId /*resultType*
         if (zo.kind == hir::ZoneOpKind::AllocZeroed) {
             builder_.CreateMemSet(rawPtr, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0),
                                   totalBytes, llvm::MaybeAlign(elemAlign));
-        } else if (fillVal) {
+        } else if (fillVal || fillTmp) {
             llvm::BasicBlock *fillCond =
                 llvm::BasicBlock::Create(ctx_, "zfill.cond", currentLlvmFn_);
             llvm::BasicBlock *fillBody =
@@ -5048,7 +7507,11 @@ llvm::Value *CodeGen::emitZoneOp(const hir::ZoneOpExpr &zo, TypeId /*resultType*
 
             builder_.SetInsertPoint(fillBody);
             llvm::Value *elemPtr = builder_.CreateGEP(elemLlvmTy, rawPtr, idx, "zfill.elem");
-            builder_.CreateStore(fillVal, elemPtr);
+            if (fillTmp) {
+                emitCopyValue(elemPtr, fillTmp, zo.elemType, elemAlign, elemAlign);
+            } else {
+                builder_.CreateStore(fillVal, elemPtr);
+            }
             llvm::Value *nextIdx =
                 builder_.CreateAdd(idx, llvm::ConstantInt::get(i64Ty, 1), "zfill.next");
             idx->addIncoming(nextIdx, fillBody);
@@ -5403,6 +7866,7 @@ bool CodeGen::emitParallelLoop(const hir::LoopExpr &loopExpr) {
     currentSRetPtr_ = nullptr;
     inParallelWorker_ = true;
     loopTargets_.clear();
+    dispatchTargets_.clear();
     deferStack_.clear();
     deferStack_.emplace_back();
     localAllocas_.assign(currentHirFn_->locals.size(), nullptr);

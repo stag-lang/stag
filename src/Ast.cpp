@@ -365,10 +365,31 @@ void dumpExpr(const Expr &expr, std::ostream &os, int level) {
                     os << "In(\"" << in.constraint << "\")\n";
                     if (in.value) dumpExpr(*in.value, os, level + 2);
                 }
+                for (const auto &io : node.inouts) {
+                    indent(os, level + 1);
+                    os << "InOut(\"" << io.constraint << "\")\n";
+                    if (io.value) dumpExpr(*io.value, os, level + 2);
+                }
                 for (const auto &c : node.clobbers) {
                     indent(os, level + 1);
                     os << "Clobber(\"" << c.name << "\")\n";
                 }
+            } else if constexpr (std::is_same_v<T, DispatchExpr>) {
+                indent(os, level);
+                os << "Dispatch (" << node.targets.size() << " targets)\n";
+                if (node.indexExpr) dumpExpr(*node.indexExpr, os, level + 1);
+                for (const auto &arm : node.arms) {
+                    indent(os, level + 1);
+                    os << "Arm @" << arm.label << "\n";
+                    if (arm.body) dumpBlock(*arm.body, os, level + 2);
+                }
+            } else if constexpr (std::is_same_v<T, JumpExpr>) {
+                indent(os, level);
+                os << (node.isAddr ? "JumpAddr\n" : "Jump\n");
+                if (node.target) dumpExpr(*node.target, os, level + 1);
+            } else if constexpr (std::is_same_v<T, DispatchAddrExpr>) {
+                indent(os, level);
+                os << "DispatchAddr @" << node.label << "\n";
             }
         },
         expr.node);
@@ -458,6 +479,16 @@ std::string formatTypeExpr(const TypeExpr &ty) {
                     }
                 }
                 return "[" + lenStr + "]" + (n.element ? formatTypeExpr(*n.element) : "?");
+            } else if constexpr (std::is_same_v<T, VectorTypeExpr>) {
+                std::string lenStr = "<expr>";
+                if (n.lengthExpr) {
+                    if (const auto *il = std::get_if<IntLitExpr>(&n.lengthExpr->node)) {
+                        lenStr = std::to_string(il->value);
+                    } else if (const auto *id = std::get_if<IdentExpr>(&n.lengthExpr->node)) {
+                        lenStr = id->name;
+                    }
+                }
+                return "vec[" + lenStr + "]" + (n.element ? formatTypeExpr(*n.element) : "?");
             } else if constexpr (std::is_same_v<T, FnPtrTypeExpr>) {
                 std::string s;
                 if (n.isExtern) {

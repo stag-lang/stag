@@ -37,12 +37,14 @@ using LocalId = uint32_t;
 using LoopId = uint32_t;
 using GlobalId = uint32_t;
 using ZoneId = uint32_t;
+using DispatchId = uint32_t;
 
 inline constexpr FnId kInvalidFnId = std::numeric_limits<uint32_t>::max();
 inline constexpr LocalId kInvalidLocalId = std::numeric_limits<uint32_t>::max();
 inline constexpr LoopId kInvalidLoopId = std::numeric_limits<uint32_t>::max();
 inline constexpr GlobalId kInvalidGlobalId = std::numeric_limits<uint32_t>::max();
 inline constexpr ZoneId kInvalidZoneId = std::numeric_limits<uint32_t>::max();
+inline constexpr DispatchId kInvalidDispatchId = std::numeric_limits<uint32_t>::max();
 
 struct Expr;
 using ExprPtr = std::unique_ptr<Expr>;
@@ -429,12 +431,38 @@ struct ContinueExpr {
 
 struct ReturnExpr {
     ExprPtr value;
+    bool isMustTail = false;
+};
+
+struct DispatchArm {
+    std::string label;
+    ExprPtr body;
+    Span span;
+};
+
+struct DispatchExpr {
+    DispatchId id = kInvalidDispatchId;
+    LoopId breakLoopId = kInvalidLoopId; // Enables `break [val]` to exit dispatch cleanly
+    ExprPtr indexExpr;
+    std::vector<DispatchArm> arms; // Ordered identically to target list [0..K-1]
+};
+
+struct JumpExpr {
+    DispatchId targetDispatch = kInvalidDispatchId;
+    ExprPtr target;
+    bool isAddr = false;
+};
+
+struct DispatchAddrExpr {
+    DispatchId targetDispatch = kInvalidDispatchId;
+    uint32_t armIndex = 0;
 };
 
 struct AsmExpr {
     std::string asmTemplate;
     std::string constraints;
     std::vector<ExprPtr> inputs;
+    std::vector<TypeId> outputTypes; // 0 = unit, 1 = scalar/vec, >1 = tuple of outputs
     bool hasOutput = false;
     bool hasSideEffects = false;
     bool isAlignStack = false;
@@ -473,12 +501,111 @@ enum class IntrinsicKind : uint8_t {
     MathLog,
     MathLog10,
     MathPow,
+
+    // Low-level opt-in hardware & systems intrinsics (--allow-unsafe-lowlevel)
+    // 1. Raw unaligned / volatile / non-temporal memory access
+    PtrReadUnaligned,
+    PtrWriteUnaligned,
+    PtrReadVolatile,
+    PtrWriteVolatile,
+    PtrReadNonTemporal,
+    PtrWriteNonTemporal,
+    MemZeroSecure,
+
+    // 2. Hardware hints, optimizer assertions, and barriers
+    PrefetchRead,
+    PrefetchWrite,
+    Assume,
+    AssumeAligned,
+    AssumeRange,
+    UnreachableUnchecked,
+    ExpectLikely,
+    ExpectUnlikely,
+    CpuPause,
+    CompilerFence,
+    MemoryFence,
+    BlackBox,
+    SelectBranchless,
+    CtSelect,
+
+    // 3. Bit-manipulation & zero-cost bit reinterpretation
+    BitClz,
+    BitCtz,
+    BitPopcnt,
+    BitBswap,
+    BitReverse,
+    BitRotl,
+    BitRotr,
+    BitPdep,
+    BitPext,
+    BitCast,
+
+    // 4. Native SIMD vector operations
+    SimdSplat,
+    SimdFromArray,
+    SimdToArray,
+    SimdLoad,
+    SimdLoadUnaligned,
+    SimdStore,
+    SimdStoreUnaligned,
+    SimdStoreNonTemporal,
+    SimdEq,
+    SimdNe,
+    SimdLt,
+    SimdLe,
+    SimdGt,
+    SimdGe,
+    SimdSelect,
+    SimdBitmask,
+    SimdAny,
+    SimdAll,
+    SimdFma,
+    SimdSqrt,
+    SimdAbs,
+    SimdMin,
+    SimdMax,
+    SimdFloor,
+    SimdCeil,
+    SimdAddSat,
+    SimdSubSat,
+    SimdReduceAdd,
+    SimdReduceMul,
+    SimdReduceMin,
+    SimdReduceMax,
+    SimdReduceAnd,
+    SimdReduceOr,
+    SimdReduceXor,
+    SimdShuffle,
+    SimdBitcast,
+    SimdGather,
+    SimdScatter,
+
+    // 5. Lock-free hardware atomics
+    AtomicLoadSeqCst,
+    AtomicLoadAcquire,
+    AtomicLoadRelaxed,
+    AtomicStoreSeqCst,
+    AtomicStoreRelease,
+    AtomicStoreRelaxed,
+    AtomicCasSeqCst,
+    AtomicXchgSeqCst,
+    AtomicFetchAdd,
+    AtomicFetchSub,
+    AtomicFetchAnd,
+    AtomicFetchOr,
+    AtomicFetchXor,
 };
 
 struct IntrinsicExpr {
     IntrinsicKind kind = IntrinsicKind::Trap;
     TypeId elemType = TypeRegistry::kError;
     std::vector<ExprPtr> args;
+    std::vector<int64_t> intImmediates; // Compile-time constants (locality, align, shuffle mask, range)
+
+    IntrinsicExpr() = default;
+    IntrinsicExpr(IntrinsicKind k, TypeId e, std::vector<ExprPtr> a,
+                  std::vector<int64_t> imm = {})
+        : kind(k), elemType(e), args(std::move(a)), intImmediates(std::move(imm)) {}
 };
 
 enum class ZoneOpKind : uint8_t {
@@ -541,6 +668,9 @@ using ExprVariant = std::variant<
     BreakExpr,
     ContinueExpr,
     ReturnExpr,
+    DispatchExpr,
+    JumpExpr,
+    DispatchAddrExpr,
     AsmExpr,
     PtrOffsetExpr,
     IntrinsicExpr,
@@ -569,6 +699,7 @@ struct LocalDecl {
     Span span;
     DropElision dropElision = DropElision::Dynamic;
     ZoneId boundZoneId = kInvalidZoneId;
+    bool isManualNoAlias = false;
 };
 
 enum class MemoryEffectKind : uint8_t {
@@ -613,6 +744,7 @@ struct Function {
     std::string name;
     std::string irName;
     std::vector<TypeId> paramTypes;
+    std::vector<bool> paramNoAlias;
     TypeId returnType = TypeRegistry::kUnit;
     std::vector<LocalDecl> locals;
     ExprPtr body;

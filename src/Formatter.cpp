@@ -137,6 +137,8 @@ int exprPrecedence(const ast::Expr &expr) noexcept {
         std::holds_alternative<ast::LoopExpr>(expr.node) ||
         std::holds_alternative<ast::ForExpr>(expr.node) ||
         std::holds_alternative<ast::ZoneExpr>(expr.node) ||
+        std::holds_alternative<ast::DispatchExpr>(expr.node) ||
+        std::holds_alternative<ast::JumpExpr>(expr.node) ||
         std::holds_alternative<ast::ClosureExpr>(expr.node) ||
         std::holds_alternative<ast::ReturnExpr>(expr.node) ||
         std::holds_alternative<ast::BreakExpr>(expr.node) ||
@@ -154,6 +156,7 @@ bool isSimpleSingleExprBlock(const ast::BlockExpr &blk) noexcept {
            !std::holds_alternative<ast::LoopExpr>(blk.tail->node) &&
            !std::holds_alternative<ast::ForExpr>(blk.tail->node) &&
            !std::holds_alternative<ast::ZoneExpr>(blk.tail->node) &&
+           !std::holds_alternative<ast::DispatchExpr>(blk.tail->node) &&
            !std::holds_alternative<std::unique_ptr<ast::BlockExpr>>(blk.tail->node);
 }
 
@@ -162,7 +165,8 @@ bool exprNeedsMultiLine(const ast::Expr &expr) noexcept {
         std::holds_alternative<ast::WhenMatchExpr>(expr.node) ||
         std::holds_alternative<ast::LoopExpr>(expr.node) ||
         std::holds_alternative<ast::ForExpr>(expr.node) ||
-        std::holds_alternative<ast::ZoneExpr>(expr.node)) {
+        std::holds_alternative<ast::ZoneExpr>(expr.node) ||
+        std::holds_alternative<ast::DispatchExpr>(expr.node)) {
         return true;
     }
     if (const auto *blkPtr = std::get_if<std::unique_ptr<ast::BlockExpr>>(&expr.node)) {
@@ -434,6 +438,10 @@ private:
                 } else if constexpr (std::is_same_v<T, ast::ArrayTypeExpr>) {
                     std::string lenStr = n.lengthExpr ? fmtExprInline(*n.lengthExpr, 0) : "0";
                     return "[" + lenStr + "]" + (n.element ? fmtType(*n.element, depth + 1) : "?");
+                } else if constexpr (std::is_same_v<T, ast::VectorTypeExpr>) {
+                    std::string lanesStr = n.lengthExpr ? fmtExprInline(*n.lengthExpr, 0) : "0";
+                    return "vec[" + lanesStr + "]" +
+                           (n.element ? fmtType(*n.element, depth + 1) : "?");
                 } else if constexpr (std::is_same_v<T, ast::TupleTypeExpr>) {
                     std::string s = "(";
                     for (size_t i = 0; i < n.elements.size(); ++i) {
@@ -736,6 +744,7 @@ private:
         for (const auto &p : fn.params) {
             if (!first) out_ += ", ";
             first = false;
+            if (p.isNoAlias) out_ += "@noalias ";
             if (p.isMutable) out_ += "var ";
             out_ += p.name + ": " + (p.type ? fmtType(*p.type) : "?");
             if (p.defaultValue) {
@@ -939,6 +948,12 @@ private:
             out_.push_back('\n');
             return;
         }
+        if (const auto *disp = std::get_if<ast::DispatchExpr>(&expr.node)) {
+            emitIndent(indent);
+            emitDispatchMultiLine(*disp, indent);
+            out_.push_back('\n');
+            return;
+        }
         if (const auto *bp = std::get_if<std::unique_ptr<ast::BlockExpr>>(&expr.node)) {
             emitIndent(indent);
             out_ += "do";
@@ -950,6 +965,9 @@ private:
         }
         if (const auto *ret = std::get_if<ast::ReturnExpr>(&expr.node)) {
             emitIndent(indent);
+            for (const auto &h : ret->hints) {
+                out_ += "@" + h.name + " ";
+            }
             out_ += "return";
             const bool multiIndentVal =
                 ret->value && exprNeedsMultiLine(*ret->value) && !useBraces() && !useEnd();
@@ -1028,6 +1046,9 @@ private:
             return;
         } else if (const auto *ze = std::get_if<ast::ZoneExpr>(&expr.node)) {
             emitZoneMultiLine(*ze, indent);
+            return;
+        } else if (const auto *disp = std::get_if<ast::DispatchExpr>(&expr.node)) {
+            emitDispatchMultiLine(*disp, indent);
             return;
         } else if (const auto *bp = std::get_if<std::unique_ptr<ast::BlockExpr>>(&expr.node)) {
             if (*bp && !isSimpleSingleExprBlock(**bp)) {
@@ -1273,6 +1294,32 @@ private:
             } else {
                 out_ += ": pass\n";
             }
+        }
+        emitBlockClose(indent);
+        if (!out_.empty() && out_.back() == '\n') out_.pop_back();
+    }
+
+    void emitDispatchMultiLine(const ast::DispatchExpr &disp, int indent) {
+        out_ += "dispatch " +
+                (disp.indexExpr ? fmtHeaderExpr(*disp.indexExpr, useBraces()) : "?") + " in [";
+        for (size_t i = 0; i < disp.targets.size(); ++i) {
+            if (i > 0) out_ += ", ";
+            out_ += "@" + disp.targets[i];
+        }
+        out_ += "]";
+        emitBlockOpen();
+        for (const auto &arm : disp.arms) {
+            emitCommentsBefore(arm.span.begin, indent + 1);
+            emitIndent(indent + 1);
+            out_ += "@" + arm.label;
+            emitBlockOpen();
+            if (arm.body) {
+                emitBlockBody(*arm.body, indent + 2);
+            } else if (!useBraces()) {
+                emitIndent(indent + 2);
+                out_ += "pass\n";
+            }
+            emitBlockClose(indent + 1);
         }
         emitBlockClose(indent);
         if (!out_.empty() && out_.back() == '\n') out_.pop_back();
@@ -1654,12 +1701,44 @@ private:
                     if (n.label.has_value()) out += " @" + *n.label;
                     return out;
                 } else if constexpr (std::is_same_v<T, ast::ReturnExpr>) {
-                    std::string out = "return";
+                    std::string out;
+                    for (const auto &h : n.hints) {
+                        out += "@" + h.name + " ";
+                    }
+                    out += "return";
                     if (n.value) out += " " + fmtExprInline(*n.value, 0, depth + 1);
                     return out;
+                } else if constexpr (std::is_same_v<T, ast::DispatchExpr>) {
+                    std::string out = "dispatch ";
+                    if (n.indexExpr) out += fmtExprInline(*n.indexExpr, 0, depth + 1);
+                    out += " in [";
+                    for (size_t i = 0; i < n.targets.size(); ++i) {
+                        if (i > 0) out += ", ";
+                        out += "@" + n.targets[i];
+                    }
+                    out += "] { ";
+                    for (size_t i = 0; i < n.arms.size(); ++i) {
+                        if (i > 0) out += " ";
+                        out += "@" + n.arms[i].label + " { ";
+                        if (n.arms[i].body) {
+                            out += fmtBlockInline(*n.arms[i].body, depth + 1);
+                        }
+                        out += " }";
+                    }
+                    out += " }";
+                    return out;
+                } else if constexpr (std::is_same_v<T, ast::JumpExpr>) {
+                    if (n.isAddr) {
+                        return "jump_addr(" +
+                               (n.target ? fmtExprInline(*n.target, 0, depth + 1) : "?") + ")";
+                    }
+                    return "jump " + (n.target ? fmtExprInline(*n.target, 0, depth + 1) : "?");
+                } else if constexpr (std::is_same_v<T, ast::DispatchAddrExpr>) {
+                    return "dispatch_addr(@" + n.label + ")";
                 } else if constexpr (std::is_same_v<T, ast::AsmExpr>) {
                     std::string out = "asm";
                     if (n.isVolatile) out += " volatile";
+                    if (n.isPure) out += " pure";
                     if (n.isAlignStack) out += " alignstack";
                     if (n.hasIntel) out += " intel";
                     if (n.hasAtt) out += " att";
@@ -1673,8 +1752,20 @@ private:
                         out += " in(";
                         for (size_t i = 0; i < n.inputs.size(); ++i) {
                             if (i > 0) out += ", ";
+                            if (n.inputs[i].name.has_value()) out += *n.inputs[i].name + ": ";
                             out += "\"" + escapeString(n.inputs[i].constraint, false) + "\"(" +
                                    (n.inputs[i].value ? fmtExprInline(*n.inputs[i].value, 0, depth + 1) : "?") +
+                                   ")";
+                        }
+                        out += ")";
+                    }
+                    if (!n.inouts.empty()) {
+                        out += " inout(";
+                        for (size_t i = 0; i < n.inouts.size(); ++i) {
+                            if (i > 0) out += ", ";
+                            if (n.inouts[i].name.has_value()) out += *n.inouts[i].name + ": ";
+                            out += "\"" + escapeString(n.inouts[i].constraint, false) + "\"(" +
+                                   (n.inouts[i].value ? fmtExprInline(*n.inouts[i].value, 0, depth + 1) : "?") +
                                    ")";
                         }
                         out += ")";
@@ -1683,6 +1774,7 @@ private:
                         out += " out(";
                         for (size_t i = 0; i < n.outputs.size(); ++i) {
                             if (i > 0) out += ", ";
+                            if (n.outputs[i].name.has_value()) out += *n.outputs[i].name + ": ";
                             out += "\"" + escapeString(n.outputs[i].constraint, false) + "\": " +
                                    (n.outputs[i].type ? fmtType(*n.outputs[i].type) : "?");
                         }

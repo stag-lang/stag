@@ -246,8 +246,27 @@ void dumpExpr(const Expr &expr, const Program &prog, const Function &fn, std::os
                 os << "Continue #" << node.target << " : never\n";
             } else if constexpr (std::is_same_v<T, ReturnExpr>) {
                 indent(os, level);
-                os << "Return : never\n";
+                os << (node.isMustTail ? "Return (musttail) : never\n" : "Return : never\n");
                 if (node.value) dumpExpr(*node.value, prog, fn, os, level + 1);
+            } else if constexpr (std::is_same_v<T, DispatchExpr>) {
+                indent(os, level);
+                os << "Dispatch #" << node.id << " (" << node.arms.size() << " arms) : "
+                   << tr.format(expr.type) << "\n";
+                if (node.indexExpr) dumpExpr(*node.indexExpr, prog, fn, os, level + 1);
+                for (const auto &arm : node.arms) {
+                    indent(os, level + 1);
+                    os << "Arm @" << arm.label << "\n";
+                    if (arm.body) dumpExpr(*arm.body, prog, fn, os, level + 2);
+                }
+            } else if constexpr (std::is_same_v<T, JumpExpr>) {
+                indent(os, level);
+                os << (node.isAddr ? "JumpAddr #" : "Jump #") << node.targetDispatch
+                   << " : never\n";
+                if (node.target) dumpExpr(*node.target, prog, fn, os, level + 1);
+            } else if constexpr (std::is_same_v<T, DispatchAddrExpr>) {
+                indent(os, level);
+                os << "DispatchAddr #" << node.targetDispatch << " arm=" << node.armIndex
+                   << " : " << tr.format(expr.type) << "\n";
             } else if constexpr (std::is_same_v<T, AsmExpr>) {
                 indent(os, level);
                 os << "Asm \"" << node.asmTemplate << "\" [" << node.constraints << "] : "
@@ -289,6 +308,7 @@ void dumpExpr(const Expr &expr, const Program &prog, const Function &fn, std::os
                         case IntrinsicKind::MathLog: return "math_log";
                         case IntrinsicKind::MathLog10: return "math_log10";
                         case IntrinsicKind::MathPow: return "math_pow";
+                        default: return "lowlevel_intrinsic";
                     }
                     return "unknown";
                 };

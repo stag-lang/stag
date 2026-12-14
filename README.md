@@ -40,7 +40,9 @@ Stag compiles indentation- or brace-delimited source files (`.stag`) ahead-of-ti
 | **Auto-Parallelism** | Static dependence and reduction analysis (`--par=auto|force|autotune`, `--threads=N|auto`) with LLVM OpenMP/work-stealing runtime dispatch and `--emit=par` proof reports. |
 | **C Interop** | Direct `extern func` declarations, `repr(C)` records, raw pointers (`*T`, `*mut T`), inline assembly (`asm`), and linking with `.o` / `.a` / `.lib` artifacts via `-L` and `-l`. |
 | **Standard Kit** | 18 modules embedded directly inside `stagc` (no external runtime directory required): `alloc`, `args`, `check`, `hash`, `io`, `json`, `list`, `math`, `maybe`, `mem`, `outcome`, `path`, `rand`, `scribe`, `sys`, `table`, `text`, `time`. |
-| **Diagnostics & Testing** | Structured error/warning codes (`E1xxx`–`E8xxx`, `W1xxx`–`W9xxx`), `--Werror`, built-in crash-isolated `test "...":` runner (`--test`, `--filter`, `--list`, `--fail-fast`), and a 6-engine coverage-guided fuzzer. |
+| **Low-Level Systems** | Opt-in (`--allow-unsafe-lowlevel`) scoped computed goto (`dispatch`/`jump`/`dispatch_addr`/`jump_addr`), explicit SIMD vectors (`vec[N]T` + intrinsics), bit manipulation & `bit_cast`, unaligned/volatile/non-temporal/`mem_zero_secure` memory I/O, hardware hints & constant-time select, lock-free atomics, manual `@noalias`/`@restrict`, `@musttail`, and multi-output/`inout`/named/`pure` `asm`. |
+| **Build Performance** | Whole-program reachability tree-shaking & internalization, content-addressed incremental build cache, `--debug` fast split-module codegen, zero-FCA large-aggregate ABI, and automatic `lld` linking when available. |
+| **Diagnostics & Testing** | Structured error/warning codes (`E0000`–`E9002`, `W2001`–`W6008`), `--Werror`, built-in crash-isolated `test "...":` runner (`--test`, `--filter`, `--list`, `--fail-fast`), and a 6-engine coverage-guided fuzzer. |
 
 ---
 
@@ -73,18 +75,18 @@ Run the installer script from [stag-lang.github.io](https://stag-lang.github.io)
 curl -fsSL https://stag-lang.github.io/install.sh | bash
 ```
 
-### Direct Downloads (`v0.1.0` & Latest Releases)
+### Direct Downloads (`v0.1.2` & Latest Releases)
 
 Download prebuilt installers or portable archives directly below, or browse all releases at [GitHub Releases](https://github.com/stag-lang/stag/releases):
 
 | Platform | Architecture | Installer (Direct Download) | Portable Archive (Direct Download) |
 | :--- | :--- | :--- | :--- |
-| **Windows** | x86_64 | [stag-setup-0.1.0-windows-x64.exe](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-setup-0.1.0-windows-x64.exe) | [stag-0.1.0-windows-x64.zip](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-0.1.0-windows-x64.zip) |
-| **Linux** | x86_64 | [stag-setup-0.1.0-linux-x64](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-setup-0.1.0-linux-x64) | [stag-0.1.0-linux-x64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-0.1.0-linux-x64.tar.gz) |
-| **Linux** | arm64 | [stag-setup-0.1.0-linux-arm64](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-setup-0.1.0-linux-arm64) | [stag-0.1.0-linux-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-0.1.0-linux-arm64.tar.gz) |
-| **macOS** | arm64 | — | [stag-0.1.0-macos-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.0/stag-0.1.0-macos-arm64.tar.gz) |
+| **Windows** | x86_64 | [stag-setup-0.1.2-windows-x64.exe](https://github.com/stag-lang/stag/releases/download/v0.1.2/stag-setup-0.1.2-windows-x64.exe) | [stag-0.1.2-windows-x64.zip](https://github.com/stag-lang/stag/releases/download/v0.1.2/stag-0.1.2-windows-x64.zip) |
+| **Linux** | x86_64 | [stag-setup-0.1.2-linux-x64](https://github.com/stag-lang/stag/releases/download/v0.1.2/stag-setup-0.1.2-linux-x64) | [stag-0.1.2-linux-x64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.2/stag-0.1.2-linux-x64.tar.gz) |
+| **Linux** | arm64 | [stag-setup-0.1.2-linux-arm64](https://github.com/stag-lang/stag/releases/download/v0.1.2/stag-setup-0.1.2-linux-arm64) | [stag-0.1.2-linux-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.2/stag-0.1.2-linux-arm64.tar.gz) |
+| **macOS** | arm64 | — | [stag-0.1.2-macos-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.1.2/stag-0.1.2-macos-arm64.tar.gz) |
 
-Verify downloaded artifacts using [SHA256SUMS.txt](https://github.com/stag-lang/stag/releases/download/v0.1.0/SHA256SUMS.txt). Both the Windows and Linux installers place `stagc` on your `PATH` and optionally install `stag-lsp` if selected during setup.
+Verify downloaded artifacts using [SHA256SUMS.txt](https://github.com/stag-lang/stag/releases/download/v0.1.2/SHA256SUMS.txt). Both the Windows and Linux installers place `stagc` on your `PATH` and optionally install `stag-lsp` if selected during setup.
 
 Verify your installation:
 
@@ -203,6 +205,10 @@ Usage: stagc [options] <input.stag> [extra.o|extra.a|extra.lib ...]
 | :--- | :--- |
 | `-o <path>` | Output path (`-` writes text emissions to stdout). |
 | `-O<0\|1\|2\|3\|s\|z>` | Optimization level (default: `-O0`). |
+| `--debug` | Fast incremental debug build (`-O0`, FastISel, parallel partitioned codegen, per-partition object cache). |
+| `--no-cache` | Disable the content-addressed incremental build cache. |
+| `--cache-dir <dir>` | Override the incremental build cache directory (default: `<out-dir>/.stag-cache`). |
+| `--time-passes` | Print per-phase compilation timings to stderr. |
 | `--emit=<kind>` | Emit `exe` (default), `obj`, `asm`, `ir`, `ast`, `hir`, `mem`, `par`, `hints`, or `tokens`. |
 | `--par[=<mode>]` | Loop auto-parallelization: `off` (default), `auto`, `force`, `autotune`. |
 | `--threads=<N\|auto>` | Worker thread count for `--par` (alias: `-j <N\|auto>`). |
@@ -215,6 +221,7 @@ Usage: stagc [options] <input.stag> [extra.o|extra.a|extra.lib ...]
 | `-L <dir>`, `-l <lib>` | Linker library search path and library linkage. |
 | `-g` | Emit DWARF / CodeView debug symbols. |
 | `--unchecked` | Disable runtime bounds, overflow, and division trap checks. |
+| `--allow-unsafe-lowlevel` | Enable opt-in low-level systems extensions (`dispatch`, `vec[N]T`/SIMD, bit intrinsics, unaligned/volatile/nontemporal I/O, hardware hints, `@noalias`, `@musttail`, multi-output/`inout`/named `asm`, atomics); caller assumes safety responsibility. |
 | `--Werror` | Treat all compiler warnings as errors. |
 | `--verify-only` | Run frontend, analyses, and LLVM IR verification without emitting output. |
 | `--test` | Compile and run `test "...":` blocks (`--filter`, `--list`, `--fail-fast`). |

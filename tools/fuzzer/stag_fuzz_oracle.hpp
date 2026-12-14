@@ -345,10 +345,33 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
         }
     }
 
+    // Detect opt-in low-level extensions so the fuzzer exercises BOTH gated rejection
+    // (E7001) and full Sema/Formatter/MemoryAnalysis/CodeGen/Optimizer verification!
+    const bool looksLowLevel =
+        (source.find("dispatch") != std::string::npos || source.find("vec[") != std::string::npos ||
+         source.find("simd_") != std::string::npos || source.find("bit_") != std::string::npos ||
+         source.find("atomic_") != std::string::npos || source.find("@noalias") != std::string::npos ||
+         source.find("@restrict") != std::string::npos || source.find("@musttail") != std::string::npos ||
+         source.find("ptr_read_unaligned") != std::string::npos ||
+         source.find("ptr_write_unaligned") != std::string::npos ||
+         source.find("ptr_read_volatile") != std::string::npos ||
+         source.find("ptr_write_volatile") != std::string::npos ||
+         source.find("ptr_read_nontemporal") != std::string::npos ||
+         source.find("ptr_write_nontemporal") != std::string::npos ||
+         source.find("mem_zero_secure") != std::string::npos ||
+         source.find("prefetch_") != std::string::npos ||
+         source.find("assume") != std::string::npos ||
+         source.find("ct_select") != std::string::npos ||
+         source.find("select_branchless") != std::string::npos ||
+         source.find("black_box") != std::string::npos ||
+         source.find("inout(") != std::string::npos);
+    // 7/8 of low-level inputs run with --allow-unsafe-lowlevel; 1/8 test the E7001 gate.
+    const bool allowLowLevel = looksLowLevel ? ((nExec & 7) != 0) : ((nExec & 31) == 0);
+
     // ------------------------------------------------------------------------
     // Stage 3: Sema + ConstEval + Post-Format Sema Equivalence + Hir Dump
     // ------------------------------------------------------------------------
-    stag::SemanticAnalyzer sema(diags);
+    stag::SemanticAnalyzer sema(diags, allowLowLevel);
     stag::hir::Program hirProg = sema.analyze(graph);
     if (diags.hasErrors()) {
         if (auto ice = findInternalCompilerError(diags); !ice.empty()) {
@@ -365,7 +388,7 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
         stag::ModuleLoader ldFmt(smFmt, dFmt, {}, {}, "", /*enableEmbeddedKit=*/needsKit);
         stag::ModuleGraph gFmt = ldFmt.loadFromRootBuffer("<fuzz_fmt.stag>", formattedForSemaCheck);
         if (!dFmt.hasErrors()) {
-            stag::SemanticAnalyzer semaFmt(dFmt);
+            stag::SemanticAnalyzer semaFmt(dFmt, allowLowLevel);
             (void)semaFmt.analyze(gFmt);
         }
         if (dFmt.hasErrors()) {
@@ -470,6 +493,7 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
         stag::CodeGenOptions cgOpts;
         cgOpts.runtimeChecks = ((nExec & 15) != 1);
         cgOpts.debugInfo = (targetTriple.empty() && (nExec & 15) == 0); // Fuzz DWARF DIBuilder!
+        cgOpts.wholeProgramExecutable = (targetTriple.empty() && (nExec & 7) == 0);
         cgOpts.parMode = mode;
         cgOpts.parThreads = 4;
 

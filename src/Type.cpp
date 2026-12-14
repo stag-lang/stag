@@ -102,6 +102,20 @@ TypeId TypeRegistry::getArray(TypeId element, uint64_t length) {
     return id;
 }
 
+TypeId TypeRegistry::getVector(TypeId element, uint32_t lanes) {
+    const uint64_t key = (static_cast<uint64_t>(element) << 32) | static_cast<uint64_t>(lanes);
+    if (auto it = vecCache_.find(key); it != vecCache_.end()) {
+        return it->second;
+    }
+    const TypeId id = static_cast<TypeId>(types_.size());
+    TypeEntry entry;
+    entry.kind = TypeKind::Vector;
+    entry.vecInfo = VectorTypeInfo{element, lanes};
+    types_.push_back(entry);
+    vecCache_.emplace(key, id);
+    return id;
+}
+
 TypeId TypeRegistry::getTuple(std::vector<TypeId> elements) {
     for (TypeId i = 16; i < types_.size(); ++i) {
         if (types_[i].kind == TypeKind::Tuple && types_[i].tupleInfo.elements == elements) {
@@ -339,6 +353,8 @@ std::string TypeRegistry::format(TypeId id) const {
         return std::string(e.ptrInfo.isMutable ? "*mut " : "*") + format(e.ptrInfo.pointee);
     case TypeKind::Array:
         return "[" + std::to_string(e.arrayInfo.length) + "]" + format(e.arrayInfo.element);
+    case TypeKind::Vector:
+        return "vec[" + std::to_string(e.vecInfo.lanes) + "]" + format(e.vecInfo.element);
     case TypeKind::Slice:
         return std::string(e.sliceInfo.isMutable ? "[]mut " : "[]") + format(e.sliceInfo.element);
     case TypeKind::Record:

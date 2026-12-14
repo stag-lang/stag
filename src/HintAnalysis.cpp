@@ -136,6 +136,14 @@ ExprStats computeExprStats(const hir::Expr &e) {
                 } else if constexpr (std::is_same_v<T, hir::BreakExpr> ||
                                      std::is_same_v<T, hir::ReturnExpr>) {
                     if (n.value) self(*n.value, self);
+                } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                    s.hasLoop = true;
+                    if (n.indexExpr) self(*n.indexExpr, self);
+                    for (const auto &arm : n.arms) {
+                        if (arm.body) self(*arm.body, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                    if (n.target) self(*n.target, self);
                 } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
                     if (n.base) self(*n.base, self);
                     if (n.offset) self(*n.offset, self);

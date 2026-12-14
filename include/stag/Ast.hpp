@@ -110,6 +110,12 @@ struct ArrayTypeExpr {
     TypeExprPtr element;
 };
 
+struct VectorTypeExpr {
+    ExprPtr lengthExpr;
+    Span lengthSpan;
+    TypeExprPtr element;
+};
+
 enum class BlockStyle : uint8_t {
     Indent = 0, // Default: `:` with off-side indentation (or single-line `: stmt`)
     Braces,     // Optional: `{ ... }`
@@ -129,8 +135,8 @@ struct TupleTypeExpr {
 };
 
 struct TypeExpr {
-    std::variant<NamedTypeExpr, PtrTypeExpr, SliceTypeExpr, ArrayTypeExpr, FnPtrTypeExpr,
-                 TupleTypeExpr>
+    std::variant<NamedTypeExpr, PtrTypeExpr, SliceTypeExpr, ArrayTypeExpr, VectorTypeExpr,
+                 FnPtrTypeExpr, TupleTypeExpr>
         node;
     Span span;
 };
@@ -462,9 +468,37 @@ struct ContinueExpr {
 
 struct ReturnExpr {
     ExprPtr value;
+    std::vector<HintAttr> hints;
+};
+
+struct DispatchArm {
+    std::string label;
+    Span labelSpan;
+    std::unique_ptr<BlockExpr> body;
+    Span span;
+};
+
+struct DispatchExpr {
+    ExprPtr indexExpr;
+    std::vector<std::string> targets;
+    std::vector<Span> targetSpans;
+    std::vector<DispatchArm> arms;
+    BlockStyle blockStyle = BlockStyle::Indent;
+};
+
+struct JumpExpr {
+    ExprPtr target;
+    bool isAddr = false; // false = indexed `jump idx`, true = raw code pointer `jump_addr(ptr)`
+};
+
+struct DispatchAddrExpr {
+    std::string label;
+    Span labelSpan;
 };
 
 struct AsmInput {
+    std::optional<std::string> name;
+    Span nameSpan;
     std::string constraint;
     Span constraintSpan;
     ExprPtr value;
@@ -472,9 +506,20 @@ struct AsmInput {
 };
 
 struct AsmOutput {
+    std::optional<std::string> name;
+    Span nameSpan;
     std::string constraint;
     Span constraintSpan;
     TypeExprPtr type;
+    Span span;
+};
+
+struct AsmInOut {
+    std::optional<std::string> name;
+    Span nameSpan;
+    std::string constraint;
+    Span constraintSpan;
+    ExprPtr value;
     Span span;
 };
 
@@ -488,8 +533,10 @@ struct AsmExpr {
     std::vector<Span> templateSpans;
     std::vector<AsmInput> inputs;
     std::vector<AsmOutput> outputs;
+    std::vector<AsmInOut> inouts;
     std::vector<AsmClobber> clobbers;
     bool isVolatile = false;
+    bool isPure = false;
     bool isAlignStack = false;
     bool hasIntel = false;
     bool hasAtt = false;
@@ -539,6 +586,9 @@ using ExprVariant = std::variant<
     BreakExpr,
     ContinueExpr,
     ReturnExpr,
+    DispatchExpr,
+    JumpExpr,
+    DispatchAddrExpr,
     AsmExpr>;
 
 struct Expr {
@@ -553,6 +603,7 @@ struct Expr {
                std::holds_alternative<LoopExpr>(node) ||
                std::holds_alternative<ForExpr>(node) ||
                std::holds_alternative<ZoneExpr>(node) ||
+               std::holds_alternative<DispatchExpr>(node) ||
                std::holds_alternative<AsmExpr>(node);
     }
 };
@@ -616,6 +667,8 @@ struct Param {
     TypeExprPtr type;
     ExprPtr defaultValue; // optional: `color: str = "red"`
     Span span;
+    bool isNoAlias = false;
+    Span noAliasSpan;
 };
 
 struct FnDecl {

@@ -15,10 +15,15 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace stag::test {
@@ -39,22 +44,94 @@ struct Registrar {
     }
 };
 
-inline int runAllTests() {
-    int passed = 0;
-    int failed = 0;
-    for (const auto &tc : registry()) {
-        bool tcFailed = false;
-        tc.fn(tcFailed);
-        if (tcFailed) {
-            ++failed;
-            std::cerr << "[FAIL] " << tc.name << "\n";
-        } else {
-            ++passed;
+inline int runAllTests(unsigned defaultJobs = 1) {
+    const bool showTimings = (std::getenv("STAG_TEST_TIMINGS") != nullptr);
+    const char *filterEnv = std::getenv("STAG_TEST_FILTER");
+    const std::string filter = filterEnv ? filterEnv : "";
+
+    unsigned jobs = defaultJobs;
+    if (const char *jobsEnv = std::getenv("STAG_TEST_JOBS"); jobsEnv && *jobsEnv) {
+        const long parsed = std::strtol(jobsEnv, nullptr, 10);
+        if (parsed >= 1 && parsed <= 64) {
+            jobs = static_cast<unsigned>(parsed);
         }
     }
-    std::cout << "Summary: " << passed << " passed, " << failed << " failed (total "
-              << (passed + failed) << ")\n";
-    return failed == 0 ? 0 : 1;
+
+    std::vector<const TestCase *> selected;
+    selected.reserve(registry().size());
+    for (const auto &tc : registry()) {
+        if (!filter.empty() && tc.name.find(filter) == std::string::npos) {
+            continue;
+        }
+        selected.push_back(&tc);
+    }
+
+    std::atomic<int> passed{0};
+    std::atomic<int> failed{0};
+
+    if (jobs <= 1 || selected.size() <= 1) {
+        for (const TestCase *tc : selected) {
+            const auto t0 = std::chrono::steady_clock::now();
+            bool tcFailed = false;
+            tc->fn(tcFailed);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            if (tcFailed) {
+                ++failed;
+                std::cerr << "[FAIL] " << tc->name << " (" << ms << " ms)\n";
+            } else {
+                ++passed;
+                if (showTimings) {
+                    std::cout << "[PASS] " << tc->name << " (" << ms << " ms)\n" << std::flush;
+                }
+            }
+        }
+    } else {
+        const unsigned workerCount =
+            std::min<unsigned>(jobs, static_cast<unsigned>(selected.size()));
+        std::atomic<size_t> nextIdx{0};
+        std::mutex ioMutex;
+        auto worker = [&]() {
+            while (true) {
+                const size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= selected.size()) {
+                    break;
+                }
+                const TestCase *tc = selected[idx];
+                const auto t0 = std::chrono::steady_clock::now();
+                bool tcFailed = false;
+                tc->fn(tcFailed);
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+                if (tcFailed) {
+                    failed.fetch_add(1, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(ioMutex);
+                    std::cerr << "[FAIL] " << tc->name << " (" << ms << " ms)\n" << std::flush;
+                } else {
+                    passed.fetch_add(1, std::memory_order_relaxed);
+                    if (showTimings) {
+                        std::lock_guard<std::mutex> lock(ioMutex);
+                        std::cout << "[PASS] " << tc->name << " (" << ms << " ms)\n" << std::flush;
+                    }
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workerCount);
+        for (unsigned i = 0; i < workerCount; ++i) {
+            threads.emplace_back(worker);
+        }
+        for (auto &th : threads) {
+            th.join();
+        }
+    }
+
+    const int p = passed.load();
+    const int f = failed.load();
+    std::cout << "Summary: " << p << " passed, " << f << " failed (total " << (p + f) << ")\n";
+    return f == 0 ? 0 : 1;
 }
 
 } // namespace stag::test

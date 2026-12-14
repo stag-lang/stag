@@ -40,7 +40,8 @@ public:
     static constexpr uint32_t kMaxInstantiationDepth = 64;
     static constexpr uint32_t kMaxSemaDepth = 256;
 
-    explicit SemanticAnalyzer(DiagnosticEngine &diags) noexcept : diags_(diags) {}
+    explicit SemanticAnalyzer(DiagnosticEngine &diags, bool allowUnsafeLowLevel = false) noexcept
+        : diags_(diags), allowUnsafeLowLevel_(allowUnsafeLowLevel) {}
 
     [[nodiscard]] hir::Program analyze(const ast::Program &astProgram,
                                        const std::string &targetTriple = "");
@@ -185,6 +186,13 @@ private:
         const ast::TestDecl *astTest = nullptr;
     };
 
+    struct DispatchContext {
+        hir::DispatchId id = hir::kInvalidDispatchId;
+        hir::LoopId breakLoopId = hir::kInvalidLoopId;
+        uint32_t deferDepth = 0;
+        std::unordered_map<std::string, uint32_t> labelToIndex;
+    };
+
     struct SavedSemaState {
         ModuleId modId = kRootModuleId;
         hir::FnId currentFnId = hir::kInvalidFnId;
@@ -193,7 +201,9 @@ private:
         std::vector<std::optional<Span>> localMovedAt;
         std::vector<std::unordered_map<std::string, hir::LocalId>> scopes;
         std::vector<LoopContext> loopStack;
+        std::vector<DispatchContext> dispatchStack;
         uint32_t deferDepth = 0;
+        uint32_t activeCleanupDepth = 0;
         uint32_t currentTaskInstDepth = 0;
         std::unordered_map<std::string, TypeId> typeParamBindings;
         bool inPlaceContext = false;
@@ -367,9 +377,10 @@ private:
                                   std::optional<TypeId> expected);
     hir::ExprPtr checkTryExpr(const ast::TryExpr &t, Span span);
     hir::ExprPtr checkFStringExpr(const ast::FStringExpr &fs, Span span);
-    std::optional<hir::ExprPtr> tryCheckBuiltinIntrinsic(const std::string &name, Span calleeSpan,
-                                                         const std::vector<const ast::Expr *> &args,
-                                                         Span fullSpan);
+    [[nodiscard]] bool requireLowLevel(Span span, const char *featureName);
+    std::optional<hir::ExprPtr> tryCheckBuiltinIntrinsic(
+        const std::string &name, Span calleeSpan, const std::vector<const ast::Expr *> &args,
+        Span fullSpan, const std::vector<ast::TypeExprPtr> *typeArgs = nullptr);
     std::optional<TypeId> resolveAssociatedType(TypeId baseTy, const std::string &assocName,
                                                 Span useSpan, bool emitError = true);
     [[nodiscard]] bool isSafeWidening(TypeId from, TypeId to) const noexcept;
@@ -468,6 +479,10 @@ private:
     hir::ExprPtr checkBreak(const ast::BreakExpr &brk, Span span);
     hir::ExprPtr checkContinue(const ast::ContinueExpr &cont, Span span);
     hir::ExprPtr checkReturn(const ast::ReturnExpr &ret, Span span);
+    hir::ExprPtr checkDispatch(const ast::DispatchExpr &disp, Span span,
+                               std::optional<TypeId> expected);
+    hir::ExprPtr checkJump(const ast::JumpExpr &jmp, Span span);
+    hir::ExprPtr checkDispatchAddr(const ast::DispatchAddrExpr &da, Span span);
     hir::ExprPtr checkAsm(const ast::AsmExpr &asmExpr, Span span);
 
     [[nodiscard]] bool isAddressablePlace(const hir::Expr &e) const noexcept;
@@ -497,6 +512,7 @@ private:
     };
 
     DiagnosticEngine &diags_;
+    bool allowUnsafeLowLevel_ = false;
     llvm::LLVMContext layoutCtx_;
     llvm::Triple targetTriple_;
     std::unique_ptr<llvm::DataLayout> dataLayout_;
@@ -553,9 +569,12 @@ private:
     std::vector<std::optional<Span>> localMovedAt_;
     std::vector<std::unordered_map<std::string, hir::LocalId>> scopes_;
     std::vector<LoopContext> loopStack_;
+    std::vector<DispatchContext> dispatchStack_;
     hir::LoopId nextLoopId_ = 0;
     hir::ZoneId nextZoneId_ = 0;
+    hir::DispatchId nextDispatchId_ = 0;
     uint32_t deferDepth_ = 0;
+    uint32_t activeCleanupDepth_ = 0;
     bool inPlaceContext_ = false;
     bool inMutPlaceContext_ = false;
     // Active closure capture substitution: varName -> (selfLocalId, closureRecId, fieldIdx, isByRef)

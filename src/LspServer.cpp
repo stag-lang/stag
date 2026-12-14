@@ -1174,7 +1174,95 @@ std::string primitiveHoverDoc(std::string_view word) {
     if (word == "str_from_raw") return "intrinsic func str_from_raw(ptr: *u8, len: i64) -> str";
     if (word == "slice_from_raw") return "intrinsic func slice_from_raw[T](ptr: *T, len: i64) -> []T";
     if (word == "drop_in_place") return "intrinsic func drop_in_place[T](ptr: *mut T)";
+    if (word == "forget") return "intrinsic func forget[T](value: T)";
     if (word == "trap") return "intrinsic func trap() -> never";
+    if (word == "vec") return "vec[N]T — explicit SIMD vector (N in {2,4,8,16,32,64}; requires --allow-unsafe-lowlevel)";
+    if (word == "dispatch") return "dispatch idx in [@arm0, ...]: — scoped computed-goto jump table (--allow-unsafe-lowlevel)";
+    if (word == "jump") return "jump idx — computed-goto transfer to arm index inside enclosing dispatch (--allow-unsafe-lowlevel)";
+    if (word == "jump_addr") return "jump_addr(ptr: *u8) — direct-threaded computed-goto transfer to blockaddress (--allow-unsafe-lowlevel)";
+    if (word == "dispatch_addr") return "dispatch_addr(@arm) -> *u8 — obtain blockaddress of a dispatch arm (--allow-unsafe-lowlevel)";
+    if (word == "ptr_read_unaligned") return "intrinsic func ptr_read_unaligned[T](ptr: *T) -> T  // 1-byte aligned load";
+    if (word == "ptr_write_unaligned") return "intrinsic func ptr_write_unaligned[T](ptr: *mut T, val: T)  // 1-byte aligned store";
+    if (word == "ptr_read_volatile") return "intrinsic func ptr_read_volatile[T](ptr: *T) -> T  // volatile MMIO load";
+    if (word == "ptr_write_volatile") return "intrinsic func ptr_write_volatile[T](ptr: *mut T, val: T)  // volatile MMIO store";
+    if (word == "ptr_read_nontemporal") return "intrinsic func ptr_read_nontemporal[T](ptr: *T) -> T  // streaming cache-bypass load";
+    if (word == "ptr_write_nontemporal") return "intrinsic func ptr_write_nontemporal[T](ptr: *mut T, val: T)  // streaming cache-bypass store";
+    if (word == "mem_zero_secure") return "intrinsic func mem_zero_secure(dst: *mut u8, count: i64)  // non-elidable secure wipe";
+    if (word == "prefetch_read") return "intrinsic func prefetch_read[T](ptr: *T, locality: const i64)  // locality 0..3";
+    if (word == "prefetch_write") return "intrinsic func prefetch_write[T](ptr: *mut T, locality: const i64)  // locality 0..3";
+    if (word == "assume") return "intrinsic func assume(cond: bool)  // optimizer invariant assertion";
+    if (word == "assume_aligned") return "intrinsic func assume_aligned[P](ptr: P, align: const i64) -> P";
+    if (word == "assume_range") return "intrinsic func assume_range[T](val: T, lo: const T, hi: const T)";
+    if (word == "unreachable_unchecked") return "intrinsic func unreachable_unchecked() -> never";
+    if (word == "likely") return "intrinsic func likely(cond: bool) -> bool  // llvm.expect true";
+    if (word == "unlikely") return "intrinsic func unlikely(cond: bool) -> bool  // llvm.expect false";
+    if (word == "cpu_pause") return "intrinsic func cpu_pause()  // x86 pause / arm64 yield";
+    if (word == "compiler_fence") return "intrinsic func compiler_fence()  // compiler memory barrier";
+    if (word == "memory_fence") return "intrinsic func memory_fence()  // seq_cst hardware fence";
+    if (word == "black_box") return "intrinsic func black_box[T](val: T) -> T  // opaque optimization barrier";
+    if (word == "select_branchless") return "intrinsic func select_branchless[T](cond: bool, a: T, b: T) -> T  // !unpredictable select";
+    if (word == "ct_select") return "intrinsic func ct_select[T](cond: bool, a: T, b: T) -> T  // constant-time masked select";
+    if (word == "bit_clz") return "intrinsic func bit_clz[T](x: T) -> T  // count leading zeros";
+    if (word == "bit_ctz") return "intrinsic func bit_ctz[T](x: T) -> T  // count trailing zeros";
+    if (word == "bit_popcnt") return "intrinsic func bit_popcnt[T](x: T) -> T  // population count";
+    if (word == "bit_bswap") return "intrinsic func bit_bswap[T](x: T) -> T  // byte swap (>= 16-bit)";
+    if (word == "bit_reverse") return "intrinsic func bit_reverse[T](x: T) -> T  // bit reversal";
+    if (word == "bit_rotl") return "intrinsic func bit_rotl[T](x: T, amt: T) -> T  // rotate left";
+    if (word == "bit_rotr") return "intrinsic func bit_rotr[T](x: T, amt: T) -> T  // rotate right";
+    if (word == "bit_pdep") return "intrinsic func bit_pdep[T](src: T, mask: T) -> T  // parallel bit deposit";
+    if (word == "bit_pext") return "intrinsic func bit_pext[T](src: T, mask: T) -> T  // parallel bit extract";
+    if (word == "bit_cast") return "intrinsic func bit_cast[Dst](val: Src) -> Dst  // exact-size non-Drop reinterpret";
+    if (word == "simd_splat") return "intrinsic func simd_splat[vec[N]T](scalar: T) -> vec[N]T";
+    if (word == "simd_from_array") return "intrinsic func simd_from_array(arr: [N]T) -> vec[N]T";
+    if (word == "simd_to_array") return "intrinsic func simd_to_array(v: vec[N]T) -> [N]T";
+    if (word == "simd_load") return "intrinsic func simd_load[vec[N]T](ptr: *T) -> vec[N]T";
+    if (word == "simd_load_unaligned") return "intrinsic func simd_load_unaligned[vec[N]T](ptr: *T) -> vec[N]T";
+    if (word == "simd_store") return "intrinsic func simd_store(ptr: *mut T, v: vec[N]T)";
+    if (word == "simd_store_unaligned") return "intrinsic func simd_store_unaligned(ptr: *mut T, v: vec[N]T)";
+    if (word == "simd_store_nontemporal") return "intrinsic func simd_store_nontemporal(ptr: *mut T, v: vec[N]T)";
+    if (word == "simd_gather") return "intrinsic func simd_gather(base: *T, idx: vec[N]I, mask: vec[N]bool, passthru: vec[N]T) -> vec[N]T";
+    if (word == "simd_scatter") return "intrinsic func simd_scatter(base: *mut T, idx: vec[N]I, mask: vec[N]bool, vals: vec[N]T)";
+    if (word == "simd_eq") return "intrinsic func simd_eq(a: vec[N]T, b: vec[N]T) -> vec[N]bool";
+    if (word == "simd_ne") return "intrinsic func simd_ne(a: vec[N]T, b: vec[N]T) -> vec[N]bool";
+    if (word == "simd_lt") return "intrinsic func simd_lt(a: vec[N]T, b: vec[N]T) -> vec[N]bool";
+    if (word == "simd_le") return "intrinsic func simd_le(a: vec[N]T, b: vec[N]T) -> vec[N]bool";
+    if (word == "simd_gt") return "intrinsic func simd_gt(a: vec[N]T, b: vec[N]T) -> vec[N]bool";
+    if (word == "simd_ge") return "intrinsic func simd_ge(a: vec[N]T, b: vec[N]T) -> vec[N]bool";
+    if (word == "simd_select") return "intrinsic func simd_select(mask: vec[N]bool, a: vec[N]T, b: vec[N]T) -> vec[N]T";
+    if (word == "simd_bitmask") return "intrinsic func simd_bitmask(mask: vec[N]bool) -> u64";
+    if (word == "simd_any") return "intrinsic func simd_any(mask: vec[N]bool) -> bool";
+    if (word == "simd_all") return "intrinsic func simd_all(mask: vec[N]bool) -> bool";
+    if (word == "simd_shuffle") return "intrinsic func simd_shuffle(a: vec[N]T, b: vec[N]T, mask: [M]const i64) -> vec[M]T";
+    if (word == "simd_bitcast") return "intrinsic func simd_bitcast[vec[M]U](v: vec[N]T) -> vec[M]U";
+    if (word == "simd_fma") return "intrinsic func simd_fma(a: vec[N]F, b: vec[N]F, c: vec[N]F) -> vec[N]F";
+    if (word == "simd_sqrt") return "intrinsic func simd_sqrt(v: vec[N]F) -> vec[N]F";
+    if (word == "simd_abs") return "intrinsic func simd_abs(v: vec[N]T) -> vec[N]T";
+    if (word == "simd_min") return "intrinsic func simd_min(a: vec[N]T, b: vec[N]T) -> vec[N]T";
+    if (word == "simd_max") return "intrinsic func simd_max(a: vec[N]T, b: vec[N]T) -> vec[N]T";
+    if (word == "simd_floor") return "intrinsic func simd_floor(v: vec[N]F) -> vec[N]F";
+    if (word == "simd_ceil") return "intrinsic func simd_ceil(v: vec[N]F) -> vec[N]F";
+    if (word == "simd_add_sat") return "intrinsic func simd_add_sat(a: vec[N]I, b: vec[N]I) -> vec[N]I";
+    if (word == "simd_sub_sat") return "intrinsic func simd_sub_sat(a: vec[N]I, b: vec[N]I) -> vec[N]I";
+    if (word == "simd_reduce_add") return "intrinsic func simd_reduce_add(v: vec[N]T) -> T";
+    if (word == "simd_reduce_mul") return "intrinsic func simd_reduce_mul(v: vec[N]T) -> T";
+    if (word == "simd_reduce_min") return "intrinsic func simd_reduce_min(v: vec[N]T) -> T";
+    if (word == "simd_reduce_max") return "intrinsic func simd_reduce_max(v: vec[N]T) -> T";
+    if (word == "simd_reduce_and") return "intrinsic func simd_reduce_and(v: vec[N]I) -> I";
+    if (word == "simd_reduce_or") return "intrinsic func simd_reduce_or(v: vec[N]I) -> I";
+    if (word == "simd_reduce_xor") return "intrinsic func simd_reduce_xor(v: vec[N]I) -> I";
+    if (word == "atomic_load") return "intrinsic func atomic_load[T](ptr: *T) -> T  // seq_cst";
+    if (word == "atomic_load_acquire") return "intrinsic func atomic_load_acquire[T](ptr: *T) -> T";
+    if (word == "atomic_load_relaxed") return "intrinsic func atomic_load_relaxed[T](ptr: *T) -> T";
+    if (word == "atomic_store") return "intrinsic func atomic_store[T](ptr: *mut T, val: T)  // seq_cst";
+    if (word == "atomic_store_release") return "intrinsic func atomic_store_release[T](ptr: *mut T, val: T)";
+    if (word == "atomic_store_relaxed") return "intrinsic func atomic_store_relaxed[T](ptr: *mut T, val: T)";
+    if (word == "atomic_cas") return "intrinsic func atomic_cas[T](ptr: *mut T, expected: T, desired: T) -> (T, bool)";
+    if (word == "atomic_xchg") return "intrinsic func atomic_xchg[T](ptr: *mut T, val: T) -> T";
+    if (word == "atomic_fetch_add") return "intrinsic func atomic_fetch_add[I](ptr: *mut I, val: I) -> I";
+    if (word == "atomic_fetch_sub") return "intrinsic func atomic_fetch_sub[I](ptr: *mut I, val: I) -> I";
+    if (word == "atomic_fetch_and") return "intrinsic func atomic_fetch_and[I](ptr: *mut I, val: I) -> I";
+    if (word == "atomic_fetch_or") return "intrinsic func atomic_fetch_or[I](ptr: *mut I, val: I) -> I";
+    if (word == "atomic_fetch_xor") return "intrinsic func atomic_fetch_xor[I](ptr: *mut I, val: I) -> I";
     return "";
 }
 
@@ -1193,6 +1281,9 @@ std::string hintHoverDoc(std::string_view name) {
     if (name == "parallel") return "@parallel — prefer parallelizing this proved loop even below static cost break-even";
     if (name == "noparallel") return "@noparallel — force loop to remain sequential under --par";
     if (name == "hint") return "@hint(...) — group multiple optimization hints on one item";
+    if (name == "noalias") return "@noalias — assert pointer/slice parameter does not alias other accesses (--allow-unsafe-lowlevel)";
+    if (name == "restrict") return "@restrict — alias for @noalias on pointer/slice parameters (--allow-unsafe-lowlevel)";
+    if (name == "musttail") return "@musttail — guarantee LLVM musttail call on return with O(1) stack (--allow-unsafe-lowlevel)";
     return "";
 }
 
@@ -1224,6 +1315,7 @@ struct LspServer::Impl {
     SendCallback sendCb;
     std::unordered_map<std::string, OpenDocument> docs;
     std::vector<std::string> workspaceRoots;
+    bool allowUnsafeLowLevel = false;
     bool shutdownRequested = false;
 
     void send(const LspJson &msg) {
@@ -1291,7 +1383,7 @@ struct LspServer::Impl {
         }
 
         if (!snap->diags.hasErrors() && !snap->graph.modules.empty()) {
-            SemanticAnalyzer sema(snap->diags);
+            SemanticAnalyzer sema(snap->diags, allowUnsafeLowLevel);
             snap->hir = sema.analyze(snap->graph);
             snap->hasHir = true;
             if (!snap->diags.hasErrors()) {
@@ -1899,6 +1991,7 @@ struct LspServer::Impl {
                     "inline",    "noinline", "hot",       "cold",        "pure",
                     "likely",    "unlikely", "vectorize", "novectorize", "unroll",
                     "nounroll",  "parallel", "noparallel", "hint",
+                    "noalias",   "restrict", "musttail",
                 };
                 for (const char *h : kHints) {
                     if (seen.insert(h).second) {
@@ -2091,6 +2184,7 @@ struct LspServer::Impl {
             "then",   "else",   "match",   "case",   "while",  "for",    "loop",    "do",
             "zone",   "defer",  "return",  "break",  "continue", "pass", "test",    "true",
             "false",  "null",   "as",      "sizeof", "alignof", "asm",   "end",
+            "dispatch", "jump", "jump_addr", "dispatch_addr", "inout", "pure",
         };
         for (const char *kw : kKeywords) {
             if (seen.insert(kw).second) {
@@ -2099,7 +2193,7 @@ struct LspServer::Impl {
         }
         static constexpr const char *kPrimTypes[] = {
             "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
-            "f32", "f64", "bool", "str", "unit", "never",
+            "f32", "f64", "bool", "str", "unit", "never", "vec",
         };
         for (const char *pt : kPrimTypes) {
             if (seen.insert(pt).second) {
@@ -2108,11 +2202,39 @@ struct LspServer::Impl {
         }
         static constexpr const char *kIntrinsics[] = {
             "ptr_offset", "ptr_read", "ptr_write", "mem_copy", "mem_move",
-            "mem_set", "str_from_raw", "slice_from_raw", "drop_in_place", "trap",
+            "mem_set", "str_from_raw", "slice_from_raw", "drop_in_place", "forget", "trap",
         };
         for (const char *in : kIntrinsics) {
             if (seen.insert(in).second) {
                 items.push(makeCompletionItem(in, kCompFunction, primitiveHoverDoc(in)));
+            }
+        }
+        if (allowUnsafeLowLevel) {
+            static constexpr const char *kLowLevelIntrinsics[] = {
+                "ptr_read_unaligned", "ptr_write_unaligned", "ptr_read_volatile",
+                "ptr_write_volatile", "ptr_read_nontemporal", "ptr_write_nontemporal",
+                "mem_zero_secure", "prefetch_read", "prefetch_write", "assume",
+                "assume_aligned", "assume_range", "unreachable_unchecked", "likely",
+                "unlikely", "cpu_pause", "compiler_fence", "memory_fence", "black_box",
+                "select_branchless", "ct_select", "bit_clz", "bit_ctz", "bit_popcnt",
+                "bit_bswap", "bit_reverse", "bit_rotl", "bit_rotr", "bit_pdep",
+                "bit_pext", "bit_cast", "simd_splat", "simd_from_array", "simd_to_array",
+                "simd_load", "simd_load_unaligned", "simd_store", "simd_store_unaligned",
+                "simd_store_nontemporal", "simd_gather", "simd_scatter", "simd_eq",
+                "simd_ne", "simd_lt", "simd_le", "simd_gt", "simd_ge", "simd_select",
+                "simd_bitmask", "simd_any", "simd_all", "simd_shuffle", "simd_bitcast",
+                "simd_fma", "simd_sqrt", "simd_abs", "simd_min", "simd_max", "simd_floor",
+                "simd_ceil", "simd_add_sat", "simd_sub_sat", "simd_reduce_add",
+                "simd_reduce_mul", "simd_reduce_min", "simd_reduce_max", "simd_reduce_and",
+                "simd_reduce_or", "simd_reduce_xor", "atomic_load", "atomic_load_acquire",
+                "atomic_load_relaxed", "atomic_store", "atomic_store_release",
+                "atomic_store_relaxed", "atomic_cas", "atomic_xchg", "atomic_fetch_add",
+                "atomic_fetch_sub", "atomic_fetch_and", "atomic_fetch_or", "atomic_fetch_xor",
+            };
+            for (const char *in : kLowLevelIntrinsics) {
+                if (seen.insert(in).second) {
+                    items.push(makeCompletionItem(in, kCompFunction, primitiveHoverDoc(in)));
+                }
             }
         }
 
@@ -2357,6 +2479,10 @@ void LspServer::setSendCallback(SendCallback cb) {
     impl_->sendCb = std::move(cb);
 }
 
+void LspServer::setAllowUnsafeLowLevel(bool allow) noexcept {
+    impl_->allowUnsafeLowLevel = allow;
+}
+
 std::string LspServer::pathToUri(const std::string &path) {
     std::string norm = path;
     std::replace(norm.begin(), norm.end(), '\\', '/');
@@ -2431,6 +2557,11 @@ bool LspServer::handleMessage(const LspJson &msg) {
                             impl_->workspaceRoots.push_back(uriToPath(u->asString()));
                         }
                     }
+                }
+            }
+            if (const LspJson *initOpts = params->get("initializationOptions")) {
+                if (const LspJson *ll = initOpts->get("allowUnsafeLowLevel")) {
+                    impl_->allowUnsafeLowLevel = ll->asBool(impl_->allowUnsafeLowLevel);
                 }
             }
         }

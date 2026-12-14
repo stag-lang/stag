@@ -21,7 +21,7 @@
 #include <utility>
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.1.0"
+#define STAG_VERSION_STRING "0.1.2"
 #endif
 #ifndef STAG_VERSION_MAJOR
 #define STAG_VERSION_MAJOR 0

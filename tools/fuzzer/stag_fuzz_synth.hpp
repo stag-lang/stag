@@ -70,6 +70,8 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     const bool genStaticsMethods = bs.coin(1, 2);
     const bool genArraysAndPrim = bs.coin(1, 2);
     const bool genAsmAndTest = bs.coin(1, 4);
+    const bool genLowLevel = bs.coin(1, 2);
+    const uint32_t llKind = genLowLevel ? bs.range(5) : 0;
     const bool genErrorEdge = bs.coin(1, 8); // intentional semantic/const/escape traps!
 
     const uint32_t blockStyle = bs.range(3); // 0=indent, 1=braces, 2=end
@@ -462,7 +464,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "func k_multi_red(xs: []i64) -> (i64, i64)" << openBlk();
             out << "    var s: i64 = 0\n    var mx: i64 = -1000\n";
             out << "    for i in 0..xs.len" << openBlk();
-            out << "        if @unlikely(xs[i] == 0):\n            continue\n";
+            out << "        @unlikely if xs[i] == 0:\n            continue\n";
             out << "        s += xs[i]\n        if xs[i] > mx:\n            mx = xs[i]\n";
             out << closeBlk("    ");
             out << "    return (s, mx)\n";
@@ -474,6 +476,80 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     // Optional named & default parameter function
     if (bs.coin(1, 3)) {
         out << "func with_defs(a: i64, b: i64 = 10, c: i64 = 20) -> i64 = a + b * 2 + c\n";
+    }
+
+    // =========================================================================
+    // 4b. Opt-in Low-Level Systems Extensions (--allow-unsafe-lowlevel)
+    // =========================================================================
+    if (genLowLevel) {
+        if (llKind == 0) {
+            out << "func ll_vm(start: i64) -> i64" << openBlk();
+            out << "    var acc: i64 = 0\n";
+            out << "    return dispatch start in [@a, @b, @done]" << openBlk();
+            out << "        @a" << openBlk();
+            out << "            acc += 3\n";
+            out << "            jump 1\n";
+            out << closeBlk("        ");
+            out << "        @b" << openBlk();
+            out << "            tgt := dispatch_addr(@done)\n";
+            out << "            acc += 7\n";
+            out << "            jump_addr(tgt)\n";
+            out << closeBlk("        ");
+            out << "        @done" << openBlk();
+            out << "            break acc\n";
+            out << closeBlk("        ");
+            out << closeBlk("    ");
+            out << closeBlk("");
+        } else if (llKind == 1) {
+            out << "func ll_simd(x: i32) -> i64" << openBlk();
+            out << "    a := simd_splat[vec[4]i32](x)\n";
+            out << "    b := simd_from_array([1i32, 2i32, 3i32, 4i32])\n";
+            out << "    c := simd_add_sat(a, b)\n";
+            out << "    sh := simd_shuffle(c, b, [0, 4, 1, 5])\n";
+            out << "    m := simd_gt(c, sh)\n";
+            out << "    sel := simd_select(m, c, sh)\n";
+            out << "    bm := simd_bitmask(m)\n";
+            out << "    return (simd_reduce_add(sel) as i64) + (bm as i64)\n";
+            out << closeBlk("");
+        } else if (llKind == 2) {
+            out << "func ll_bits(v: u64, c: bool) -> i64" << openBlk();
+            out << "    r := bit_clz(v) + bit_ctz(v) + bit_popcnt(v)\n";
+            out << "    r2 := bit_bswap(v) ^ bit_reverse(v) ^ bit_rotl(v, 5u64) ^ bit_rotr(v, 3u64)\n";
+            out << "    r3 := bit_pdep(v, 0x5555u64) ^ bit_pext(v, 0xAAAAu64)\n";
+            out << "    f := bit_cast[f64](v)\n";
+            out << "    b := bit_cast[u64](f)\n";
+            out << "    s := ct_select(c, r ^ r2, r3 ^ b)\n";
+            out << "    return select_branchless(c, s, r) as i64\n";
+            out << closeBlk("");
+        } else if (llKind == 3) {
+            out << "func ll_tail(n: i64, acc: i64) -> i64" << openBlk();
+            out << "    if unlikely(n <= 0)" << openBlk();
+            out << "        return acc\n";
+            out << closeBlk("    ");
+            out << "    @musttail return ll_tail(n - 1, acc + n)\n";
+            out << closeBlk("");
+            out << "func ll_noalias(@noalias dst: *mut i64, @restrict src: *i64) -> i64" << openBlk();
+            out << "    assume(*src >= 0)\n";
+            out << "    prefetch_read(src, 3)\n";
+            out << "    u := ptr_read_unaligned(src)\n";
+            out << "    ptr_write_unaligned(dst, u + 1)\n";
+            out << "    return ptr_read_volatile(dst)\n";
+            out << closeBlk("");
+        } else {
+            out << "func ll_atomics() -> i64" << openBlk();
+            out << "    var a: i64 = 10\n";
+            out << "    var flg: bool = false\n";
+            out << "    _ := atomic_fetch_add(&mut a, 5)\n";
+            out << "    (prev, ok) := atomic_cas(&mut a, 15, 25)\n";
+            out << "    (_, okb) := atomic_cas(&mut flg, false, true)\n";
+            out << "    memory_fence()\n";
+            out << "    compiler_fence()\n";
+            out << "    cpu_pause()\n";
+            out << "    var buf: [8]u8 = [1u8; 8]\n";
+            out << "    mem_zero_secure(&mut buf[0], 8)\n";
+            out << "    return prev + (if ok && okb then atomic_load_acquire(&a) else 0)\n";
+            out << closeBlk("");
+        }
     }
 
     // =========================================================================
@@ -492,7 +568,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     }
     if (genGenerics) {
         out << "    p := swap_pair[i64, bool](Pair[i64, bool] { first: acc, second: true })\n";
-        out << "    if @likely(p.first):\n        acc += p.second\n";
+        out << "    @likely if p.first:\n        acc += p.second\n";
         out << "    o := Opt[i64].Some(acc)\n    acc += unwrap_opt(o, 0)\n";
     }
     if (genChoice) {
@@ -595,6 +671,21 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
         default: break;
         }
     }
+    if (genLowLevel) {
+        if (llKind == 0) {
+            out << "    acc += ll_vm(0)\n";
+        } else if (llKind == 1) {
+            out << "    acc += ll_simd(acc as i32)\n";
+        } else if (llKind == 2) {
+            out << "    acc += ll_bits(black_box(acc as u64), acc > 0)\n";
+        } else if (llKind == 3) {
+            out << "    var ll_d: i64 = 0\n    ll_s: i64 := 7\n";
+            out << "    acc += ll_tail(5, 0) + ll_noalias(&mut ll_d, &ll_s)\n";
+        } else {
+            out << "    acc += ll_atomics()\n";
+        }
+    }
+
     // Guarded match (`match:`) + labeled loop
     if (bs.coin(1, 3)) {
         out << "    acc += match" << openBlk();

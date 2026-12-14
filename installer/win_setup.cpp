@@ -52,7 +52,7 @@ constexpr UINT kMsgDone = WM_APP + 2;
 
 struct AppState {
     std::wstring selfPath;
-    std::wstring version = L"0.1.0";
+    std::wstring version = L"0.1.2";
     std::wstring existingVersion;
     bool isUpgrade = false;
     bool installing = false;

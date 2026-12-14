@@ -73,6 +73,7 @@ add_library(stag_lib STATIC
     src/ParRuntime.cpp
     src/CodeGen.cpp
     src/Optimizer.cpp
+    src/BuildCache.cpp
     src/Backend.cpp
     src/Driver.cpp
     src/LspServer.cpp
@@ -103,7 +104,8 @@ if(LLVM_LINK_LLVM_DYLIB AND NOT STAG_STATIC_LLVM)
     target_link_libraries(stag_lib PUBLIC LLVM)
 else()
     llvm_map_components_to_libnames(STAG_LLVM_LIBS
-        core support irreader passes target targetparser analysis mc asmparser asmprinter
+        core support irreader bitreader bitwriter transformutils passes target targetparser
+        analysis mc asmparser asmprinter
         AllTargetsCodeGens AllTargetsAsmParsers AllTargetsDescs AllTargetsInfos
     )
     target_link_libraries(stag_lib PUBLIC ${STAG_LLVM_LIBS})

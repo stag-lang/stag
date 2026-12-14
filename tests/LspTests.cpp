@@ -367,4 +367,74 @@ STAG_TEST(lsp_live_diagnostics_hover_definition_completion_symbols_and_format) {
     STAG_CHECK(!srv.handleMessage(makeNotif("exit", LspJson::makeNull())));
 }
 
+STAG_TEST(lsp_lowlevel_mode_diagnostics_hover_and_completion) {
+    LspServer srv;
+    srv.setAllowUnsafeLowLevel(true);
+    std::vector<LspJson> sent;
+    srv.setSendCallback([&](const LspJson &m) { sent.push_back(m); });
+
+    STAG_CHECK(srv.handleMessage(makeReq(1, "initialize", LspJson::makeObject())));
+
+    const std::string uri = LspServer::pathToUri("/virtual/ll_lsp.stag");
+    const std::string src =
+        "func kernel(@noalias dst: *mut f32, @restrict src: *f32):\n"
+        "    v := simd_load[vec[4]f32](src)\n"
+        "    simd_store(dst, v)\n"
+        "\n"
+        "func main() -> i32:\n"
+        "    a := simd_splat[vec[4]i32](1i32)\n"
+        "    return simd_reduce_add(a)\n";
+
+    LspJson td = LspJson::makeObject();
+    td.set("uri", LspJson::makeString(uri));
+    td.set("languageId", LspJson::makeString("stag"));
+    td.set("version", LspJson::makeInt(1));
+    td.set("text", LspJson::makeString(src));
+    LspJson openP = LspJson::makeObject();
+    openP.set("textDocument", std::move(td));
+    sent.clear();
+    STAG_CHECK(srv.handleMessage(makeNotif("textDocument/didOpen", std::move(openP))));
+    STAG_REQUIRE(!sent.empty());
+    // Zero errors under allowUnsafeLowLevel=true!
+    STAG_CHECK(sent.back().get("params")->get("diagnostics")->arrVal.empty());
+
+    // Hover on `simd_load` and `@noalias`
+    sent.clear();
+    STAG_CHECK(srv.handleMessage(makeReq(2, "textDocument/hover", makeTextDocPos(uri, 1, 12))));
+    STAG_REQUIRE(!sent.empty());
+    const LspJson *hRes = sent.back().get("result");
+    STAG_REQUIRE(hRes != nullptr && hRes->get("contents") != nullptr);
+    STAG_CHECK(hRes->get("contents")->get("value")->asString().find("simd_load") != std::string::npos);
+
+    // Completions include low-level intrinsics & @noalias/@musttail
+    sent.clear();
+    STAG_CHECK(srv.handleMessage(makeReq(3, "textDocument/completion", makeTextDocPos(uri, 6, 4))));
+    STAG_CHECK(completionHasLabel(sent.back(), "simd_fma"));
+    STAG_CHECK(completionHasLabel(sent.back(), "atomic_cas"));
+    STAG_CHECK(completionHasLabel(sent.back(), "ct_select"));
+    STAG_CHECK(completionHasLabel(sent.back(), "dispatch"));
+
+    // Verify default (disabled) server emits E7001 on the same low-level source
+    LspServer gatedSrv;
+    std::vector<LspJson> gatedSent;
+    gatedSrv.setSendCallback([&](const LspJson &m) { gatedSent.push_back(m); });
+    STAG_CHECK(gatedSrv.handleMessage(makeReq(1, "initialize", LspJson::makeObject())));
+    LspJson td2 = LspJson::makeObject();
+    td2.set("uri", LspJson::makeString(uri));
+    td2.set("languageId", LspJson::makeString("stag"));
+    td2.set("version", LspJson::makeInt(1));
+    td2.set("text", LspJson::makeString(src));
+    LspJson openP2 = LspJson::makeObject();
+    openP2.set("textDocument", std::move(td2));
+    gatedSent.clear();
+    STAG_CHECK(gatedSrv.handleMessage(makeNotif("textDocument/didOpen", std::move(openP2))));
+    bool sawE7001 = false;
+    for (const auto &d : gatedSent.back().get("params")->get("diagnostics")->arrVal) {
+        if (const auto *code = d.get("code"); code && code->asString() == "E7001") {
+            sawE7001 = true;
+        }
+    }
+    STAG_CHECK(sawE7001);
+}
+
 } // namespace stag

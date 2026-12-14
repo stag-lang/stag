@@ -37,8 +37,10 @@ namespace stag {
 
 struct CodeGenOptions {
     bool debugInfo = false;
+    bool allowUnsafeLowLevel = false;
     bool runtimeChecks = true;
     bool testMode = false;
+    bool wholeProgramExecutable = false;
     hir::ParMode parMode = hir::ParMode::Off;
     int32_t parThreads = 0; // 0 = auto
 };
@@ -60,6 +62,17 @@ private:
         TypeId resultType = TypeRegistry::kUnit;
         size_t deferStackDepth = 0;
         std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>> breakIncomings;
+        llvm::Value *breakDstPtr = nullptr;
+        uint64_t breakDstAlign = 0;
+        bool hasBreakToDst = false;
+    };
+
+    struct DispatchTarget {
+        hir::DispatchId id = hir::kInvalidDispatchId;
+        llvm::GlobalVariable *tableGlobal = nullptr;
+        llvm::ArrayType *tableType = nullptr;
+        std::vector<llvm::BasicBlock *> armBlocks;
+        size_t deferStackDepth = 0;
     };
 
     struct CleanupAction {
@@ -83,7 +96,17 @@ private:
 
     [[nodiscard]] const TypeRegistry &types() const noexcept { return hirProgram_->types; }
     [[nodiscard]] llvm::Type *toLlvmType(TypeId type) const;
+    [[nodiscard]] bool isLargeAggregate(TypeId type) const;
+    [[nodiscard]] uint64_t typeAlignment(TypeId type) const;
+    [[nodiscard]] bool usesInternalSRet(TypeId retType) const;
+    [[nodiscard]] bool usesInternalIndirectParam(TypeId paramType) const;
+    [[nodiscard]] llvm::FunctionType *toInternalLlvmFnType(const std::vector<TypeId> &paramTypes,
+                                                           TypeId returnType) const;
     [[nodiscard]] llvm::FunctionType *toLlvmFnType(const hir::Function &fn) const;
+    void emitZeroInit(llvm::Value *dstPtr, TypeId type, uint64_t dstAlign = 0);
+    void emitCopyValue(llvm::Value *dstPtr, llvm::Value *srcPtr, TypeId type,
+                       uint64_t dstAlign = 0, uint64_t srcAlign = 0);
+    void emitExprInto(const hir::Expr &expr, llvm::Value *dstPtr, uint64_t dstAlign = 0);
     [[nodiscard]] llvm::AllocaInst *createEntryAlloca(llvm::Function *fn, llvm::Type *ty,
                                                       const std::string &name);
     [[nodiscard]] bool isTerminated() const noexcept;
@@ -109,7 +132,8 @@ private:
     llvm::Value *emitCAbiUnpackFromCoerced(const std::vector<llvm::Value *> &coercedVals,
                                            const CAbiArgInfo &argInfo);
     llvm::Value *emitCAbiCall(llvm::Value *calleePtr, const CAbiSignature &sig,
-                              const std::vector<llvm::Value *> &argVals, TypeId resultType);
+                              const std::vector<llvm::Value *> &argVals, TypeId resultType,
+                              llvm::Value *sretDstPtr = nullptr, uint64_t sretDstAlign = 0);
 
     void emitTrapIf(llvm::Value *cond, const char *label);
 
@@ -147,22 +171,34 @@ private:
                                     llvm::Value *rhs);
     llvm::Value *emitAssign(const hir::AssignExpr &a);
     llvm::Value *emitCast(const hir::CastExpr &c);
-    llvm::Value *emitCall(const hir::CallExpr &c, TypeId resultType);
-    llvm::Value *emitIndirectCall(const hir::IndirectCallExpr &ic, TypeId resultType);
-    llvm::Value *emitBlock(const hir::BlockExpr &b, Span blockSpan = Span{});
-    llvm::Value *emitIf(const hir::IfExpr &ifExpr, TypeId resultType);
-    llvm::Value *emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType);
-    llvm::Value *emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultType);
-    llvm::Value *emitLoop(const hir::LoopExpr &loopExpr, TypeId resultType);
+    llvm::Value *emitCall(const hir::CallExpr &c, TypeId resultType,
+                          llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
+    llvm::Value *emitIndirectCall(const hir::IndirectCallExpr &ic, TypeId resultType,
+                                  llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
+    llvm::Value *emitBlock(const hir::BlockExpr &b, Span blockSpan = Span{},
+                           llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
+    llvm::Value *emitIf(const hir::IfExpr &ifExpr, TypeId resultType,
+                        llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
+    llvm::Value *emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType,
+                          llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
+    llvm::Value *emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultType,
+                               llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
+    llvm::Value *emitLoop(const hir::LoopExpr &loopExpr, TypeId resultType,
+                          llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
     bool emitParallelLoop(const hir::LoopExpr &loopExpr);
     llvm::Function *getOrDeclareParForFn();
     llvm::Value *emitBreak(const hir::BreakExpr &brk);
     llvm::Value *emitContinue(const hir::ContinueExpr &cont);
     llvm::Value *emitReturn(const hir::ReturnExpr &ret);
+    llvm::Value *emitDispatch(const hir::DispatchExpr &disp, TypeId resultType,
+                              llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
+    llvm::Value *emitJump(const hir::JumpExpr &jmp);
+    llvm::Value *emitDispatchAddr(const hir::DispatchAddrExpr &da);
     llvm::Value *emitAsm(const hir::AsmExpr &asmExpr, TypeId resultType);
     llvm::Value *emitPtrOffset(const hir::PtrOffsetExpr &po);
     llvm::Value *emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resultType);
-    llvm::Value *emitZone(const hir::ZoneExpr &ze, TypeId resultType);
+    llvm::Value *emitZone(const hir::ZoneExpr &ze, TypeId resultType,
+                          llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
     llvm::Value *emitZoneOp(const hir::ZoneOpExpr &zo, TypeId resultType);
 
     llvm::Function *getOrEmitZoneAllocFn();
@@ -208,6 +244,7 @@ private:
 
     std::vector<llvm::GlobalVariable *> llvmExternGlobals_;
     std::vector<llvm::Function *> llvmFunctions_;
+    std::vector<bool> reachableFns_;
     std::vector<std::optional<CAbiSignature>> fnCAbiSigs_;
     llvm::Value *currentSRetPtr_ = nullptr;
     std::vector<llvm::Value *> localAllocas_;
@@ -217,6 +254,8 @@ private:
     llvm::Function *parForFn_ = nullptr;
     std::unordered_map<TypeId, llvm::Function *> dropGlueFns_;
     std::vector<LoopTarget> loopTargets_;
+    std::vector<DispatchTarget> dispatchTargets_;
+    uint32_t nextDispatchTableId_ = 0;
     std::vector<DeferScope> deferStack_;
 };
 

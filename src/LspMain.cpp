@@ -19,21 +19,27 @@
 #include <iostream>
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.1.0"
+#define STAG_VERSION_STRING "0.1.2"
 #endif
 
 int main(int argc, char **argv) {
+    bool allowUnsafeLowLevel = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-v") == 0) {
             std::cout << "stag-lsp " << STAG_VERSION_STRING << "\n";
             return 0;
         }
+        if (std::strcmp(argv[i], "--allow-unsafe-lowlevel") == 0) {
+            allowUnsafeLowLevel = true;
+            continue;
+        }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::cout << "Usage: stag-lsp [--version | --help]\n"
+            std::cout << "Usage: stag-lsp [--allow-unsafe-lowlevel] [--version | --help]\n"
                       << "Stag Language Server Protocol (LSP 3.17) server over stdio.\n";
             return 0;
         }
     }
     stag::LspServer server;
+    server.setAllowUnsafeLowLevel(allowUnsafeLowLevel);
     return server.runStdio();
 }

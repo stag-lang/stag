@@ -52,6 +52,7 @@ enum class TypeKind : uint8_t {
     Str,
     Pointer,
     Array,
+    Vector,
     Slice,
     Record,
     Choice,
@@ -87,6 +88,11 @@ struct PointerTypeInfo {
 struct ArrayTypeInfo {
     TypeId element = 0;
     uint64_t length = 0;
+};
+
+struct VectorTypeInfo {
+    TypeId element = 0;
+    uint32_t lanes = 0;
 };
 
 struct SliceTypeInfo {
@@ -162,6 +168,7 @@ struct TypeEntry {
     TypeKind kind = TypeKind::Error;
     PointerTypeInfo ptrInfo{};
     ArrayTypeInfo arrayInfo{};
+    VectorTypeInfo vecInfo{};
     SliceTypeInfo sliceInfo{};
     TupleTypeInfo tupleInfo{};
     FnPtrTypeInfo fnPtrInfo{};
@@ -192,6 +199,7 @@ public:
 
     TypeId getPointer(TypeId pointee, bool isMutable);
     TypeId getArray(TypeId element, uint64_t length);
+    TypeId getVector(TypeId element, uint32_t lanes);
     TypeId getSlice(TypeId element, bool isMutable);
     TypeId getTuple(std::vector<TypeId> elements);
     TypeId getFnPtr(std::vector<TypeId> params, TypeId returnType, bool isExtern, bool isVariadic,
@@ -238,6 +246,12 @@ public:
     }
     [[nodiscard]] bool isArray(TypeId id) const noexcept {
         return get(id).kind == TypeKind::Array;
+    }
+    [[nodiscard]] bool isVector(TypeId id) const noexcept {
+        return get(id).kind == TypeKind::Vector;
+    }
+    [[nodiscard]] bool isValidVectorElement(TypeId id) const noexcept {
+        return isConcreteInt(id) || isConcreteFloat(id) || isBool(id);
     }
     [[nodiscard]] bool isSlice(TypeId id) const noexcept {
         return get(id).kind == TypeKind::Slice;
@@ -288,6 +302,7 @@ private:
     std::unordered_map<uint64_t, TypeId> ptrCache_;
     std::unordered_map<uint64_t, TypeId> sliceCache_;
     std::unordered_map<uint64_t, TypeId> arrayCache_;
+    std::unordered_map<uint64_t, TypeId> vecCache_;
 };
 
 } // namespace stag

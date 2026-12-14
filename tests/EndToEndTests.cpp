@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #include "TestFramework.hpp"
+#include "stag/BuildCache.hpp"
 
 #include <llvm/Support/Program.h>
 
@@ -23,6 +24,13 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -35,13 +43,18 @@ struct RunOutput {
 
 RunOutput runProcess(const std::string &exePath, const std::vector<std::string> &args,
                      const fs::path &captureOutPath) {
+    static std::atomic<uint64_t> gCaptureSeq{0};
+    const uint64_t seq = gCaptureSeq.fetch_add(1, std::memory_order_relaxed);
+    const fs::path uniqueCapturePath =
+        fs::path(captureOutPath.string() + "." + std::to_string(seq));
+
     std::vector<llvm::StringRef> argv;
     argv.push_back(exePath);
     for (const auto &a : args) {
         argv.push_back(a);
     }
 
-    const std::string outStr = captureOutPath.string();
+    const std::string outStr = uniqueCapturePath.string();
     std::optional<llvm::StringRef> redirects[3] = {
         std::nullopt,
         llvm::StringRef(outStr),
@@ -52,18 +65,22 @@ RunOutput runProcess(const std::string &exePath, const std::vector<std::string> 
     RunOutput res;
     res.exitCode = llvm::sys::ExecuteAndWait(exePath, argv, std::nullopt, redirects, 0, 0, &errMsg);
 
-    std::ifstream ifs(captureOutPath, std::ios::binary);
-    if (ifs) {
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        std::string text = oss.str();
-        std::string normalized;
-        normalized.reserve(text.size());
-        for (char ch : text) {
-            if (ch != '\r') normalized.push_back(ch);
+    {
+        std::ifstream ifs(uniqueCapturePath, std::ios::binary);
+        if (ifs) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            std::string text = oss.str();
+            std::string normalized;
+            normalized.reserve(text.size());
+            for (char ch : text) {
+                if (ch != '\r') normalized.push_back(ch);
+            }
+            res.stdoutText = std::move(normalized);
         }
-        res.stdoutText = std::move(normalized);
     }
+    std::error_code rmEc;
+    fs::remove(uniqueCapturePath, rmEc);
     return res;
 }
 
@@ -4725,17 +4742,54 @@ STAG_TEST(e2e_standard_kit_stag_test_suites) {
     fs::create_directories(tmpDir, ec);
 
     const char *optFlags[] = {"-O0", "-O2"};
+    struct KitJob {
+        std::string name;
+        fs::path path;
+        const char *opt;
+    };
+    std::vector<KitJob> jobs;
+    jobs.reserve(suites.size() * 2);
     for (const auto &[name, path] : suites) {
         for (const char *opt : optFlags) {
-            const RunOutput out =
-                runProcess(STAGC_EXECUTABLE_PATH, {"--test", opt, "--no-color", path.string()},
-                           tmpDir / (name + "_" + std::string(opt + 1) + ".log"));
-            STAG_CHECK_MSG(out.exitCode == 0,
-                           "Standard Kit suite failed: " + name + " (" + opt + ")\n" + out.stdoutText);
-            STAG_CHECK_MSG(out.stdoutText.find("0 failed") != std::string::npos,
-                           "Standard Kit suite did not report 0 failed: " + name + " (" + opt + ")\n" +
-                               out.stdoutText);
+            jobs.push_back(KitJob{name, path, opt});
         }
+    }
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned kitWorkers = std::max(1U, std::min<unsigned>(hw > 1U ? hw : 1U, 4U));
+    std::atomic<size_t> nextJob{0};
+    std::mutex kitErrMutex;
+    std::vector<std::string> kitErrors;
+
+    auto runKitWorker = [&]() {
+        while (true) {
+            const size_t idx = nextJob.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= jobs.size()) break;
+            const KitJob &j = jobs[idx];
+            const RunOutput out = runProcess(
+                STAGC_EXECUTABLE_PATH, {"--test", j.opt, "--no-color", j.path.string()},
+                tmpDir / (j.name + "_" + std::string(j.opt + 1) + ".log"));
+            if (out.exitCode != 0) {
+                std::lock_guard<std::mutex> lock(kitErrMutex);
+                kitErrors.push_back("Standard Kit suite failed: " + j.name + " (" + j.opt +
+                                    ")\n" + out.stdoutText);
+            } else if (out.stdoutText.find("0 failed") == std::string::npos) {
+                std::lock_guard<std::mutex> lock(kitErrMutex);
+                kitErrors.push_back("Standard Kit suite did not report 0 failed: " + j.name +
+                                    " (" + j.opt + ")\n" + out.stdoutText);
+            }
+        }
+    };
+    std::vector<std::thread> kitThreads;
+    kitThreads.reserve(kitWorkers);
+    for (unsigned t = 0; t < kitWorkers; ++t) {
+        kitThreads.emplace_back(runKitWorker);
+    }
+    for (auto &th : kitThreads) {
+        th.join();
+    }
+    for (const auto &err : kitErrors) {
+        STAG_CHECK_MSG(false, err);
     }
 
     fs::remove_all(tmpDir, ec);
@@ -5274,6 +5328,892 @@ func main() -> i32:
     fs::remove_all(tmpDir, ec);
 }
 
+STAG_TEST(e2e_large_aggregates_sret_fnptr_choice_drop) {
+    const std::string src = R"STAG(
+static var BIG_DROPS: i64 = 0
+
+record BigBuf:
+    tag: i64
+    data: [2048]i64
+
+record BigOwned:
+    id: i64
+    slab: [512]i64
+
+attach BigOwned : Drop:
+    func drop(mut self):
+        BIG_DROPS += self.id
+
+choice BigChoice:
+    Empty
+    Full(BigBuf)
+
+func make_buf(t: i64, fill: i64) -> BigBuf:
+    var arr: [2048]i64 = [0; 2048]
+    arr[0] = t
+    arr[2047] = fill
+    BigBuf { tag: t, data: arr }
+
+func sum_with_alias(copy_val: BigBuf, mut_ref: *mut BigBuf) -> i64:
+    mut_ref.tag = 999
+    mut_ref.data[2047] = 888
+    copy_val.tag + copy_val.data[2047]
+
+func transform_buf(b: BigBuf) -> BigBuf:
+    var out = b
+    out.tag += 5
+    out.data[0] += 10
+    out
+
+func choose_buf(flag: bool) -> BigBuf:
+    if flag:
+        make_buf(10, 20)
+    else:
+        make_buf(1, 2)
+
+func main() -> i32:
+    var b = choose_buf(true)
+    if b.tag != 10 || b.data[2047] != 20 || b.data[1000] != 0:
+        return 1i32
+
+    // Pass by value AND mutable pointer to the same variable: copy_val must observe pre-mutation values.
+    alias_sum := sum_with_alias(b, &mut b)
+    if alias_sum != 30 || b.tag != 999 || b.data[2047] != 888:
+        return 2i32
+
+    // Self-assignment must be overlap-safe.
+    b = b
+    if b.tag != 999 || b.data[2047] != 888:
+        return 3i32
+
+    // Function pointer taking & returning large aggregate.
+    fp: func(BigBuf) -> BigBuf := transform_buf
+    b2 := fp(b)
+    if b2.tag != 1004 || b2.data[0] != 20:
+        return 4i32
+
+    // Choice holding large aggregate payload.
+    ch := BigChoice.Full(make_buf(7, 13))
+    ch_sum := match ch:
+        case BigChoice.Empty: 0i64
+        case BigChoice.Full(inner): inner.tag + inner.data[2047]
+    if ch_sum != 20:
+        return 5i32
+
+    // Drop on large aggregate.
+    do:
+        _o1 := BigOwned { id: 11, slab: [0; 512] }
+        _o2 := BigOwned { id: 22, slab: [0; 512] }
+    if BIG_DROPS != 33:
+        return 6i32
+
+    0i32
+)STAG";
+
+    STAG_CHECK(compileAndRun("large_agg_o0", src, "-O0", 0));
+    STAG_CHECK(compileAndRun("large_agg_o3", src, "-O3", 0));
+    STAG_CHECK(compileAndRun("large_agg_dbg", src, "--debug", 0));
+}
+
+STAG_TEST(e2e_incremental_cache_and_debug_split) {
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_inc_cache_dbg";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    const fs::path helperPath = tmpDir / "helper.stag";
+    const fs::path mainPath = tmpDir / "main.stag";
+    const fs::path cacheDir = tmpDir / "cache";
+
+    auto writeHelper = [&](int val) {
+        std::ofstream ofs(helperPath, std::ios::binary | std::ios::trunc);
+        ofs << "pub func base_val() -> i32 = " << val << "i32\n";
+        // Emit >20 functions so `--debug` exercises SplitModule parallel codegen & partition caching.
+        for (int k = 0; k < 24; ++k) {
+            ofs << "pub func helper_fn_" << k << "(x: i32) -> i32 = x + " << k << "i32\n";
+        }
+    };
+
+    writeHelper(10);
+    {
+        std::ofstream ofs(mainPath, std::ios::binary | std::ios::trunc);
+        ofs << "use helper\n"
+               "func main() -> i32:\n"
+               "    var s: i32 = helper.base_val()\n"
+               "    s = helper.helper_fn_0(s)\n"
+               "    s = helper.helper_fn_5(s)\n"
+               "    s = helper.helper_fn_10(s)\n"
+               "    s\n";
+    }
+
+#ifdef _WIN32
+    const fs::path o2ColdExe = tmpDir / "app_o2_cold.exe";
+    const fs::path o2WarmExe = tmpDir / "app_o2_warm.exe";
+    const fs::path dbgColdExe = tmpDir / "app_dbg_cold.exe";
+    const fs::path dbgWarmExe = tmpDir / "app_dbg_warm.exe";
+#else
+    const fs::path o2ColdExe = tmpDir / "app_o2_cold";
+    const fs::path o2WarmExe = tmpDir / "app_o2_warm";
+    const fs::path dbgColdExe = tmpDir / "app_dbg_cold";
+    const fs::path dbgWarmExe = tmpDir / "app_dbg_warm";
+#endif
+
+    // 1. Cold -O2 build
+    const RunOutput c1 = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {"-O2", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+         "-I", tmpDir.string(), mainPath.string(), "-o", o2ColdExe.string()},
+        tmpDir / "c1.log");
+    STAG_CHECK_EQ(c1.exitCode, 0);
+    const RunOutput r1 = runProcess(o2ColdExe.string(), {}, tmpDir / "r1.log");
+    STAG_CHECK_EQ(r1.exitCode, 25);
+
+    // 2. Warm -O2 build (cache hit + deterministic output)
+    const RunOutput c2 = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {"-O2", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+         "-I", tmpDir.string(), mainPath.string(), "-o", o2WarmExe.string()},
+        tmpDir / "c2.log");
+    STAG_CHECK_EQ(c2.exitCode, 0);
+    STAG_CHECK(c2.stdoutText.find("cache=hit") != std::string::npos);
+    const auto h1 = stag::Sha256::hashFile(o2ColdExe);
+    const auto h2 = stag::Sha256::hashFile(o2WarmExe);
+    STAG_REQUIRE(h1.has_value() && h2.has_value());
+    STAG_CHECK_EQ(*h1, *h2);
+
+    // 3. Cold --debug split-module build
+    const RunOutput d1 = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {"--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+         "-I", tmpDir.string(), mainPath.string(), "-o", dbgColdExe.string()},
+        tmpDir / "d1.log");
+    STAG_CHECK_EQ(d1.exitCode, 0);
+    STAG_CHECK(d1.stdoutText.find("partitions:") != std::string::npos);
+    const RunOutput dr1 = runProcess(dbgColdExe.string(), {}, tmpDir / "dr1.log");
+    STAG_CHECK_EQ(dr1.exitCode, 25);
+
+    // 4. Warm --debug build (full cache hit + deterministic output)
+    const RunOutput d2 = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {"--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+         "-I", tmpDir.string(), mainPath.string(), "-o", dbgWarmExe.string()},
+        tmpDir / "d2.log");
+    STAG_CHECK_EQ(d2.exitCode, 0);
+    STAG_CHECK(d2.stdoutText.find("cache=hit") != std::string::npos);
+    const auto dh1 = stag::Sha256::hashFile(dbgColdExe);
+    const auto dh2 = stag::Sha256::hashFile(dbgWarmExe);
+    STAG_REQUIRE(dh1.has_value() && dh2.has_value());
+    STAG_CHECK_EQ(*dh1, *dh2);
+
+    // 5. Edit imported module -> cache MUST invalidate and produce updated result (40 + 15 = 55)
+    writeHelper(40);
+    const RunOutput d3 = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {"--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+         "-I", tmpDir.string(), mainPath.string(), "-o", dbgWarmExe.string()},
+        tmpDir / "d3.log");
+    STAG_CHECK_EQ(d3.exitCode, 0);
+    STAG_CHECK(d3.stdoutText.find("cache=hit") == std::string::npos);
+    const RunOutput dr3 = runProcess(dbgWarmExe.string(), {}, tmpDir / "dr3.log");
+    STAG_CHECK_EQ(dr3.exitCode, 55);
+
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_lowlevel_computed_goto_threaded_vm_and_drop) {
+    const std::string src = R"STAG(
+record DropCount:
+    counter: *mut i64
+
+attach DropCount : Drop:
+    func drop(mut self):
+        *self.counter = *self.counter + 1
+
+// 1. Indexed computed-goto bytecode VM with arm-local Drop & defer unwinding on every jump.
+func run_indexed_vm(prog: []i64, args: []i64, drop_ctr: *mut i64, defer_ctr: *mut i64) -> i64:
+    var pc: i64 = 0
+    var acc: i64 = 0
+    var reg: i64 = 0
+    // opcodes: 0=halt, 1=add_arg, 2=mul_arg, 3=sub_arg, 4=save_reg, 5=add_reg, 6=loop_dec_jnz
+    dispatch prog[pc] in [@halt, @add_arg, @mul_arg, @sub_arg, @save_reg, @add_reg, @jnz]:
+        @halt:
+            break acc
+        @add_arg:
+            _d := DropCount { counter: drop_ctr }
+            defer: *defer_ctr = *defer_ctr + 1
+            acc += args[pc]
+            pc += 1
+            jump prog[pc]
+        @mul_arg:
+            _d := DropCount { counter: drop_ctr }
+            acc *= args[pc]
+            pc += 1
+            jump prog[pc]
+        @sub_arg:
+            acc -= args[pc]
+            pc += 1
+            jump prog[pc]
+        @save_reg:
+            reg = args[pc]
+            pc += 1
+            jump prog[pc]
+        @add_reg:
+            acc += reg
+            pc += 1
+            jump prog[pc]
+        @jnz:
+            reg -= 1
+            if reg > 0:
+                pc = args[pc]
+                jump prog[pc]
+            pc += 1
+            jump prog[pc]
+
+// 2. Direct-threaded computed-goto VM using dispatch_addr(@arm) & jump_addr(ptr).
+func run_direct_threaded_vm(steps: i64) -> i64:
+    var n: i64 = steps
+    var acc: i64 = 1
+    var add_addr: *u8 = null as *u8
+    var dbl_addr: *u8 = null as *u8
+    var done_addr: *u8 = null as *u8
+    dispatch 0 in [@init, @add_one, @double, @done]:
+        @init:
+            add_addr = dispatch_addr(@add_one)
+            dbl_addr = dispatch_addr(@double)
+            done_addr = dispatch_addr(@done)
+            jump_addr(add_addr)
+        @add_one:
+            acc += 1
+            n -= 1
+            if n <= 0:
+                jump_addr(done_addr)
+            jump_addr(dbl_addr)
+        @double:
+            acc *= 2
+            n -= 1
+            if n <= 0:
+                jump_addr(done_addr)
+            jump_addr(add_addr)
+        @done:
+            break acc
+
+func main() -> i32:
+    // Program:
+    // pc 0: add_arg 3  (acc=3)
+    // pc 1: mul_arg 4  (acc=12)
+    // pc 2: save_reg 5 (reg=5)
+    // pc 3: add_reg    (acc += reg: 5+4+3+2+1 = 15 -> acc=27)
+    // pc 4: jnz -> 3
+    // pc 5: sub_arg 7  (acc=20)
+    // pc 6: halt
+    prog: [7]i64 := [1, 2, 4, 5, 6, 3, 0]
+    args: [7]i64 := [3, 4, 5, 0, 3, 7, 0]
+    var drops: i64 = 0
+    var defers: i64 = 0
+    v1 := run_indexed_vm(prog[..], args[..], &mut drops, &mut defers)
+    if v1 != 27 - 7:
+        return 1i32
+    // @add_arg ran once (1 drop, 1 defer), @mul_arg ran once (1 drop).
+    if drops != 2 || defers != 1:
+        return 2i32
+
+    // Direct-threaded: start acc=1, steps=6 -> +1 (2), *2 (4), +1 (5), *2 (10), +1 (11), *2 (22)
+    v2 := run_direct_threaded_vm(6)
+    if v2 != 22:
+        return 3i32
+    0i32
+)STAG";
+
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_ll_vm";
+    std::error_code ec;
+    fs::create_directories(tmpDir, ec);
+    const fs::path srcPath = tmpDir / "vm.stag";
+    {
+        std::ofstream ofs(srcPath, std::ios::binary);
+        ofs << src;
+    }
+
+    // Verify CLI gate rejects without --allow-unsafe-lowlevel.
+    {
+        const RunOutput gate = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {srcPath.string(), "-O0", "--no-color", "-o", (tmpDir / "gate.exe").string()},
+            tmpDir / "gate.log");
+        STAG_CHECK(gate.exitCode != 0);
+        STAG_CHECK(gate.stdoutText.find("E7001") != std::string::npos);
+    }
+
+    for (const std::string &mode : {"-O0", "-O2", "-O3", "--debug"}) {
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / ("vm_" + mode + ".exe");
+#else
+        const fs::path exePath = tmpDir / ("vm_" + mode);
+#endif
+        const RunOutput comp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {srcPath.string(), mode, "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+            tmpDir / ("c_" + mode + ".log"));
+        if (comp.exitCode != 0) {
+            std::cerr << "VM compile failed (" << mode << "):\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / ("r_" + mode + ".log"));
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_lowlevel_simd_vectors_and_bit_manipulation) {
+    const std::string src = R"STAG(
+func main() -> i32:
+    // 1. vec[4]f32 arithmetic, FMA, lane mutation, sqrt/floor/ceil/abs/min/max, reductions, bitcast
+    var a: vec[4]f32 = simd_from_array([1.0f32, 4.0f32, 9.0f32, 16.0f32])
+    b := simd_splat[vec[4]f32](2.0f32)
+    c := simd_fma(a, b, simd_splat[vec[4]f32](1.0f32)) // [3, 9, 19, 33]
+    if simd_reduce_add(c) != 64.0f32:
+        return 1i32
+    sq := simd_sqrt(a) // [1, 2, 3, 4]
+    if simd_reduce_mul(sq) != 24.0f32:
+        return 2i32
+    neg_sq := -sq
+    if simd_reduce_add(simd_abs(neg_sq)) != 10.0f32:
+        return 3i32
+    a[2] = 25.0f32
+    a[0] += 3.0f32
+    if a[0] != 4.0f32 || a[2] != 25.0f32:
+        return 4i32
+
+    // Floor / ceil / min / max
+    fr := simd_from_array([1.25f32, 2.75f32, -1.25f32, 3.0f32])
+    fl := simd_floor(fr) // [1, 2, -2, 3] -> sum = 4
+    ce := simd_ceil(fr)  // [2, 3, -1, 3] -> sum = 7
+    if simd_reduce_add(fl) != 4.0f32 || simd_reduce_add(ce) != 7.0f32:
+        return 5i32
+    if simd_reduce_min(fl) != -2.0f32 || simd_reduce_max(ce) != 3.0f32:
+        return 6i32
+
+    // 2. Integer vectors: bitwise, shifts, saturating add/sub, comparisons, select, bitmask, any/all
+    vi := simd_from_array([10i32, 20i32, 30i32, 40i32])
+    vj := simd_from_array([25i32, 15i32, 30i32, 5i32])
+    gt_mask := simd_gt(vi, vj) // [false, true, false, true] -> bitmask = 0b1010 = 10
+    if simd_bitmask(gt_mask) != 10u64:
+        return 7i32
+    if !simd_any(gt_mask) || simd_all(gt_mask):
+        return 8i32
+    sel := simd_select(gt_mask, vi, vj) // [25, 20, 30, 40] -> sum = 115
+    if simd_reduce_add(sel) != 115i32:
+        return 9i32
+    shl_v := vi << simd_splat[vec[4]i32](1i32) // [20, 40, 60, 80]
+    if simd_reduce_add(shl_v) != 200i32:
+        return 10i32
+    inv_mask := !gt_mask // [true, false, true, false] -> bitmask = 0b0101 = 5
+    if simd_bitmask(inv_mask) != 5u64:
+        return 11i32
+
+    // Saturating unsigned u8 arithmetic (clamps at 255 and 0)
+    bu0 := simd_splat[vec[16]u8](200u8)
+    bu1 := simd_splat[vec[16]u8](100u8)
+    sat_add := simd_add_sat(bu0, bu1)
+    sat_sub := simd_sub_sat(bu1, bu0)
+    if sat_add[0] != 255u8 || sat_add[15] != 255u8 || sat_sub[0] != 0u8 || sat_sub[15] != 0u8:
+        return 12i32
+
+    // 3. Shuffle, bitcast, load/store (aligned + unaligned + nontemporal), to_array
+    rev := simd_shuffle(vi, vj, [3, 2, 7, 4]) // [40, 30, 5, 25]
+    rev_arr := simd_to_array(rev)
+    if rev_arr[0] != 40i32 || rev_arr[1] != 30i32 || rev_arr[2] != 5i32 || rev_arr[3] != 25i32:
+        return 13i32
+
+    // Flip sign bits of vec[4]f32 via simd_bitcast -> vec[4]u32 XOR 0x80000000
+    fpos := simd_from_array([1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    ubits := simd_bitcast[vec[4]u32](fpos) ^ simd_splat[vec[4]u32](2147483648u32)
+    fneg := simd_bitcast[vec[4]f32](ubits)
+    if simd_reduce_add(fneg) != -10.0f32:
+        return 14i32
+
+    var mem_buf: [8]i32 = [0i32; 8]
+    simd_store(&mut mem_buf[0], vi)
+    simd_store_unaligned(&mut mem_buf[1], vj)
+    loaded := simd_load_unaligned[vec[4]i32](&mem_buf[1])
+    if simd_reduce_add(loaded) != 75i32:
+        return 15i32
+
+    // 4. Masked gather & scatter
+    var table: [8]i32 = [100i32, 200i32, 300i32, 400i32, 500i32, 600i32, 700i32, 800i32]
+    g_idx := simd_from_array([7i32, 2i32, 5i32, 0i32])
+    g_mask := simd_from_array([true, false, true, true])
+    g_pass := simd_splat[vec[4]i32](-1i32)
+    gathered := simd_gather(&table[0], g_idx, g_mask, g_pass) // [800, -1, 600, 100]
+    if gathered[0] != 800i32 || gathered[1] != -1i32 || gathered[2] != 600i32 || gathered[3] != 100i32:
+        return 16i32
+    s_vals := simd_from_array([11i32, 22i32, 33i32, 44i32])
+    simd_scatter(&mut table[0], g_idx, g_mask, s_vals)
+    // table[7]=11, table[2] unchanged=300, table[5]=33, table[0]=44
+    if table[7] != 11i32 || table[2] != 300i32 || table[5] != 33i32 || table[0] != 44i32:
+        return 17i32
+
+    // 5. Hardware bit-manipulation intrinsics & exact bit_cast
+    if bit_clz(0u64) != 64u64 || bit_ctz(0u64) != 64u64:
+        return 18i32
+    if bit_clz(1u64 << 63u64) != 0u64 || bit_ctz(1u64 << 40u64) != 40u64:
+        return 19i32
+    if bit_popcnt(0xF0F0_55AAu32) != 16u32:
+        return 20i32
+    if bit_bswap(0x1234_5678u32) != 0x7856_3412u32:
+        return 21i32
+    if bit_reverse(0x8000_0001u32) != 0x8000_0001u32 || bit_reverse(0x0000_000Fu32) != 0xF000_0000u32:
+        return 22i32
+    if bit_rotl(0x8000_0001u32, 1u32) != 0x0000_0003u32:
+        return 23i32
+    if bit_rotr(0x0000_0003u32, 1u32) != 0x8000_0001u32:
+        return 24i32
+    // PDEP / PEXT identities: pdep(0b1011, 0b1010_0101) = 0b1000_0101 (0x85), pext(0x85, 0xA5) = 0b1011 (11)
+    pd := bit_pdep(11u64, 0xA5u64)
+    pe := bit_pext(pd, 0xA5u64)
+    if pd != 0x85u64 || pe != 11u64:
+        return 25i32
+    if bit_pdep(0xFFFF_FFFFu32, 0u32) != 0u32 || bit_pext(0xFFFF_FFFFu32, 0u32) != 0u32:
+        return 26i32
+    // IEEE-754 -2.0f32 == 0xC0000000
+    if bit_cast[u32](-2.0f32) != 0xC000_0000u32:
+        return 27i32
+    if bit_cast[f32](0x3F80_0000u32) != 1.0f32:
+        return 28i32
+    0i32
+)STAG";
+
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_ll_simd";
+    std::error_code ec;
+    fs::create_directories(tmpDir, ec);
+    const fs::path srcPath = tmpDir / "simd.stag";
+    {
+        std::ofstream ofs(srcPath, std::ios::binary);
+        ofs << src;
+    }
+
+    for (const std::string &mode : {"-O0", "-O2", "-O3", "--debug"}) {
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / ("simd_" + mode + ".exe");
+#else
+        const fs::path exePath = tmpDir / ("simd_" + mode);
+#endif
+        const RunOutput comp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {srcPath.string(), mode, "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+            tmpDir / ("c_" + mode + ".log"));
+        if (comp.exitCode != 0) {
+            std::cerr << "SIMD compile failed (" << mode << "):\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / ("r_" + mode + ".log"));
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_lowlevel_memory_hints_noalias_musttail_atomics_and_asm) {
+    const std::string src = R"STAG(
+func saxpy_noalias(@noalias dst: *mut f64, @noalias src: *f64, a: f64, n: i64):
+    assume(n >= 0)
+    assume_range(n, 0, 1024)
+    for i in 0..n:
+        prefetch_read(ptr_offset(src, i), 3)
+        prefetch_write(ptr_offset(dst, i), 3)
+        d := ptr_offset(dst, i)
+        s := ptr_offset(src, i)
+        *d = *d + a * (*s)
+
+// 250,000 mutual @musttail calls (would stack-overflow 1MB Windows stack at -O0 without musttail!)
+func ping(n: i64, acc: i64) -> i64:
+    if unlikely(n <= 0):
+        return acc
+    @musttail return pong(n - 1, acc + 1)
+
+func pong(n: i64, acc: i64) -> i64:
+    if unlikely(n <= 0):
+        return acc
+    @musttail return ping(n - 1, acc + 2)
+
+func main() -> i32:
+    // 1. Unaligned u64 / u32 reads & writes at odd byte offsets (1, 3, 5)
+    var raw: [32]u8 = [0u8; 32]
+    p_odd1 := ptr_offset(&mut raw[0], 1) as *mut u64
+    ptr_write_unaligned(p_odd1, 0x0123_4567_89AB_CDEFu64)
+    if ptr_read_unaligned(p_odd1) != 0x0123_4567_89AB_CDEFu64:
+        return 1i32
+    p_odd3 := ptr_offset(&mut raw[0], 11) as *mut u32
+    ptr_write_unaligned(p_odd3, 0xDEAD_BEEFu32)
+    if ptr_read_unaligned(p_odd3) != 0xDEAD_BEEFu32:
+        return 2i32
+
+    // 2. Volatile, non-temporal, and mem_zero_secure
+    var vol_slot: i64 = 10
+    ptr_write_volatile(&mut vol_slot, 77)
+    if ptr_read_volatile(&vol_slot) != 77:
+        return 3i32
+    var nt_slot: i64 = 0
+    ptr_write_nontemporal(&mut nt_slot, 999)
+    if ptr_read_nontemporal(&nt_slot) != 999:
+        return 4i32
+    var secret: [16]u8 = [0xAAu8; 16]
+    mem_zero_secure(&mut secret[0], 16)
+    for i in 0..16:
+        if ptr_read_volatile(&secret[i]) != 0u8:
+            return 5i32
+
+    // 3. Hardware hints, barriers, select_branchless, ct_select, black_box
+    memory_fence()
+    compiler_fence()
+    cpu_pause()
+    b_t := black_box(true)
+    b_f := black_box(false)
+    if select_branchless(b_t, 111, 222) != 111 || select_branchless(b_f, 111, 222) != 222:
+        return 6i32
+    if ct_select(b_t, 0x1234_5678u64, 0x9ABC_DEF0u64) != 0x1234_5678u64:
+        return 7i32
+    if ct_select(b_f, 0x1234_5678u64, 0x9ABC_DEF0u64) != 0x9ABC_DEF0u64:
+        return 8i32
+    if !likely(b_t) || unlikely(b_f):
+        return 9i32
+
+    // 4. @noalias kernel
+    var dst_arr: [4]f64 = [1.0, 2.0, 3.0, 4.0]
+    src_arr: [4]f64 := [10.0, 20.0, 30.0, 40.0]
+    saxpy_noalias(&mut dst_arr[0], &src_arr[0], 2.0, 4)
+    if dst_arr[0] != 21.0 || dst_arr[3] != 84.0:
+        return 10i32
+
+    // 5. @musttail 250,000 mutual tail calls: 125,000*(1) + 125,000*(2) = 375,000
+    t_res := ping(250000, 0)
+    if t_res != 375000:
+        return 11i32
+
+    // 6. Lock-free hardware atomics
+    var atom: i64 = 100
+    if atomic_load(&atom) != 100 || atomic_load_acquire(&atom) != 100 || atomic_load_relaxed(&atom) != 100:
+        return 12i32
+    atomic_store_release(&mut atom, 200)
+    if atomic_fetch_add(&mut atom, 50) != 200 || atomic_load(&atom) != 250:
+        return 13i32
+    if atomic_fetch_sub(&mut atom, 10) != 250 || atomic_load(&atom) != 240:
+        return 14i32
+    if atomic_fetch_or(&mut atom, 15) != 240 || atomic_load(&atom) != 255:
+        return 15i32
+    if atomic_fetch_and(&mut atom, 0x0F) != 255 || atomic_load(&atom) != 15:
+        return 16i32
+    if atomic_fetch_xor(&mut atom, 0x05) != 15 || atomic_load(&atom) != 10:
+        return 17i32
+    if atomic_xchg(&mut atom, 42) != 10 || atomic_load(&atom) != 42:
+        return 18i32
+    (p1, ok1) := atomic_cas(&mut atom, 99, 100)
+    if p1 != 42 || ok1:
+        return 19i32
+    (p2, ok2) := atomic_cas(&mut atom, 42, 777)
+    if p2 != 42 || !ok2 || atomic_load_relaxed(&atom) != 777:
+        return 20i32
+    atomic_store(&mut atom, 1)
+    atomic_store_relaxed(&mut atom, 2)
+    if atomic_load(&atom) != 2:
+        return 21i32
+
+    // 7. Multi-output + inout + named-operand + pure inline asm
+)STAG"
+#if defined(__x86_64__) || defined(_M_X64)
+        R"STAG(
+    // 7a. inout + named operands: acc = acc + delta
+    acc_in: u64 := black_box(100u64)
+    delta: u64 := black_box(23u64)
+    acc_out := asm intel pure { "add {acc}, {inc}" } inout(acc: "+r"(acc_in)) in(inc: "r"(delta)) clobber("cc")
+    if acc_out != 123u64:
+        return 22i32
+
+    // 7b. Multi-output 64x64 -> 128-bit unsigned mul returning (lo, hi) tuple:
+    // (1 << 40) * (1 << 32) = 1 << 72 -> lo = 0, hi = 256
+    m_a: u64 := black_box(1u64 << 40u64)
+    m_b: u64 := black_box(1u64 << 32u64)
+    (lo, hi) := asm intel pure { "mul {rhs}" } out(lo: "={rax}": u64, hi: "={rdx}": u64) in("{rax}"(m_a), rhs: "r"(m_b)) clobber("cc")
+    if lo != 0u64 || hi != 256u64:
+        return 23i32
+)STAG"
+#endif
+        R"STAG(
+    0i32
+)STAG";
+
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_ll_sys";
+    std::error_code ec;
+    fs::create_directories(tmpDir, ec);
+    const fs::path srcPath = tmpDir / "sys.stag";
+    {
+        std::ofstream ofs(srcPath, std::ios::binary);
+        ofs << src;
+    }
+
+    for (const std::string &mode : {"-O0", "-O2", "-O3", "--debug"}) {
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / ("sys_" + mode + ".exe");
+#else
+        const fs::path exePath = tmpDir / ("sys_" + mode);
+#endif
+        const RunOutput comp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {srcPath.string(), mode, "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+            tmpDir / ("c_" + mode + ".log"));
+        if (comp.exitCode != 0) {
+            std::cerr << "Sys compile failed (" << mode << "):\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / ("r_" + mode + ".log"));
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_lowlevel_heavy_adversarial_stress) {
+    const std::string src =
+        R"STAG(
+record BigRet:
+    data: [16]i64
+
+static var g_drop_count: i64 = 0
+
+record DropProbe:
+    tag: i64
+
+attach DropProbe : Drop:
+    func drop(mut self):
+        g_drop_count += self.tag
+
+// 1. @musttail returning a 128-byte large aggregate via sret across 10,000 frames
+@noinline
+func tail_sret_sum(n: i64, acc: i64) -> BigRet:
+    if n <= 0:
+        return BigRet { data: [acc; 16] }
+    @musttail return tail_sret_sum(n - 1, acc + n)
+
+// 2. @musttail via indirect function pointer across 120,000 mutual calls
+@noinline
+func ind_a(n: i64, acc: i64) -> i64:
+    if n <= 0:
+        return acc
+    next_fn: func(i64, i64) -> i64 := ind_b
+    @musttail return next_fn(n - 1, acc + 3)
+
+@noinline
+func ind_b(n: i64, acc: i64) -> i64:
+    if n <= 0:
+        return acc
+    next_fn: func(i64, i64) -> i64 := ind_a
+    @musttail return next_fn(n - 1, acc + 5)
+
+// 3. Nested dispatch + Drop cleanup inside zone on jump + large-aggregate break value
+@noinline
+func nested_dispatch_drop() -> BigRet:
+    var total: i64 = 0
+    return dispatch 0 in [@step0, @step1, @done]:
+        @step0:
+            zone z:
+                _ := z.new(DropProbe { tag: 10 })
+                inner := dispatch 1 in [@in0, @in1]:
+                    @in0:
+                        break 77
+                    @in1:
+                        jump 0
+                total += inner
+                jump 1
+        @step1:
+            p := DropProbe { tag: 20 }
+            total += p.tag
+            jump_addr(dispatch_addr(@done))
+        @done:
+            break BigRet { data: [total; 16] }
+
+func main() -> i32:
+    // Verify sret @musttail: sum(1..10000) = 50005000
+    big := tail_sret_sum(10000, 0)
+    if big.data[0] != 50005000 || big.data[15] != 50005000:
+        return 1i32
+
+    // Verify indirect @musttail: 60000*3 + 60000*5 = 480000
+    if ind_a(120000, 0) != 480000:
+        return 2i32
+
+    // Verify nested dispatch + zone Drop unwinding + large-aggregate break
+    dres := nested_dispatch_drop()
+    if dres.data[0] != 97 || dres.data[15] != 97 || g_drop_count != 30:
+        return 3i32
+
+    // Verify 64-lane vec[64]u8 + simd_from_array/simd_to_array + 64-bit simd_bitmask!
+    var b64_arr: [64]u8 = [0u8; 64]
+    b64_arr[0] = 5u8
+    b64_arr[31] = 9u8
+    b64_arr[63] = 7u8
+    v64 := simd_from_array(b64_arr)
+    v64_zero := simd_splat[vec[64]u8](0u8)
+    m64 := simd_gt(v64, v64_zero)
+    bm64 := simd_bitmask(m64)
+    expected_bm: u64 := (1u64 << 0u64) | (1u64 << 31u64) | (1u64 << 63u64)
+    if bm64 != expected_bm:
+        return 4i32
+    back64 := simd_to_array(v64)
+    if back64[0] != 5u8 || back64[31] != 9u8 || back64[63] != 7u8:
+        return 5i32
+
+    // Verify cross-width simd_shuffle: 4->8 and 8->4
+    v4a := simd_from_array([10i32, 20i32, 30i32, 40i32])
+    v4b := simd_from_array([1i32, 2i32, 3i32, 4i32])
+    v8 := simd_shuffle(v4a, v4b, [0, 4, 1, 5, 2, 6, 3, 7])
+    if simd_reduce_add(v8) != 110i32:
+        return 6i32
+    v4c := simd_shuffle(v8, v8, [1, 3, 5, 7])
+    if simd_reduce_add(v4c) != 10i32:
+        return 7i32
+
+    // Verify signed & unsigned saturating arithmetic boundaries (i8 & u8)
+    si_max := simd_splat[vec[16]i8](127i8)
+    si_ten := simd_splat[vec[16]i8](10i8)
+    if simd_add_sat(si_max, si_ten)[0] != 127i8:
+        return 8i32
+    si_min := simd_splat[vec[16]i8](-128i8)
+    if simd_sub_sat(si_min, si_ten)[0] != -128i8:
+        return 9i32
+    su_max := simd_splat[vec[16]u8](255u8)
+    su_one := simd_splat[vec[16]u8](1u8)
+    if simd_add_sat(su_max, su_one)[0] != 255u8:
+        return 10i32
+    su_zero := simd_splat[vec[16]u8](0u8)
+    if simd_sub_sat(su_zero, su_one)[0] != 0u8:
+        return 11i32
+
+    // Verify bit intrinsics across narrow widths (u8, u16, u32) and vector vec[4]u32
+    if bit_rotl(0x81u8, 1u8) != 0x03u8 || bit_rotr(0x03u8, 1u8) != 0x81u8:
+        return 12i32
+    if bit_clz(0x0010u16) != 11u16 || bit_ctz(0x0010u16) != 4u16 || bit_popcnt(0xF00Fu16) != 8u16:
+        return 13i32
+    if bit_reverse(0xB4u8) != 0x2Du8:
+        return 14i32
+    vu4 := simd_from_array([0x80000001u32, 0x0000000Fu32, 0xF0000000u32, 0x00FF0000u32])
+    if simd_reduce_add(bit_popcnt(vu4)) != 18u32:
+        return 15i32
+
+    // Verify ct_select across i8, u32, bool, and pointers
+    var x1: i64 = 111
+    var x2: i64 = 222
+    if ct_select(black_box(true), -5i8, 9i8) != -5i8:
+        return 16i32
+    if ct_select(black_box(false), 100u32, 200u32) != 200u32:
+        return 17i32
+    if !ct_select(black_box(true), true, false):
+        return 18i32
+    psel := ct_select(black_box(false), &x1, &x2)
+    if *psel != 222:
+        return 19i32
+
+    // Verify lock-free atomics across u8, u16, u32, bool, and *u8 pointers
+    var a8: u8 = 10u8
+    if atomic_fetch_add(&mut a8, 5u8) != 10u8 || atomic_load(&a8) != 15u8:
+        return 20i32
+    var a16: u16 = 100u16
+    if atomic_xchg(&mut a16, 250u16) != 100u16 || atomic_load_acquire(&a16) != 250u16:
+        return 21i32
+    var ab: bool = false
+    (pb, okb) := atomic_cas(&mut ab, false, true)
+    if pb || !okb || !atomic_load_relaxed(&ab):
+        return 22i32
+    var dummy_a: u8 = 1u8
+    var dummy_b: u8 = 2u8
+    var ap: *u8 = &dummy_a
+    (pp, okp) := atomic_cas(&mut ap, &dummy_a, &dummy_b)
+    if !okp || *pp != 1u8 || *atomic_load(&ap) != 2u8:
+        return 23i32
+)STAG"
+#if defined(__x86_64__) || defined(_M_X64)
+        R"STAG(
+    // Verify 4-output (>16-byte) inline asm tuple via emitExprInto
+    v_in: u64 := black_box(0x123456789ABCDEF0u64)
+    (o0, o1, o2, o3) := asm intel pure {
+        "mov {a}, {v}"
+        "mov {b}, {v}"
+        "mov {c}, {v}"
+        "mov {d}, {v}"
+    } out(a: "=&r": u64, b: "=&r": u64, c: "=&r": u64, d: "=&r": u64) in(v: "r"(v_in))
+    if o0 != v_in || o1 != v_in || o2 != v_in || o3 != v_in:
+        return 24i32
+)STAG"
+#endif
+        R"STAG(
+    0i32
+)STAG";
+
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_ll_heavy";
+    std::error_code ec;
+    fs::create_directories(tmpDir, ec);
+    const fs::path srcPath = tmpDir / "heavy.stag";
+    {
+        std::ofstream ofs(srcPath, std::ios::binary);
+        ofs << src;
+    }
+
+    for (const std::string &mode : {"-O0", "-O2", "-O3", "--debug"}) {
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / ("heavy_" + mode + ".exe");
+#else
+        const fs::path exePath = tmpDir / ("heavy_" + mode);
+#endif
+        const RunOutput comp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {srcPath.string(), mode, "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+            tmpDir / ("c_" + mode + ".log"));
+        if (comp.exitCode != 0) {
+            std::cerr << "Heavy LL compile failed (" << mode << "):\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / ("r_" + mode + ".log"));
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_lowlevel_dispatch_bounds_trap) {
+    const std::string src = R"STAG(
+func main() -> i32:
+    idx := black_box(99)
+    return dispatch idx in [@a, @b]:
+        @a:
+            break 0i32
+        @b:
+            break 1i32
+)STAG";
+
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_ll_trap";
+    std::error_code ec;
+    fs::create_directories(tmpDir, ec);
+    const fs::path srcPath = tmpDir / "trap.stag";
+    {
+        std::ofstream ofs(srcPath, std::ios::binary);
+        ofs << src;
+    }
+#ifdef _WIN32
+    const fs::path exePath = tmpDir / "trap.exe";
+#else
+    const fs::path exePath = tmpDir / "trap";
+#endif
+    const RunOutput comp = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {srcPath.string(), "-O2", "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+        tmpDir / "compile.log");
+    STAG_REQUIRE(comp.exitCode == 0);
+    const RunOutput run = runProcess(exePath.string(), {}, tmpDir / "run.log");
+    // Out-of-bounds dispatch index must trap (non-zero exit code) when runtime checks are enabled.
+    STAG_CHECK(run.exitCode != 0);
+    fs::remove_all(tmpDir, ec);
+}
+
 int main() {
-    return stag::test::runAllTests();
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#endif
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned defaultJobs = (hw > 1U) ? std::min<unsigned>(hw, 6U) : 1U;
+    return stag::test::runAllTests(defaultJobs);
 }

@@ -156,7 +156,11 @@ private:
     ast::ExprPtr parseBreakExpr();
     ast::ExprPtr parseContinueExpr();
     ast::ExprPtr parseReturnExpr();
+    ast::ExprPtr parseDispatchExpr();
+    ast::ExprPtr parseJumpExpr(bool isAddr);
+    ast::ExprPtr parseDispatchAddrExpr();
     ast::ExprPtr parseAsmExpr();
+    [[nodiscard]] bool looksLikeDispatchExpr() const noexcept;
     ast::ExprPtr parseArrayLitOrRepeat();
     ast::ExprPtr parseFStringExpr(const Token &tok);
 
@@ -168,6 +172,7 @@ private:
     uint32_t depth_ = 0;
     uint32_t groupingDepth_ = 0;
     uint32_t braceBlockDepth_ = 0;
+    uint32_t dispatchDepth_ = 0;
     bool depthErrorReported_ = false;
     bool usesFString_ = false;
 };

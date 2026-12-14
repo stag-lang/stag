@@ -603,6 +603,13 @@ void runEffectAndCaptureInference(hir::Program &program) {
                     if (n.value) self(*n.value, self);
                 } else if constexpr (std::is_same_v<T, hir::ReturnExpr>) {
                     if (n.value) self(*n.value, self);
+                } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                    if (n.indexExpr) self(*n.indexExpr, self);
+                    for (const auto &arm : n.arms) {
+                        if (arm.body) self(*arm.body, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                    if (n.target) self(*n.target, self);
                 } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                     for (const auto &in : n.inputs) {
                         if (in) self(*in, self);
@@ -1023,12 +1030,27 @@ void runEffectAndCaptureInference(hir::Program &program) {
                                 markParamReturned(ro);
                             }
                             return {};
+                        } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                            if (n.indexExpr) (void)self(*n.indexExpr, self);
+                            for (const auto &arm : n.arms) {
+                                if (arm.body) (void)self(*arm.body, self);
+                            }
+                            sum.canTrap = true;
+                            return {};
+                        } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                            if (n.target) (void)self(*n.target, self);
+                            sum.canTrap = true;
+                            return {};
+                        } else if constexpr (std::is_same_v<T, hir::DispatchAddrExpr>) {
+                            return {};
                         } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                             for (const auto &in : n.inputs) {
                                 if (in) markParamCaptured(self(*in, self));
                             }
-                            addEffect(hir::MemoryEffectKind::GlobalEffect);
-                            sum.canTrap = true;
+                            if (n.hasSideEffects) {
+                                addEffect(hir::MemoryEffectKind::GlobalEffect);
+                                sum.canTrap = true;
+                            }
                             return {};
                         } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
                             if (n.offset) (void)self(*n.offset, self);
@@ -1046,14 +1068,27 @@ void runEffectAndCaptureInference(hir::Program &program) {
                                 sum.canTrap = true;
                                 return aOrigs.empty() ? std::set<uint32_t>{} : aOrigs[0];
                             case hir::IntrinsicKind::PtrRead:
+                            case hir::IntrinsicKind::PtrReadUnaligned:
+                            case hir::IntrinsicKind::PtrReadNonTemporal:
+                            case hir::IntrinsicKind::SimdLoad:
+                            case hir::IntrinsicKind::SimdLoadUnaligned:
+                            case hir::IntrinsicKind::SimdGather:
                                 if (!aOrigs.empty()) markParamRead(aOrigs[0]);
                                 return (typeContainsReference(program.types, e.type) &&
                                         !aOrigs.empty())
                                            ? aOrigs[0]
                                            : std::set<uint32_t>{};
                             case hir::IntrinsicKind::PtrWrite:
+                            case hir::IntrinsicKind::PtrWriteUnaligned:
+                            case hir::IntrinsicKind::PtrWriteNonTemporal:
+                            case hir::IntrinsicKind::SimdStore:
+                            case hir::IntrinsicKind::SimdStoreUnaligned:
+                            case hir::IntrinsicKind::SimdStoreNonTemporal:
                                 if (!aOrigs.empty()) markParamWrite(aOrigs[0]);
                                 if (aOrigs.size() >= 2) markParamCaptured(aOrigs[1]);
+                                return {};
+                            case hir::IntrinsicKind::SimdScatter:
+                                if (!aOrigs.empty()) markParamWrite(aOrigs[0]);
                                 return {};
                             case hir::IntrinsicKind::MemCopy:
                             case hir::IntrinsicKind::MemMove:
@@ -1063,12 +1098,85 @@ void runEffectAndCaptureInference(hir::Program &program) {
                             case hir::IntrinsicKind::MemSet:
                                 if (!aOrigs.empty()) markParamWrite(aOrigs[0]);
                                 return {};
+                            case hir::IntrinsicKind::PtrReadVolatile:
+                            case hir::IntrinsicKind::PtrWriteVolatile:
+                            case hir::IntrinsicKind::MemZeroSecure:
                             case hir::IntrinsicKind::DropInPlace:
                             case hir::IntrinsicKind::Forget:
                             case hir::IntrinsicKind::Trap:
+                            case hir::IntrinsicKind::UnreachableUnchecked:
+                            case hir::IntrinsicKind::CpuPause:
+                            case hir::IntrinsicKind::CompilerFence:
+                            case hir::IntrinsicKind::MemoryFence:
+                            case hir::IntrinsicKind::BlackBox:
+                            case hir::IntrinsicKind::AtomicLoadSeqCst:
+                            case hir::IntrinsicKind::AtomicLoadAcquire:
+                            case hir::IntrinsicKind::AtomicLoadRelaxed:
+                            case hir::IntrinsicKind::AtomicStoreSeqCst:
+                            case hir::IntrinsicKind::AtomicStoreRelease:
+                            case hir::IntrinsicKind::AtomicStoreRelaxed:
+                            case hir::IntrinsicKind::AtomicCasSeqCst:
+                            case hir::IntrinsicKind::AtomicXchgSeqCst:
+                            case hir::IntrinsicKind::AtomicFetchAdd:
+                            case hir::IntrinsicKind::AtomicFetchSub:
+                            case hir::IntrinsicKind::AtomicFetchAnd:
+                            case hir::IntrinsicKind::AtomicFetchOr:
+                            case hir::IntrinsicKind::AtomicFetchXor:
+                                if (!aOrigs.empty()) markParamWrite(aOrigs[0]);
                                 sum.canTrap = true;
                                 addEffect(hir::MemoryEffectKind::GlobalEffect);
                                 return {};
+                            case hir::IntrinsicKind::AssumeAligned:
+                                return aOrigs.empty() ? std::set<uint32_t>{} : aOrigs[0];
+                            case hir::IntrinsicKind::PrefetchRead:
+                            case hir::IntrinsicKind::PrefetchWrite:
+                            case hir::IntrinsicKind::Assume:
+                            case hir::IntrinsicKind::AssumeRange:
+                            case hir::IntrinsicKind::ExpectLikely:
+                            case hir::IntrinsicKind::ExpectUnlikely:
+                            case hir::IntrinsicKind::SelectBranchless:
+                            case hir::IntrinsicKind::CtSelect:
+                            case hir::IntrinsicKind::BitClz:
+                            case hir::IntrinsicKind::BitCtz:
+                            case hir::IntrinsicKind::BitPopcnt:
+                            case hir::IntrinsicKind::BitBswap:
+                            case hir::IntrinsicKind::BitReverse:
+                            case hir::IntrinsicKind::BitRotl:
+                            case hir::IntrinsicKind::BitRotr:
+                            case hir::IntrinsicKind::BitPdep:
+                            case hir::IntrinsicKind::BitPext:
+                            case hir::IntrinsicKind::BitCast:
+                            case hir::IntrinsicKind::SimdSplat:
+                            case hir::IntrinsicKind::SimdFromArray:
+                            case hir::IntrinsicKind::SimdToArray:
+                            case hir::IntrinsicKind::SimdEq:
+                            case hir::IntrinsicKind::SimdNe:
+                            case hir::IntrinsicKind::SimdLt:
+                            case hir::IntrinsicKind::SimdLe:
+                            case hir::IntrinsicKind::SimdGt:
+                            case hir::IntrinsicKind::SimdGe:
+                            case hir::IntrinsicKind::SimdSelect:
+                            case hir::IntrinsicKind::SimdBitmask:
+                            case hir::IntrinsicKind::SimdAny:
+                            case hir::IntrinsicKind::SimdAll:
+                            case hir::IntrinsicKind::SimdFma:
+                            case hir::IntrinsicKind::SimdSqrt:
+                            case hir::IntrinsicKind::SimdAbs:
+                            case hir::IntrinsicKind::SimdMin:
+                            case hir::IntrinsicKind::SimdMax:
+                            case hir::IntrinsicKind::SimdFloor:
+                            case hir::IntrinsicKind::SimdCeil:
+                            case hir::IntrinsicKind::SimdAddSat:
+                            case hir::IntrinsicKind::SimdSubSat:
+                            case hir::IntrinsicKind::SimdReduceAdd:
+                            case hir::IntrinsicKind::SimdReduceMul:
+                            case hir::IntrinsicKind::SimdReduceMin:
+                            case hir::IntrinsicKind::SimdReduceMax:
+                            case hir::IntrinsicKind::SimdReduceAnd:
+                            case hir::IntrinsicKind::SimdReduceOr:
+                            case hir::IntrinsicKind::SimdReduceXor:
+                            case hir::IntrinsicKind::SimdShuffle:
+                            case hir::IntrinsicKind::SimdBitcast:
                             case hir::IntrinsicKind::MathSqrt:
                             case hir::IntrinsicKind::MathAbs:
                             case hir::IntrinsicKind::MathFloor:
@@ -1084,7 +1192,7 @@ void runEffectAndCaptureInference(hir::Program &program) {
                             case hir::IntrinsicKind::MathLog:
                             case hir::IntrinsicKind::MathLog10:
                             case hir::IntrinsicKind::MathPow:
-                                // Strictly pure hardware/LLVM math intrinsic (readnone, no errno).
+                                // Pure / hint / SIMD / bit-manipulation / hardware math intrinsic.
                                 return {};
                             }
                             return {};
@@ -1654,6 +1762,17 @@ void runEscapeProver(const hir::Program &program, DiagnosticEngine &diags) {
                             }
                         }
                         return Provenance{};
+                    } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                        if (n.indexExpr) (void)self(*n.indexExpr, checkErrors, self);
+                        for (const auto &arm : n.arms) {
+                            if (arm.body) (void)self(*arm.body, checkErrors, self);
+                        }
+                        return Provenance{};
+                    } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                        if (n.target) (void)self(*n.target, checkErrors, self);
+                        return Provenance{};
+                    } else if constexpr (std::is_same_v<T, hir::DispatchAddrExpr>) {
+                        return Provenance{};
                     } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                         for (const auto &in : n.inputs) {
                             if (in) (void)self(*in, checkErrors, self);
@@ -1987,6 +2106,14 @@ void runSeparationAndBorrowProver(hir::Program &program, DiagnosticEngine &diags
                         return n.value && self(*n.value, target, self);
                     } else if constexpr (std::is_same_v<T, hir::ReturnExpr>) {
                         return n.value && self(*n.value, target, self);
+                    } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                        if (n.indexExpr && self(*n.indexExpr, target, self)) return true;
+                        for (const auto &arm : n.arms) {
+                            if (arm.body && self(*arm.body, target, self)) return true;
+                        }
+                        return false;
+                    } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                        return n.target && self(*n.target, target, self);
                     } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                         for (const auto &in : n.inputs) {
                             if (in && self(*in, target, self)) return true;
@@ -2410,6 +2537,13 @@ void runSeparationAndBorrowProver(hir::Program &program, DiagnosticEngine &diags
                         if (n.value) self(*n.value, self);
                     } else if constexpr (std::is_same_v<T, hir::ReturnExpr>) {
                         if (n.value) self(*n.value, self);
+                    } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                        if (n.indexExpr) self(*n.indexExpr, self);
+                        for (const auto &arm : n.arms) {
+                            if (arm.body) self(*arm.body, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                        if (n.target) self(*n.target, self);
                     } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                         for (const auto &in : n.inputs) {
                             if (in) self(*in, self);
@@ -2460,6 +2594,19 @@ void runSeparationAndBorrowProver(hir::Program &program, DiagnosticEngine &diags
             if (sum.params[p].captured) continue;
             if (!paramHasNonDisjointCall[i][p] && !paramHasGlobalCall[i][p]) {
                 sum.params[p].noAliasProven = true;
+            }
+        }
+    }
+
+    // Honor explicit user-declared `@noalias` / `@restrict` annotations (--allow-unsafe-lowlevel).
+    for (size_t i = 0; i < nFns; ++i) {
+        const auto &fn = program.functions[i];
+        auto &sum = program.fnMemorySummaries[i];
+        const size_t nP = std::min(fn.paramNoAlias.size(), sum.params.size());
+        for (size_t p = 0; p < nP; ++p) {
+            if (fn.paramNoAlias[p]) {
+                sum.params[p].noAliasProven = true;
+                sum.params[p].disjointProven = true;
             }
         }
     }
@@ -2585,6 +2732,13 @@ void runStaticDropFlagElision(hir::Program &program) {
                         if (n.value) self(*n.value, self);
                     } else if constexpr (std::is_same_v<T, hir::ReturnExpr>) {
                         if (n.value) self(*n.value, self);
+                    } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                        if (n.indexExpr) self(*n.indexExpr, self);
+                        for (const auto &arm : n.arms) {
+                            if (arm.body) self(*arm.body, self);
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                        if (n.target) self(*n.target, self);
                     } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                         for (const auto &in : n.inputs) {
                             if (in) self(*in, self);
@@ -5821,6 +5975,9 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                             }
                         } else if constexpr (std::is_same_v<T, hir::IndirectCallExpr>) {
                             seqReason = "contains indirect function-pointer call";
+                        } else if constexpr (std::is_same_v<T, hir::DispatchExpr> ||
+                                             std::is_same_v<T, hir::JumpExpr>) {
+                            seqReason = "contains computed-goto dispatch";
                         } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                             seqReason = "contains inline assembly";
                         } else if constexpr (std::is_same_v<T, hir::ReturnExpr>) {
@@ -6241,11 +6398,38 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                             }
                             if (n.kind == hir::IntrinsicKind::Trap ||
                                 n.kind == hir::IntrinsicKind::PtrWrite ||
+                                n.kind == hir::IntrinsicKind::PtrWriteUnaligned ||
+                                n.kind == hir::IntrinsicKind::PtrWriteVolatile ||
+                                n.kind == hir::IntrinsicKind::PtrWriteNonTemporal ||
+                                n.kind == hir::IntrinsicKind::PtrReadVolatile ||
+                                n.kind == hir::IntrinsicKind::MemZeroSecure ||
+                                n.kind == hir::IntrinsicKind::SimdStore ||
+                                n.kind == hir::IntrinsicKind::SimdStoreUnaligned ||
+                                n.kind == hir::IntrinsicKind::SimdStoreNonTemporal ||
+                                n.kind == hir::IntrinsicKind::SimdScatter ||
+                                n.kind == hir::IntrinsicKind::UnreachableUnchecked ||
+                                n.kind == hir::IntrinsicKind::CpuPause ||
+                                n.kind == hir::IntrinsicKind::CompilerFence ||
+                                n.kind == hir::IntrinsicKind::MemoryFence ||
+                                n.kind == hir::IntrinsicKind::BlackBox ||
+                                n.kind == hir::IntrinsicKind::AtomicLoadSeqCst ||
+                                n.kind == hir::IntrinsicKind::AtomicLoadAcquire ||
+                                n.kind == hir::IntrinsicKind::AtomicLoadRelaxed ||
+                                n.kind == hir::IntrinsicKind::AtomicStoreSeqCst ||
+                                n.kind == hir::IntrinsicKind::AtomicStoreRelease ||
+                                n.kind == hir::IntrinsicKind::AtomicStoreRelaxed ||
+                                n.kind == hir::IntrinsicKind::AtomicCasSeqCst ||
+                                n.kind == hir::IntrinsicKind::AtomicXchgSeqCst ||
+                                n.kind == hir::IntrinsicKind::AtomicFetchAdd ||
+                                n.kind == hir::IntrinsicKind::AtomicFetchSub ||
+                                n.kind == hir::IntrinsicKind::AtomicFetchAnd ||
+                                n.kind == hir::IntrinsicKind::AtomicFetchOr ||
+                                n.kind == hir::IntrinsicKind::AtomicFetchXor ||
                                 n.kind == hir::IntrinsicKind::DropInPlace ||
                                 n.kind == hir::IntrinsicKind::MemCopy ||
                                 n.kind == hir::IntrinsicKind::MemMove ||
                                 n.kind == hir::IntrinsicKind::MemSet) {
-                                seqReason = "contains raw memory write/drop/trap intrinsic";
+                                seqReason = "contains raw memory write/drop/trap/atomic intrinsic";
                                 return;
                             }
                             for (const auto &a : n.args) {

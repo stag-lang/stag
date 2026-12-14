@@ -104,6 +104,10 @@ Complete CLI flag summary:
 | `-L <dir>` / `-l <lib>` | repeatable | Forward linker search paths and libraries to the native linker. |
 | `--emit=<kind>` | `exe` | Select output stage (`exe`, `obj`, `asm`, `ir`, `ast`, `hir`, `mem`, `par`, `hints`, `tokens`). |
 | `-O<level>` | `-O0` | LLVM optimization pipeline: `0`, `1`, `2`, `3`, `s`, `z`. |
+| `--debug` | off | Fast incremental debug build: `-O0`, LLVM FastISel, parallel `SplitModule` codegen, and per-partition SHA-256 object caching while retaining full semantic, memory, and runtime safety checks. |
+| `--no-cache` | off | Disable the content-addressed incremental object cache. |
+| `--cache-dir <dir>` | `<out-dir>/.stag-cache` | Override the directory used for cached manifests and object files. |
+| `--time-passes` | off | Print per-phase compilation timings (`parse`, `sema`, `mem`, `hints`, `codegen`, `opt`, `backend`, `link`) to stderr. |
 | `--cpu=<name\|native>` | host generic | Target CPU model for codegen and SIMD vectorization (alias `-mcpu=`). |
 | `--features=<list>` | empty | Comma-separated LLVM CPU feature flags, e.g. `+avx2,+fma` (alias `--mattr=`). |
 | `--par[=<mode>]` | `off` | Auto-parallelizer mode: `off`, `auto`, `force`, `autotune`. |
@@ -1507,30 +1511,265 @@ Summary: 2 passed, 0 failed (total 2) in 24.1 ms.
 
 ---
 
-## 22. Diagnostic Code Reference & Editor Integration
+## 22. Opt-In Low-Level Systems Extensions (`--allow-unsafe-lowlevel`)
 
-### 22.1 Diagnostic Code Taxonomy
+All constructs in this section are disabled by default and rejected at semantic analysis with diagnostic `E7001` unless `--allow-unsafe-lowlevel` is passed explicitly to `stagc` (or `stag-lsp --allow-unsafe-lowlevel` / VS Code setting `stag.lsp.allowUnsafeLowLevel`).
 
-All diagnostics emitted by `stagc` and `stag-lsp` belong to a stable, phase-partitioned code space. Pass `--Werror` to treat all warnings as fatal errors.
+### 22.1 Activation Contract and Retained Static Verification
 
-| Range | Phase | Examples |
+Passing `--allow-unsafe-lowlevel` explicitly transfers responsibility for low-level memory, aliasing, alignment, atomic ordering, and target ISA invariants to the caller. The compiler does not guarantee memory safety when this flag is enabled; however, it continues to enforce every statically decidable invariant:
+
+- Full static type soundness and explicit conversion discipline.
+- Complete dispatch arm coverage and lexical scope confinement (`E7006`), plus forbidden control transfer out of `defer` (`E2087`).
+- Pointer/slice target validation (`E7002`) and static call-site alias contradiction checking (`E7003`) for `@noalias` / `@restrict`.
+- Calling-convention, ABI signature, large-aggregate (>64-byte) indirect argument, caller-local address, and active `defer`/`zone`/`Drop` cleanup verification for `@musttail` (`E7004`).
+- Compile-time power-of-two lane count, constant shuffle mask, constant locality/alignment, and exact-size non-`Drop` `bit_cast` verification (`E7005`).
+- LLVM inline assembly constraint and operand verification via `llvm::InlineAsm::verify` (`E2050`–`E2056`).
+- Runtime bounds checks on `dispatch` and `jump` indices (unless `--unchecked` is also passed).
+
+### 22.2 Scoped Computed Goto (`dispatch`, `jump`, `dispatch_addr`, `jump_addr`)
+
+`dispatch` provides structured, function-local computed goto for bytecode interpreters and state machines without exposing arbitrary cross-function jump targets.
+
+Syntax:
+
+```stag
+dispatch <index_expr> in [@arm0, @arm1, ...]:
+    @arm0:
+        <statements>
+        jump <next_index_expr>
+    @arm1:
+        tgt := dispatch_addr(@arm0)
+        jump_addr(tgt)
+```
+
+Semantics and lowering:
+
+- The arm list `[@arm0, @arm1, ...]` defines a 0-based dense jump table; every declared label must have a corresponding arm body (`E7006`).
+- `dispatch` emits a private constant LLVM global array of `blockaddress(@fn, %disp.<label>)` pointers and an `indirectbr` entry terminator.
+- Each `jump <idx>` and `jump_addr(<ptr>)` emits a dedicated `indirectbr` site (enabling per-opcode hardware branch-target-buffer specialization in threaded interpreters).
+- When runtime safety checks are enabled (default), `dispatch <idx>` and `jump <idx>` trap if `idx` is outside `0..<num_arms>`.
+- Every `jump`, `jump_addr`, and `break` deterministically unwinds all arm-local `defer`, `zone`, and `Drop` cleanups before transferring control.
+- `dispatch_addr(@arm)` returns `*u8` pointing to the LLVM `blockaddress` of `@arm` inside the enclosing `dispatch`; `jump_addr(ptr)` transfers control directly to a previously obtained address.
+- Nested `dispatch` expressions are supported; `break <val>` exits the innermost enclosing `dispatch` (or labeled outer block) and supports returning arbitrarily large aggregates directly via `sret`/in-place initialization.
+
+Worked example:
+
+```stag
+func run_vm(code: []i64) -> i64:
+    var pc: i64 = 0
+    var acc: i64 = 0
+    return dispatch code[pc] in [@halt, @inc, @dbl]:
+        @halt:
+            break acc
+        @inc:
+            acc += 1
+            pc += 1
+            jump code[pc]
+        @dbl:
+            acc *= 2
+            pc += 1
+            jump code[pc]
+
+func main() -> i32:
+    prog: [5]i64 := [1, 1, 2, 1, 0] // inc, inc, dbl, inc, halt -> ((0+1+1)*2)+1 = 5
+    return run_vm(prog[..]) as i32
+```
+
+Expected exit code: `5`.
+
+### 22.3 Explicit SIMD Vector Types (`vec[N]T`) and Intrinsics
+
+Stag defines fixed-width hardware SIMD vectors `vec[N]T` lowering directly to LLVM `<N x T>`:
+
+- **Lane count `N`**: power of two in `{2, 4, 8, 16, 32, 64}`.
+- **Element type `T`**: scalar integers (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`), floats (`f32`, `f64`), or `bool` (`<N x i1>`).
+- **Operators**: element-wise `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, unary `-`, `+`, `~`, `!` (wrapping arithmetic for integer vectors; IEEE-754 for float vectors).
+- **Lane access**: `v[i]` (`extractelement`), `v[i] = x` (`insertelement`), and compound assignment `v[i] += x`. Taking the address of a vector lane (`&v[i]`) is rejected with `E7005`.
+
+Complete SIMD intrinsic reference:
+
+| Category | Signature | LLVM Lowering / Semantics |
+|---|---|---|
+| Broadcast | `simd_splat[vec[N]T](x: T) -> vec[N]T` | `insertelement` + `shufflevector` splat |
+| Array bridge | `simd_from_array(a: [N]T) -> vec[N]T` / `simd_to_array(v: vec[N]T) -> [N]T` | Direct vector load/store (`bool` packs/unpacks per lane); `simd_to_array` writes in-place for >64B vectors |
+| Contiguous load | `simd_load[vec[N]T](p: *T) -> vec[N]T` / `simd_load_unaligned[vec[N]T](p: *T) -> vec[N]T` | Naturally aligned load vs `align 1` load |
+| Contiguous store | `simd_store(p: *mut T, v)` / `simd_store_unaligned(p: *mut T, v)` / `simd_store_nontemporal(p: *mut T, v)` | Aligned store, `align 1` store, or `!nontemporal` streaming store |
+| Indexed I/O | `simd_gather(base: *T, idx: vec[N]I, mask: vec[N]bool, passthru: vec[N]T) -> vec[N]T` | `llvm.masked.gather` (`vpgatherdd`/`vgatherdps` on AVX2) |
+| Indexed I/O | `simd_scatter(base: *mut T, idx: vec[N]I, mask: vec[N]bool, vals: vec[N]T)` | `llvm.masked.scatter` |
+| Comparisons | `simd_eq`, `simd_ne`, `simd_lt`, `simd_le`, `simd_gt`, `simd_ge(a, b) -> vec[N]bool` | `icmp`/`fcmp` producing lane mask |
+| Mask ops | `simd_select(m, a, b)`, `simd_bitmask(m) -> u64`, `simd_any(m) -> bool`, `simd_all(m) -> bool` | `select`, `bitcast <N x i1> to iN` + `zext`, `vector.reduce.or/and` |
+| Lane routing | `simd_shuffle(a: vec[N]T, b: vec[N]T, [i0, ...]) -> vec[M]T` | `shufflevector` (`M ∈ {2..64}`, indices in `-1..2N-1`, `-1` = poison) |
+| Reinterpret | `simd_bitcast[vec[M]U](v: vec[N]T) -> vec[M]U` | Exact bit-width `bitcast` (`E7005` on width mismatch) |
+| Math | `simd_fma(a, b, c)`, `simd_sqrt(v)`, `simd_abs(v)`, `simd_min(a, b)`, `simd_max(a, b)`, `simd_floor(v)`, `simd_ceil(v)` | `llvm.fma`, `llvm.sqrt`, `llvm.fabs`/`llvm.abs`, `minnum`/`smin`/`umin`, `maxnum`/`smax`/`umax`, `floor`, `ceil` |
+| Saturating | `simd_add_sat(a, b)`, `simd_sub_sat(a, b)` | `llvm.sadd.sat` / `llvm.uadd.sat` / `llvm.ssub.sat` / `llvm.usub.sat` |
+| Reductions | `simd_reduce_add`, `simd_reduce_mul`, `simd_reduce_min`, `simd_reduce_max`, `simd_reduce_and`, `simd_reduce_or`, `simd_reduce_xor` | `llvm.vector.reduce.*` horizontal reductions |
+
+Worked example:
+
+```stag
+func dot8(a: *f32, b: *f32) -> f32:
+    va := simd_load_unaligned[vec[8]f32](a)
+    vb := simd_load_unaligned[vec[8]f32](b)
+    prod := simd_fma(va, vb, simd_splat[vec[8]f32](0.0f32))
+    return simd_reduce_add(prod)
+
+func main() -> i32:
+    xs: [8]f32 := [1.0f32, 2.0f32, 3.0f32, 4.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    ys: [8]f32 := [2.0f32; 8]
+    return dot8(&xs[0], &ys[0]) as i32 // (1+2+3+4)*2*2 = 40
+```
+
+Expected exit code: `40`.
+
+### 22.4 Hardware Bit-Manipulation and `bit_cast`
+
+All bit intrinsics accept scalar integers (`i8`–`i64`, `u8`–`u64`) and integer SIMD vectors (`vec[N]I`), except `bit_pdep`/`bit_pext` (scalar integers) and `bit_bswap` (element width ≥ 16 bits; 8-bit operands are rejected with `E7005`):
+
+| Intrinsic | Signature | Semantics / Lowering |
+|---|---|---|
+| `bit_clz` | `bit_clz(x: T) -> T` | Count leading zeros (`llvm.ctlz`, defined for `0` -> bitwidth) |
+| `bit_ctz` | `bit_ctz(x: T) -> T` | Count trailing zeros (`llvm.cttz`, defined for `0` -> bitwidth) |
+| `bit_popcnt` | `bit_popcnt(x: T) -> T` | Population count (`llvm.ctpop`) |
+| `bit_bswap` | `bit_bswap(x: T) -> T` | Byte-order reversal (`llvm.bswap`, ≥16-bit elements) |
+| `bit_reverse` | `bit_reverse(x: T) -> T` | Full bit-order reversal (`llvm.bitreverse`) |
+| `bit_rotl` / `bit_rotr` | `bit_rotl(x: T, amt) -> T` / `bit_rotr(x: T, amt) -> T` | Funnel shift rotate (`llvm.fshl` / `llvm.fshr`) |
+| `bit_pdep` / `bit_pext` | `bit_pdep(src: I, mask: I) -> I` / `bit_pext(src: I, mask: I) -> I` | Parallel bit deposit / extract (portable loop lowered to native instructions where supported) |
+| `bit_cast` | `bit_cast[Dst](val: Src) -> Dst` | Zero-cost representation reinterpret; rejects size mismatch or `Drop` types at compile time (`E7005`) |
+
+### 22.5 Raw Unaligned, Volatile, Non-Temporal, and Secure Memory Access
+
+| Intrinsic | Signature | Semantics |
+|---|---|---|
+| `ptr_read_unaligned` | `ptr_read_unaligned[T](p: *T) -> T` | Load with `align 1` (safe for packed binary protocols / unaligned buffers). |
+| `ptr_write_unaligned` | `ptr_write_unaligned[T](p: *mut T, v: T)` | Store with `align 1` (uses unaligned `memcpy` for >64B aggregates). |
+| `ptr_read_volatile` | `ptr_read_volatile[T](p: *T) -> T` | `load volatile` — cannot be elided, hoisted, or merged (MMIO / hardware registers). |
+| `ptr_write_volatile` | `ptr_write_volatile[T](p: *mut T, v: T)` | `store volatile` — preserves exact write visibility and ordering. |
+| `ptr_read_nontemporal` | `ptr_read_nontemporal[T](p: *T) -> T` | Load tagged with `!nontemporal !{i32 1}` to avoid cache pollution on streaming reads. |
+| `ptr_write_nontemporal` | `ptr_write_nontemporal[T](p: *mut T, v: T)` | Store tagged with `!nontemporal !{i32 1}` (`movntdq`/`stnp` on streaming writes). |
+| `mem_zero_secure` | `mem_zero_secure(dst: *mut u8, count: i64)` | Volatile `memset` to `0` followed by an opaque inline-asm memory clobber (`"r,~{memory}"`) guaranteeing dead-store elimination cannot erase secret key zeroing. |
+
+### 22.6 Hardware Hints, Optimizer Assertions, Barriers, and Constant-Time Select
+
+| Intrinsic | Signature | Semantics |
+|---|---|---|
+| `prefetch_read` / `prefetch_write` | `prefetch_read(p: *T, loc: const i64)` / `prefetch_write(p: *mut T, loc: const i64)` | `llvm.prefetch` data-cache prefetch; `loc` must be a compile-time constant in `0..3` (`E7005`). |
+| `assume` | `assume(cond: bool)` | `llvm.assume(cond)` — informs optimizer that `cond` is guaranteed true. |
+| `assume_aligned` | `assume_aligned[P](p: P, align: const i64) -> P` | `llvm.assume(true) [ "align"(p, align) ]`; `align` must be a compile-time power of two (`E7005`). |
+| `assume_range` | `assume_range[T](v: T, lo: const T, hi: const T)` | Emits `llvm.assume(v >= lo && v <= hi)` with `lo <= hi` verified at compile time (`E7005`). |
+| `unreachable_unchecked` | `unreachable_unchecked() -> never` | LLVM `unreachable` terminator with zero trap code. |
+| `likely` / `unlikely` | `likely(c: bool) -> bool` / `unlikely(c: bool) -> bool` | `llvm.expect.i1(c, true/false)` branch probability hint. |
+| `cpu_pause` | `cpu_pause()` | Architecture spin-wait hint (`pause` on x86/x86_64, `yield` on AArch64/ARM). |
+| `compiler_fence` | `compiler_fence()` | Inline-asm `"~{memory}"` barrier preventing compiler load/store reordering across the point. |
+| `memory_fence` | `memory_fence()` | Hardware `fence seq_cst`. |
+| `black_box` | `black_box[T](val: T) -> T` | Opaque optimization barrier preventing constant folding or dead-code elimination (ideal for microbenchmarks). |
+| `select_branchless` | `select_branchless[T](c: bool, a: T, b: T) -> T` | LLVM `select` tagged with `!unpredictable` metadata to emit conditional moves (`cmov`/`csel`) instead of mispredicted branches. |
+| `ct_select` | `ct_select[T](c: bool, a: T, b: T) -> T` | Data-oblivious constant-time select for integers, `bool`, and pointers: forms `mask = 0 - zext(c)` through an opaque single-register inline-asm identity (`"=r,0"`) before bitwise masking, preventing the optimizer from reintroducing secret-dependent branches. |
+
+### 22.7 Lock-Free Hardware Atomics
+
+Supported element types `T`: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `bool` (lowered to byte-sized atomic `i8` operations for LLVM verification compliance), and pointers (`*U`, `*mut U`). Read-modify-write arithmetic/bitwise operations (`atomic_fetch_*`) require integer types `I`.
+
+| Intrinsic | Signature | Ordering |
+|---|---|---|
+| `atomic_load` / `atomic_load_acquire` / `atomic_load_relaxed` | `(p: *T) -> T` | `seq_cst` / `acquire` / `monotonic` |
+| `atomic_store` / `atomic_store_release` / `atomic_store_relaxed` | `(p: *mut T, v: T)` | `seq_cst` / `release` / `monotonic` |
+| `atomic_cas` | `atomic_cas(p: *mut T, expected: T, desired: T) -> (T, bool)` | `cmpxchg seq_cst seq_cst` returning `(previous_value, succeeded)` |
+| `atomic_xchg` | `atomic_xchg(p: *mut T, v: T) -> T` | `atomicrmw xchg seq_cst` |
+| `atomic_fetch_add`, `atomic_fetch_sub`, `atomic_fetch_and`, `atomic_fetch_or`, `atomic_fetch_xor` | `(p: *mut I, v: I) -> I` | `atomicrmw <op> seq_cst` returning previous value |
+
+### 22.8 Manual `@noalias` / `@restrict`, `@musttail`, and Extended `asm`
+
+#### Manual `@noalias` / `@restrict`
+
+Attach `@noalias` (or its synonym `@restrict`) to pointer or slice parameters:
+
+```stag
+func saxpy(@noalias dst: *mut f32, @restrict src: *f32, a: f32, n: i64):
+    for i in 0..n:
+        *ptr_offset(dst, i) = *ptr_offset(dst, i) + a * *ptr_offset(src, i)
+```
+
+- Emits LLVM `noalias` parameter attributes and integrates into SZSM's disjointness proofs.
+- Applying `@noalias` / `@restrict` to non-pointer, non-slice parameters fails with `E7002`.
+- Passing provably aliasing arguments (same local, same field, or `ptr_offset` derived from the same base) to a `@noalias` parameter and another pointer/slice parameter fails statically with `E7003`.
+
+#### Guaranteed Tail Calls (`@musttail`)
+
+Prefix a `return` statement with `@musttail` to guarantee LLVM `musttail call` codegen (constant `O(1)` stack depth):
+
+```stag
+func ping(n: i64, acc: i64) -> i64:
+    if n <= 0:
+        return acc
+    @musttail return pong(n - 1, acc + 1)
+
+func pong(n: i64, acc: i64) -> i64:
+    if n <= 0:
+        return acc
+    @musttail return ping(n - 1, acc + 2)
+```
+
+Static soundness checks (`E7004`):
+- Requires a direct or function-pointer call expression in return position.
+- Callee and caller must have identical calling convention, non-variadic status, return type, and non-ZST parameter ABI signature.
+- Rejects large-aggregate (>64-byte) by-value parameters (whose indirect stack temporary would be invalidated by frame reuse; pass a pointer instead) and rejects arguments that pass `&local` from the caller's frame.
+- Rejects any active `defer`, `zone`, or live `Drop` local requiring cleanup on function exit.
+- Returning a large aggregate (>64 bytes) via `sret` IS supported because the caller's `sret` destination pointer is forwarded directly.
+
+#### Extended Inline Assembly (`asm`)
+
+Under `--allow-unsafe-lowlevel`, `asm` extends the baseline form (Section 17.2) with:
+
+- **Multiple outputs**: `out(a: "={rax}": u64, b: "={rdx}": u64)` returns a tuple `(u64, u64)` (or `(T0, T1, ...)` for N outputs, stored directly via `emitExprInto` for large tuples).
+- **Read-write operands**: `inout(acc: "+r"(x))` (lowered to tied LLVM constraints `=r` + `0`).
+- **Named template placeholders**: `{name}` and `${name:modifier}` resolved to positional LLVM operand indices; duplicate or undefined operand names fail with `E2055`.
+- **SIMD vector operands**: `vec[N]T` values may be passed directly to register constraints (e.g., `"x"`, `"v"`).
+- **`pure` modifier**: marks the inline assembly side-effect-free (allowing LLVM CSE/LICM/DCE); combining `pure` with a `"memory"` clobber fails with `E2053`.
+
+Worked x86_64 64×64 -> 128-bit multiply example:
+
+```stag
+func mul_wide(a: u64, b: u64) -> (u64, u64):
+    return asm intel pure { "mul {rhs}" }
+        out(lo: "={rax}": u64, hi: "={rdx}": u64)
+        in("{rax}"(a), rhs: "r"(b))
+        clobber("cc")
+```
+
+For `a = 1u64 << 40u64` and `b = 1u64 << 32u64`, `mul_wide(a, b)` returns `(0u64, 256u64)`.
+
+---
+
+## 23. Diagnostic Code Reference & Editor Integration
+
+### 23.1 Diagnostic Code Taxonomy
+
+All diagnostics emitted by `stagc` and `stag-lsp` belong to a stable, phase-partitioned code space matching Section 19.4. Pass `--Werror` to treat all warnings as fatal errors.
+
+| Range | Phase | Specific Codes & Examples |
 | :--- | :--- | :--- |
-| `E1000`–`E1999` | Lexer & Parser | Invalid token literal, mismatched indentation level, unexpected token, unclosed delimiter |
-| `E2000`–`E2999` | Semantic Analysis | Undefined identifier (`E2015`), argument count mismatch (`E2025`), unknown module alias (`E2024`), invalid inline asm (`E2050`–`E2056`), missing method (`E2085`), unsupported target calling convention (`E2098`), generic inference failure (`E2102`) |
-| `E3000`–`E3999` | Module Loader | Module file not found, cyclic module dependency, duplicate import binding |
-| `E4000`–`E4999` | Constant Evaluation | Non-constant initializer in `const`/`static`, compile-time overflow or division by zero |
-| `E5000`–`E5999` | Memory & Move Analysis | Use-after-move of owned value, pointer escaping lexical `zone` or local stack frame |
-| `E6000`–`E6999` | Style & Formatter | `format.json` naming/annotation violation, formatter syntax/round-trip error |
-| `E8000`–`E8999` | Backend & Linker | Target machine creation failure (`E8002`), object/asm write error (`E8003`–`E8005`), missing linker (`E8006`), linker failure (`E8007`), parallel runtime compilation failure (`E8012`) |
-| `E9000`–`E9999` | Internal Verification | Post-codegen or post-optimization LLVM IR verification failure (`E9001`–`E9002`) |
-| `W1000`–`W5999` | General Warnings | Unused locals/parameters/imports, unreachable statements, implicit narrowing notices |
-| `W6001`–`W6008` | Hint Contradictions | Contradictory `@inline`, `@hot`/`@cold`, `@likely`/`@unlikely`, `@pure`, `@vectorize`, `@unroll`, or `@parallel` annotations |
+| `E0000` | C++20 Embedding API | Invalid invocation or buffer error in `StagApi.cpp` |
+| `E0001`–`E0013` | Lexer | Invalid UTF-8, unterminated string/comment, invalid escape sequence, malformed numeric literal |
+| `E1001`–`E1099` | Parser | Indentation mismatch (`E1008`–`E1009`), unexpected token, test declaration (`E1092`), inline `asm` grammar (`E1095`–`E1097`), `dispatch`/`jump` grammar (`E1098`), parser recursion limit (`E1099`) |
+| `E1100`–`E1101` | Legacy Syntax | Removed legacy syntax errors |
+| `E1999` | Formatter | Formatter safety verification failure (original source preserved) |
+| `E2001`–`E2195` | Semantic Analysis, Module Loader & ConstEval | Missing `main` (`E2009`), undefined identifier (`E2015`), unknown module alias (`E2024`), argument mismatch (`E2025`–`E2026`), inline `asm` validation (`E2050`–`E2056`), constant evaluation (`E2076`–`E2079`), missing method (`E2085`), control transfer in `defer` (`E2087`), module not found / import cycle (`E2090`–`E2091`), C ABI / `extern` rules (`E2095`–`E2099`), generic inference (`E2102`), use-after-move (`E2133`), named/default args (`E2151`, `E2170`–`E2173`), duplicate test (`E2165`), semantic recursion limit (`E2195`) |
+| `W2001`–`W2008` | Semantic Warnings | Unused locals/parameters/imports, unreachable statements, unmutated `var` |
+| `E4001`, `E4004`–`E4006` | SZSM Memory & Region Analysis | Pointer escaping lexical `zone` or local stack frame (`E4001`), overlapping mutable borrow (`E4004`), invalid zone parameter/handle usage (`E4005`–`E4006`) |
+| `E5000`–`E5012` | Style Policy (`format.json`) | Invalid `format.json` schema, naming convention, block-style, semicolon, or unchecked policy violations |
+| `E6001`–`E6003` | Optimization Hint Errors | Unknown hint attribute, invalid target construct, invalid `@unroll` argument |
+| `W6001`–`W6008` | Hint Contradictions | Contradictory `@inline`/`@noinline`, `@hot`/`@cold`, `@likely`/`@unlikely`, `@pure`, `@vectorize`, `@unroll`, or `@parallel` annotations |
+| `E7001`–`E7006` | Opt-In Low-Level Extensions | Missing `--allow-unsafe-lowlevel` gate (`E7001`), invalid `@noalias`/`@restrict` target (`E7002`), call-site `@noalias` violation (`E7003`), `@musttail` ABI/stack-frame/cleanup violation (`E7004`), SIMD/bit-intrinsic constant/type error (`E7005`), `dispatch`/`jump`/`dispatch_addr` scope or label error (`E7006`) |
+| `E8001`–`E8007`, `E8010`, `E8012` | Backend, C ABI & Linker | Target lookup/machine creation (`E8001`–`E8002`), object/asm write (`E8003`–`E8005`), missing linker (`E8006`), linker failure (`E8007`), C ABI lowering error (`E8010`), parallel runtime compilation failure (`E8012`) |
+| `E9001`–`E9002` | Internal Verification | Post-codegen (`E9001`) or post-optimization (`E9002`) LLVM IR verification failure |
 
-### 22.2 Visual Studio Code Extension
+### 23.2 Visual Studio Code Extension & Project Repositories
 
-The official Visual Studio Code extension is published on the Visual Studio Marketplace under identifier `stag-lang.stag-lang`:
+- **VS Code Marketplace**: [https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang](https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang) (`code --install-extension stag-lang.stag-lang`)
+- **VS Code Extension Repository**: [https://github.com/stag-lang/stag-vscode](https://github.com/stag-lang/stag-vscode)
+- **Compiler & Standard Kit Repository**: [https://github.com/stag-lang/stag](https://github.com/stag-lang/stag)
+- **Website & Documentation**: [https://stag-lang.github.io](https://stag-lang.github.io)
 
-- **Marketplace**: [https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang](https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang)
-- **Repository**: [https://github.com/stag-lang/stag-vscode](https://github.com/stag-lang/stag-vscode)
-- **CLI Install**: `code --install-extension stag-lang.stag-lang`
+
 

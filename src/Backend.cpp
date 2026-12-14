@@ -15,12 +15,19 @@
 
 #include "stag/Backend.hpp"
 
+#include "stag/BuildCache.hpp"
+
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringMap.h>
+#include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Config/llvm-config.h>
+#include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Program.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
@@ -28,11 +35,14 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/SplitModule.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -120,7 +130,8 @@ std::unique_ptr<llvm::TargetMachine> createTargetMachine(const std::string &targ
                                                          const std::string &targetCpu,
                                                          const std::string &targetFeatures,
                                                          llvm::Triple &outTriple,
-                                                         DiagnosticEngine &diags) {
+                                                         DiagnosticEngine &diags,
+                                                         bool fastISel = false) {
     initializeLlvmTargetsOnce();
 
     const std::string tripleStr =
@@ -139,6 +150,9 @@ std::unique_ptr<llvm::TargetMachine> createTargetMachine(const std::string &targ
     }
 
     llvm::TargetOptions opts;
+    if (fastISel) {
+        opts.EnableFastISel = true;
+    }
     std::string cpu;
     std::string features;
     resolveCpuAndFeatures(outTriple, targetCpu, targetFeatures, cpu, features);
@@ -196,6 +210,14 @@ bool resolveTargetLayout(const std::string &targetTriple, llvm::Triple &outTripl
     return true;
 }
 
+void resolveTargetCpuAndFeatures(const std::string &targetTriple, const std::string &requestedCpu,
+                                 const std::string &requestedFeatures, std::string &outTripleStr,
+                                 std::string &outCpu, std::string &outFeatures) {
+    outTripleStr = targetTriple.empty() ? llvm::sys::getDefaultTargetTriple() : targetTriple;
+    const llvm::Triple triple(outTripleStr);
+    resolveCpuAndFeatures(triple, requestedCpu, requestedFeatures, outCpu, outFeatures);
+}
+
 bool configureModuleTarget(llvm::Module &module, const std::string &targetTriple,
                            DiagnosticEngine &diags) {
     llvm::Triple triple;
@@ -214,9 +236,10 @@ bool configureModuleTarget(llvm::Module &module, const std::string &targetTriple
 
 std::unique_ptr<llvm::TargetMachine> createTargetMachineForOptions(
     const std::string &targetTriple, OptLevel optLevel, const std::string &targetCpu,
-    const std::string &targetFeatures, DiagnosticEngine &diags) {
+    const std::string &targetFeatures, DiagnosticEngine &diags, bool fastISel) {
     llvm::Triple triple;
-    return createTargetMachine(targetTriple, optLevel, targetCpu, targetFeatures, triple, diags);
+    return createTargetMachine(targetTriple, optLevel, targetCpu, targetFeatures, triple, diags,
+                               fastISel);
 }
 
 void applyTargetAttributes(llvm::Module &module, const llvm::TargetMachine &tm) {
@@ -238,20 +261,26 @@ void applyTargetAttributes(llvm::Module &module, const llvm::TargetMachine &tm) 
 
 bool emitTargetFile(llvm::Module &module, const std::string &targetTriple, OptLevel optLevel,
                     OutputKind kind, const std::string &outputPath, DiagnosticEngine &diags,
-                    const std::string &targetCpu, const std::string &targetFeatures) {
-    llvm::Triple triple;
-    auto tm = createTargetMachine(targetTriple, optLevel, targetCpu, targetFeatures, triple, diags);
-    if (!tm) {
-        return false;
-    }
-
+                    const std::string &targetCpu, const std::string &targetFeatures,
+                    bool fastISel, llvm::TargetMachine *existingTm) {
+    std::unique_ptr<llvm::TargetMachine> ownedTm;
+    llvm::TargetMachine *tm = existingTm;
+    if (tm == nullptr) {
+        llvm::Triple triple;
+        ownedTm = createTargetMachine(targetTriple, optLevel, targetCpu, targetFeatures, triple,
+                                      diags, fastISel);
+        if (!ownedTm) {
+            return false;
+        }
+        tm = ownedTm.get();
 #if LLVM_VERSION_MAJOR >= 21
-    module.setTargetTriple(triple);
+        module.setTargetTriple(triple);
 #else
-    module.setTargetTriple(triple.str());
+        module.setTargetTriple(triple.str());
 #endif
-    module.setDataLayout(tm->createDataLayout());
-    applyTargetAttributes(module, *tm);
+        module.setDataLayout(tm->createDataLayout());
+        applyTargetAttributes(module, *tm);
+    }
 
     std::error_code ec;
     llvm::raw_fd_ostream dest(outputPath, ec, llvm::sys::fs::OF_None);
@@ -280,13 +309,281 @@ bool emitTargetFile(llvm::Module &module, const std::string &targetTriple, OptLe
     return true;
 }
 
-bool linkExecutable(const std::string &objectPath, const std::string &outputPath,
-                    DiagnosticEngine &diags, const std::vector<std::string> &extraInputs,
-                    const std::vector<std::string> &libDirs,
-                    const std::vector<std::string> &libs, const std::string &targetTriple,
-                    bool debugInfo) {
+SplitEmitResult emitSplitObjectFiles(llvm::Module &module, const std::string &targetTriple,
+                                     OptLevel optLevel, const std::string &targetCpu,
+                                     const std::string &targetFeatures, bool fastISel,
+                                     const std::filesystem::path &cacheDir,
+                                     const std::filesystem::path &tempDir,
+                                     const std::string &tempStem, DiagnosticEngine &diags,
+                                     unsigned requestedJobs) {
+    namespace fs = std::filesystem;
+    SplitEmitResult res;
+    initializeLlvmTargetsOnce();
+
+    size_t definedFunctions = 0;
+    for (const llvm::Function &fn : module) {
+        if (!fn.isDeclaration()) {
+            ++definedFunctions;
+        }
+    }
+
+    unsigned hwThreads = requestedJobs > 0 ? requestedJobs : std::thread::hardware_concurrency();
+    if (hwThreads == 0) {
+        hwThreads = 4;
+    }
+    const unsigned maxByFuncs =
+        (definedFunctions >= 16) ? static_cast<unsigned>(std::min<size_t>(definedFunctions / 4, 16))
+                                 : 1U;
+    const unsigned numPartitions = std::max(1U, std::min({hwThreads, maxByFuncs, 16U}));
+
+    std::string resolvedTriple;
+    std::string resolvedCpu;
+    std::string resolvedFeatures;
+    resolveTargetCpuAndFeatures(targetTriple, targetCpu, targetFeatures, resolvedTriple,
+                                resolvedCpu, resolvedFeatures);
+    const std::string compilerFp = compilerBuildFingerprint();
+
+    const bool useCache = !cacheDir.empty();
+    const fs::path partCacheDir = useCache ? (cacheDir / "part") : fs::path();
+    if (useCache) {
+        std::error_code ec;
+        fs::create_directories(partCacheDir, ec);
+    }
+
+    // Small module: single partition without SplitModule overhead.
+    if (numPartitions == 1U) {
+        llvm::SmallVector<char, 0> bcBuf;
+        llvm::raw_svector_ostream bcOs(bcBuf);
+        llvm::WriteBitcodeToFile(module, bcOs);
+
+        Sha256 h;
+        h.updateField("compiler", compilerFp);
+        h.updateField("triple", resolvedTriple);
+        h.updateField("cpu", resolvedCpu);
+        h.updateField("features", resolvedFeatures);
+        h.updateU64(static_cast<uint64_t>(optLevel));
+        h.updateU64(fastISel ? 1ULL : 0ULL);
+        h.update(bcBuf.data(), bcBuf.size());
+        const std::string pHash = h.finalHex();
+
+        fs::path objPath = useCache ? (partCacheDir / (pHash + ".o"))
+                                    : (tempDir / (tempStem + ".p0.o"));
+        res.objectsAreTemporary = !useCache;
+        res.partitionHashes.push_back(pHash);
+        res.objectPaths.push_back(objPath.string());
+
+        if (useCache && cachedFileExists(objPath)) {
+            res.cacheHits = 1;
+            res.success = true;
+            return res;
+        }
+
+        fs::path writeTarget = useCache ? fs::path(objPath.string() + ".build.tmp") : objPath;
+        if (!emitTargetFile(module, targetTriple, optLevel, OutputKind::ObjectFile,
+                            writeTarget.string(), diags, targetCpu, targetFeatures, fastISel)) {
+            return res;
+        }
+        if (useCache) {
+            if (!publishTempFileAtomic(writeTarget, objPath)) {
+                diags.error("E8005", "failed publishing cached object '" + objPath.string() + "'",
+                            Span{});
+                return res;
+            }
+        }
+        res.cacheMisses = 1;
+        res.success = true;
+        return res;
+    }
+
+    // Promote local definitions to hidden external linkage with stable, symbol-local names
+    // (independent of the rest of the module) so SplitModule does not rename unrelated symbols
+    // using a module-wide hash when a single file is edited.
+    for (llvm::Function &fn : module) {
+        if (!fn.isDeclaration() && fn.hasLocalLinkage()) {
+            fn.setLinkage(llvm::GlobalValue::ExternalLinkage);
+            fn.setVisibility(llvm::GlobalValue::HiddenVisibility);
+            fn.setName("__stag_loc_" + fn.getName().str());
+        }
+    }
+    for (llvm::GlobalVariable &gv : module.globals()) {
+        if (!gv.isDeclaration() && gv.hasLocalLinkage() && !gv.getName().starts_with("llvm.")) {
+            gv.setLinkage(llvm::GlobalValue::ExternalLinkage);
+            gv.setVisibility(llvm::GlobalValue::HiddenVisibility);
+            std::string gname = gv.getName().str();
+            if (!gname.empty() && gname[0] == '.') {
+                gname[0] = '_';
+            }
+            gv.setName("__stag_loc_" + gname);
+        }
+    }
+
+    struct PartitionJob {
+        size_t index = 0;
+        std::string hash;
+        fs::path dstPath;
+        llvm::SmallVector<char, 0> bitcode;
+        bool cacheHit = false;
+    };
+
+    std::vector<PartitionJob> jobs;
+    jobs.reserve(numPartitions);
+    size_t partIdx = 0;
+    llvm::SplitModule(
+        module, numPartitions,
+        [&](std::unique_ptr<llvm::Module> partMod) {
+            // Strip unused external declarations so adding an unrelated symbol in one module
+            // does not change the bitcode hash of other partitions.
+            for (auto it = partMod->begin(); it != partMod->end();) {
+                llvm::Function &f = *it++;
+                if (f.isDeclaration() && f.use_empty()) {
+                    f.eraseFromParent();
+                }
+            }
+            for (auto it = partMod->global_begin(); it != partMod->global_end();) {
+                llvm::GlobalVariable &g = *it++;
+                if (g.isDeclaration() && g.use_empty()) {
+                    g.eraseFromParent();
+                }
+            }
+
+            PartitionJob job;
+            job.index = partIdx++;
+            llvm::raw_svector_ostream bcOs(job.bitcode);
+            llvm::WriteBitcodeToFile(*partMod, bcOs);
+
+            Sha256 h;
+            h.updateField("compiler", compilerFp);
+            h.updateField("triple", resolvedTriple);
+            h.updateField("cpu", resolvedCpu);
+            h.updateField("features", resolvedFeatures);
+            h.updateU64(static_cast<uint64_t>(optLevel));
+            h.updateU64(fastISel ? 1ULL : 0ULL);
+            h.update(job.bitcode.data(), job.bitcode.size());
+            job.hash = h.finalHex();
+
+            if (useCache) {
+                job.dstPath = partCacheDir / (job.hash + ".o");
+                job.cacheHit = cachedFileExists(job.dstPath);
+            } else {
+                job.dstPath = tempDir / (tempStem + ".p" + std::to_string(job.index) + ".o");
+                job.cacheHit = false;
+            }
+            jobs.push_back(std::move(job));
+        },
+        /*PreserveLocals=*/false, /*RoundRobin=*/false);
+
+    std::vector<size_t> dirtyIndices;
+    dirtyIndices.reserve(jobs.size());
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        if (jobs[i].cacheHit) {
+            ++res.cacheHits;
+        } else {
+            ++res.cacheMisses;
+            dirtyIndices.push_back(i);
+        }
+    }
+
+    std::mutex errMutex;
+    std::string firstError;
+    std::atomic<size_t> nextDirty{0};
+
+    auto workerFn = [&]() {
+        while (true) {
+            const size_t slot = nextDirty.fetch_add(1, std::memory_order_relaxed);
+            if (slot >= dirtyIndices.size()) {
+                break;
+            }
+            const PartitionJob &job = jobs[dirtyIndices[slot]];
+
+            llvm::LLVMContext localCtx;
+            auto memBuf = llvm::MemoryBuffer::getMemBuffer(
+                llvm::StringRef(job.bitcode.data(), job.bitcode.size()), "", false);
+            llvm::Expected<std::unique_ptr<llvm::Module>> modOrErr =
+                llvm::parseBitcodeFile(memBuf->getMemBufferRef(), localCtx);
+            if (!modOrErr) {
+                std::string msg = llvm::toString(modOrErr.takeError());
+                std::lock_guard<std::mutex> lock(errMutex);
+                if (firstError.empty()) {
+                    firstError = "failed to deserialize IR partition: " + msg;
+                }
+                return;
+            }
+            std::unique_ptr<llvm::Module> localMod = std::move(*modOrErr);
+
+            DiagnosticEngine localDiags;
+            fs::path emitPath =
+                useCache ? fs::path(job.dstPath.string() + ".p" + std::to_string(job.index) +
+                                    ".build.tmp")
+                         : job.dstPath;
+            if (!emitTargetFile(*localMod, targetTriple, optLevel, OutputKind::ObjectFile,
+                                emitPath.string(), localDiags, targetCpu, targetFeatures,
+                                fastISel)) {
+                std::lock_guard<std::mutex> lock(errMutex);
+                if (firstError.empty()) {
+                    if (!localDiags.diagnostics().empty()) {
+                        firstError = localDiags.diagnostics().front().message;
+                    } else {
+                        firstError = "backend codegen failed for partition " +
+                                     std::to_string(job.index);
+                    }
+                }
+                return;
+            }
+            if (useCache) {
+                if (!publishTempFileAtomic(emitPath, job.dstPath)) {
+                    std::lock_guard<std::mutex> lock(errMutex);
+                    if (firstError.empty()) {
+                        firstError =
+                            "failed publishing cached partition '" + job.dstPath.string() + "'";
+                    }
+                    return;
+                }
+            }
+        }
+    };
+
+    const size_t workerCount =
+        std::min<size_t>(dirtyIndices.size(), static_cast<size_t>(hwThreads));
+    if (workerCount == 1U) {
+        workerFn();
+    } else if (workerCount > 1U) {
+        std::vector<std::thread> threads;
+        threads.reserve(workerCount);
+        for (size_t t = 0; t < workerCount; ++t) {
+            threads.emplace_back(workerFn);
+        }
+        for (auto &th : threads) {
+            th.join();
+        }
+    }
+
+    if (!firstError.empty()) {
+        diags.error("E8005", firstError, Span{});
+        return res;
+    }
+
+    res.objectsAreTemporary = !useCache;
+    res.objectPaths.reserve(jobs.size());
+    res.partitionHashes.reserve(jobs.size());
+    for (const auto &job : jobs) {
+        res.objectPaths.push_back(job.dstPath.string());
+        res.partitionHashes.push_back(job.hash);
+    }
+    res.success = true;
+    return res;
+}
+
+bool linkExecutableObjects(const std::vector<std::string> &objectPaths,
+                           const std::string &outputPath, DiagnosticEngine &diags,
+                           const std::vector<std::string> &extraInputs,
+                           const std::vector<std::string> &libDirs,
+                           const std::vector<std::string> &libs, const std::string &targetTriple,
+                           bool debugInfo) {
+    bool isClang = false;
     auto clangPath = llvm::sys::findProgramByName("clang");
-    if (!clangPath) {
+    if (clangPath) {
+        isClang = true;
+    } else {
         clangPath = llvm::sys::findProgramByName("gcc");
     }
     if (!clangPath) {
@@ -295,10 +592,21 @@ bool linkExecutable(const std::string &objectPath, const std::string &outputPath
         return false;
     }
 
+    const std::string effectiveTripleStr =
+        targetTriple.empty() ? llvm::sys::getDefaultTargetTriple() : targetTriple;
+    const llvm::Triple effectiveTriple(effectiveTripleStr);
+
     std::vector<std::string> ownedFlags;
-    ownedFlags.reserve(libDirs.size() + libs.size() + 2);
+    ownedFlags.reserve(libDirs.size() + libs.size() + 4);
     if (!targetTriple.empty()) {
         ownedFlags.push_back("--target=" + targetTriple);
+    }
+    if (isClang && !effectiveTriple.isOSDarwin() && llvm::sys::findProgramByName("ld.lld")) {
+        ownedFlags.push_back("-fuse-ld=lld");
+    }
+    if (effectiveTriple.isOSCygMing()) {
+        // Produce deterministic PE/COFF executables across cold and cached builds.
+        ownedFlags.push_back("-Wl,--no-insert-timestamp");
     }
     for (const auto &d : libDirs) {
         ownedFlags.push_back("-L" + d);
@@ -307,10 +615,7 @@ bool linkExecutable(const std::string &objectPath, const std::string &outputPath
         ownedFlags.push_back("-l" + l);
     }
 #if !defined(_WIN32) && !defined(__APPLE__)
-    if (targetTriple.empty() ||
-        (targetTriple.find("windows") == std::string::npos &&
-         targetTriple.find("apple") == std::string::npos &&
-         targetTriple.find("darwin") == std::string::npos)) {
+    if (!effectiveTriple.isOSWindows() && !effectiveTriple.isOSDarwin()) {
         ownedFlags.push_back("-lm");
     }
 #endif
@@ -323,7 +628,9 @@ bool linkExecutable(const std::string &objectPath, const std::string &outputPath
     if (debugInfo) {
         args.push_back("-g");
     }
-    args.push_back(objectPath);
+    for (const auto &obj : objectPaths) {
+        args.push_back(obj);
+    }
     for (const auto &in : extraInputs) {
         args.push_back(in);
     }
@@ -345,6 +652,15 @@ bool linkExecutable(const std::string &objectPath, const std::string &outputPath
         return false;
     }
     return true;
+}
+
+bool linkExecutable(const std::string &objectPath, const std::string &outputPath,
+                    DiagnosticEngine &diags, const std::vector<std::string> &extraInputs,
+                    const std::vector<std::string> &libDirs,
+                    const std::vector<std::string> &libs, const std::string &targetTriple,
+                    bool debugInfo) {
+    return linkExecutableObjects({objectPath}, outputPath, diags, extraInputs, libDirs, libs,
+                                 targetTriple, debugInfo);
 }
 
 } // namespace stag

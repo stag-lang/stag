@@ -27,7 +27,7 @@
 namespace {
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.1.0"
+#define STAG_VERSION_STRING "0.1.2"
 #endif
 
 constexpr const char *kVersionString = "stagc " STAG_VERSION_STRING;
@@ -45,6 +45,10 @@ void printUsage(std::ostream &os) {
        << "  -l <lib>             Link against library <lib>\n"
        << "  --emit=<kind>        Output kind: exe (default), obj, asm, ir, ast, hir, mem, par, hints, tokens\n"
        << "  -O<level>            Optimization level: 0 (default), 1, 2, 3, s, z\n"
+       << "  --debug              Fast incremental debug build (-O0, FastISel, parallel partitioned codegen)\n"
+       << "  --no-cache           Disable incremental object cache\n"
+       << "  --cache-dir <dir>    Override incremental build cache directory (default: <out-dir>/.stag-cache)\n"
+       << "  --time-passes        Print per-phase compilation timings to stderr\n"
        << "  --cpu=<name|native>  Target CPU for SIMD/vectorization (alias: -mcpu=<name|native>)\n"
        << "  --features=<list>    Extra LLVM target CPU features, e.g. +avx2,+fma (alias: --mattr)\n"
        << "  --par[=<mode>]       Auto-parallelize proved loops: off (default), auto, force, autotune\n"
@@ -52,6 +56,10 @@ void printUsage(std::ostream &os) {
        << "  --Werror             Treat all compiler warnings as errors (alias: --warnings-as-errors)\n"
        << "  -g                   Emit DWARF/CodeView debug information\n"
        << "  --unchecked          Disable runtime bounds, division, and overflow trap checks\n"
+       << "  --allow-unsafe-lowlevel\n"
+       << "                       Enable opt-in low-level extensions (computed dispatch, SIMD vectors,\n"
+       << "                       unaligned/volatile/atomic/hardware intrinsics, @noalias, @musttail,\n"
+       << "                       multi-output/inout asm); caller assumes full safety responsibility\n"
        << "  --target=<triple>    Target triple (default: host target)\n"
        << "  --verify-only        Run frontend and LLVM IR verification without writing output\n"
        << "  --test               Build and run 'test \"...\":' blocks with crash isolation\n"
@@ -284,12 +292,40 @@ int main(int argc, char **argv) {
             fmtCheck = true;
             continue;
         }
-        if (arg == "-g" || arg == "--debug") {
+        if (arg == "-g") {
             options.debugInfo = true;
+            continue;
+        }
+        if (arg == "--debug") {
+            options.debugFast = true;
+            continue;
+        }
+        if (arg == "--no-cache") {
+            options.noCache = true;
+            continue;
+        }
+        if (arg == "--cache-dir") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing argument after '--cache-dir'\n";
+                return 2;
+            }
+            options.cacheDir = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--cache-dir=")) {
+            options.cacheDir = std::string(arg.substr(12));
+            continue;
+        }
+        if (arg == "--time-passes") {
+            options.timePasses = true;
             continue;
         }
         if (arg == "--unchecked") {
             options.runtimeChecks = false;
+            continue;
+        }
+        if (arg == "--allow-unsafe-lowlevel") {
+            options.allowUnsafeLowLevel = true;
             continue;
         }
         if (arg == "--no-kit") {
@@ -516,6 +552,10 @@ int main(int argc, char **argv) {
         std::cerr << "error: no input file specified\n";
         printUsage(std::cerr);
         return 2;
+    }
+
+    if (options.debugFast) {
+        options.optLevel = stag::OptLevel::O0;
     }
 
     stag::Driver driver;
