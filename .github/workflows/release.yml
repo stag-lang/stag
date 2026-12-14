@@ -23,7 +23,6 @@ name: Release Build & Publish
 on:
   release:
     types:
-      - created
       - published
   push:
     branches:

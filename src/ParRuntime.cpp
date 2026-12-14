@@ -15,8 +15,13 @@
 
 #include "stag/ParRuntime.hpp"
 
+#include "stag/BuildCache.hpp"
+
+#include <llvm/Support/Process.h>
 #include <llvm/Support/Program.h>
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -624,15 +629,26 @@ std::optional<std::string> ensureParRuntimeObject(const std::string &targetTripl
     const fs::path cacheDir = fs::temp_directory_path() / "stag_par_rt_cache";
     std::error_code ec;
     fs::create_directories(cacheDir, ec);
-    const fs::path srcPath = cacheDir / (tag.str() + ".c");
     const fs::path objPath = cacheDir / (tag.str() + ".o");
 
     if (fs::exists(objPath, ec) && fs::file_size(objPath, ec) > 0) {
         return objPath.string();
     }
 
+    // Use a per-process unique staging path for .c and .o so concurrent `stagc --par`
+    // processes never race on truncating or overwriting the shared cache file on Windows/POSIX.
+    static std::atomic<uint64_t> gStageSeq{0};
+    const uint64_t pid = static_cast<uint64_t>(llvm::sys::Process::getProcessId());
+    const uint64_t ts = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t seq = gStageSeq.fetch_add(1, std::memory_order_relaxed);
+    const std::string uniq =
+        tag.str() + "." + std::to_string(pid) + "." + std::to_string(ts) + "." + std::to_string(seq);
+    const fs::path tmpSrcPath = cacheDir / (uniq + ".c");
+    const fs::path tmpObjPath = cacheDir / (uniq + ".o");
+
     {
-        std::ofstream ofs(srcPath, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(tmpSrcPath, std::ios::binary | std::ios::trunc);
         if (!ofs) {
             diags.error("E8012", "failed writing embedded parallel runtime source", Span{});
             return std::nullopt;
@@ -645,13 +661,14 @@ std::optional<std::string> ensureParRuntimeObject(const std::string &targetTripl
         clangPath = llvm::sys::findProgramByName("gcc");
     }
     if (!clangPath) {
+        fs::remove(tmpSrcPath, ec);
         diags.error("E8012", "could not locate 'clang' or 'gcc' to compile parallel runtime",
                     Span{});
         return std::nullopt;
     }
 
-    const std::string srcStr = srcPath.string();
-    const std::string objStr = objPath.string();
+    const std::string srcStr = tmpSrcPath.string();
+    const std::string tmpObjStr = tmpObjPath.string();
     const std::string targetFlag = targetTriple.empty() ? "" : ("--target=" + targetTriple);
     std::vector<llvm::StringRef> args;
     args.push_back(*clangPath);
@@ -666,11 +683,13 @@ std::optional<std::string> ensureParRuntimeObject(const std::string &targetTripl
     args.push_back("-c");
     args.push_back(srcStr);
     args.push_back("-o");
-    args.push_back(objStr);
+    args.push_back(tmpObjStr);
 
     std::string execErr;
     const int rc = llvm::sys::ExecuteAndWait(*clangPath, args, std::nullopt, {}, 0, 0, &execErr);
+    fs::remove(tmpSrcPath, ec);
     if (rc != 0) {
+        fs::remove(tmpObjPath, ec);
         diags.error("E8012",
                     "failed compiling embedded parallel runtime (exit=" + std::to_string(rc) +
                         (execErr.empty() ? "" : (": " + execErr)) + ")",
@@ -678,7 +697,16 @@ std::optional<std::string> ensureParRuntimeObject(const std::string &targetTripl
         return std::nullopt;
     }
 
-    return objStr;
+    if (!publishTempFileAtomic(tmpObjPath, objPath)) {
+        // Another concurrent process may have published objPath at the same instant.
+        fs::remove(tmpObjPath, ec);
+        if (!fs::exists(objPath, ec) || fs::file_size(objPath, ec) == 0) {
+            diags.error("E8012", "failed publishing embedded parallel runtime object", Span{});
+            return std::nullopt;
+        }
+    }
+
+    return objPath.string();
 }
 
 } // namespace stag

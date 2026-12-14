@@ -5446,16 +5446,20 @@ STAG_TEST(e2e_incremental_cache_and_debug_split) {
                "    s\n";
     }
 
+    const fs::path coldDir = tmpDir / "cold";
+    const fs::path warmDir = tmpDir / "warm";
+    fs::create_directories(coldDir, ec);
+    fs::create_directories(warmDir, ec);
 #ifdef _WIN32
-    const fs::path o2ColdExe = tmpDir / "app_o2_cold.exe";
-    const fs::path o2WarmExe = tmpDir / "app_o2_warm.exe";
-    const fs::path dbgColdExe = tmpDir / "app_dbg_cold.exe";
-    const fs::path dbgWarmExe = tmpDir / "app_dbg_warm.exe";
+    const fs::path o2ColdExe = coldDir / "app_o2.exe";
+    const fs::path o2WarmExe = warmDir / "app_o2.exe";
+    const fs::path dbgColdExe = coldDir / "app_dbg.exe";
+    const fs::path dbgWarmExe = warmDir / "app_dbg.exe";
 #else
-    const fs::path o2ColdExe = tmpDir / "app_o2_cold";
-    const fs::path o2WarmExe = tmpDir / "app_o2_warm";
-    const fs::path dbgColdExe = tmpDir / "app_dbg_cold";
-    const fs::path dbgWarmExe = tmpDir / "app_dbg_warm";
+    const fs::path o2ColdExe = coldDir / "app_o2";
+    const fs::path o2WarmExe = warmDir / "app_o2";
+    const fs::path dbgColdExe = coldDir / "app_dbg";
+    const fs::path dbgWarmExe = warmDir / "app_dbg";
 #endif
 
     // 1. Cold -O2 build

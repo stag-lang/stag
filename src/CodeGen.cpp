@@ -4288,11 +4288,10 @@ llvm::Value *CodeGen::emitCall(const hir::CallExpr &c, TypeId resultType,
 
     if (hasSRet) {
         llvm::CallInst *call = builder_.CreateCall(callee, argVals);
-        llvm::AttrBuilder sretAb(ctx_);
-        sretAb.addStructRetAttr(toLlvmType(calleeHir.returnType));
-        sretAb.addAttribute(llvm::Attribute::NoAlias);
-        sretAb.addAlignmentAttr(llvm::Align(sretAlign));
-        call->addParamAttrs(0, sretAb);
+        call->addParamAttr(0, llvm::Attribute::getWithStructRetType(
+                                  ctx_, toLlvmType(calleeHir.returnType)));
+        call->addParamAttr(0, llvm::Attribute::NoAlias);
+        call->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(sretAlign)));
         if (dstPtr != nullptr) {
             if (!sretDirectToDst) {
                 emitCopyValue(dstPtr, sretSlot, calleeHir.returnType, dstAlign, sretAlign);
@@ -4427,11 +4426,10 @@ llvm::Value *CodeGen::emitIndirectCall(const hir::IndirectCallExpr &ic, TypeId r
 
     if (hasSRet) {
         llvm::CallInst *call = builder_.CreateCall(fnTy, calleePtr, llvmArgs);
-        llvm::AttrBuilder sretAb(ctx_);
-        sretAb.addStructRetAttr(toLlvmType(fp.returnType));
-        sretAb.addAttribute(llvm::Attribute::NoAlias);
-        sretAb.addAlignmentAttr(llvm::Align(sretAlign));
-        call->addParamAttrs(0, sretAb);
+        call->addParamAttr(
+            0, llvm::Attribute::getWithStructRetType(ctx_, toLlvmType(fp.returnType)));
+        call->addParamAttr(0, llvm::Attribute::NoAlias);
+        call->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(sretAlign)));
         if (dstPtr != nullptr) {
             if (!sretDirectToDst) {
                 emitCopyValue(dstPtr, sretSlot, fp.returnType, dstAlign, sretAlign);
