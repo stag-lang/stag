@@ -107,10 +107,9 @@ size_t validUtf8Length(std::string_view source, size_t pos) noexcept {
 } // namespace
 
 Lexer::Lexer(FileId fileId, std::string_view source, DiagnosticEngine &diags,
-             uint32_t baseOffset, bool trackIndentation,
-             std::vector<Comment> *comments) noexcept
+             uint32_t baseOffset, std::vector<Comment> *comments) noexcept
     : fileId_(fileId), source_(source), diags_(diags), pos_(0), baseOffset_(baseOffset),
-      trackIndentation_(trackIndentation), comments_(comments) {
+      comments_(comments) {
     // Skip optional UTF-8 BOM at beginning of file.
     if (baseOffset_ == 0 && source_.size() >= 3 &&
         static_cast<unsigned char>(source_[0]) == 0xEF &&
@@ -662,7 +661,7 @@ Token Lexer::lexOperatorOrPunct(uint32_t startOffset) {
         else kind = TokenKind::Colon;
         break;
     case ';': kind = TokenKind::Semicolon; break;
-    case '?': kind = TokenKind::Question; break;
+    case '?': kind = match('?') ? TokenKind::QuestionQuestion : TokenKind::Question; break;
     case '#': kind = TokenKind::Hash; break;
     case '.':
         if (match('.')) {
@@ -747,15 +746,12 @@ Token Lexer::lexOperatorOrPunct(uint32_t startOffset) {
 
 std::vector<Token> Lexer::tokenize() {
     std::vector<Token> tokens;
-    std::vector<uint32_t> indentStack{0};
     int parenDepth = 0;
     int squareDepth = 0;
     int braceDepth = 0;
     auto bracketDepth = [&]() noexcept -> int { return parenDepth + squareDepth + braceDepth; };
-    bool atLineStart = trackIndentation_;
     bool lineHasToken = false;
     bool pendingNewline = false;
-    int indentStyle = 0; // 0 = undecided, 1 = spaces, 2 = tabs
 
     auto recordLineComment = [&](bool isTrailing) {
         const size_t cStart = pos_;
@@ -779,13 +775,13 @@ std::vector<Token> Lexer::tokenize() {
     };
 
     auto recordBlockComment = [&](bool isTrailing) -> bool {
-        const uint32_t cStart = static_cast<uint32_t>(pos_);
+        const size_t cStart = pos_;
         advance();
         advance();
-        const bool hadNl = lexBlockComment(cStart);
+        const bool hadNl = lexBlockComment(static_cast<uint32_t>(cStart));
         if (comments_ != nullptr && baseOffset_ == 0) {
             comments_->push_back(Comment{
-                cStart,
+                static_cast<uint32_t>(cStart),
                 static_cast<uint32_t>(pos_),
                 isTrailing,
                 std::string(source_.substr(cStart, pos_ - cStart)),
@@ -795,105 +791,6 @@ std::vector<Token> Lexer::tokenize() {
     };
 
     while (!isAtEnd()) {
-        // Handle start-of-line indentation when outside brackets and tracking indentation.
-        if (trackIndentation_ && atLineStart && bracketDepth() == 0) {
-            const uint32_t indentStart = static_cast<uint32_t>(pos_);
-            uint32_t col = 0;
-            bool sawSpace = false;
-            bool sawTab = false;
-            while (!isAtEnd() && (peek() == ' ' || peek() == '\t')) {
-                if (peek() == ' ') {
-                    sawSpace = true;
-                    ++col;
-                } else {
-                    sawTab = true;
-                    col += 4;
-                }
-                advance();
-            }
-
-            if (isAtEnd()) {
-                break;
-            }
-            if (peek() == '\r' || peek() == '\n') {
-                if (peek() == '\r') advance();
-                if (peek() == '\n') advance();
-                pendingNewline = true;
-                continue;
-            }
-            if (peek() == '/' && peek(1) == '/') {
-                recordLineComment(false);
-                if (!isAtEnd() && peek() == '\r') advance();
-                if (!isAtEnd() && peek() == '\n') advance();
-                pendingNewline = true;
-                continue;
-            }
-            if (peek() == '/' && peek(1) == '*') {
-                // Skip leading block comment(s); if the line has only comments/whitespace, ignore indentation.
-                bool lineIsCommentOnly = false;
-                while (!isAtEnd()) {
-                    if (peek() == '/' && peek(1) == '*') {
-                        if (recordBlockComment(false)) {
-                            pendingNewline = true;
-                        }
-                        while (!isAtEnd() && (peek() == ' ' || peek() == '\t')) advance();
-                    } else if (peek() == '/' && peek(1) == '/') {
-                        recordLineComment(false);
-                        if (!isAtEnd() && peek() == '\r') advance();
-                        if (!isAtEnd() && peek() == '\n') advance();
-                        pendingNewline = true;
-                        lineIsCommentOnly = true;
-                        break;
-                    } else if (peek() == '\r' || peek() == '\n') {
-                        if (peek() == '\r') advance();
-                        if (peek() == '\n') advance();
-                        pendingNewline = true;
-                        lineIsCommentOnly = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-                if (lineIsCommentOnly || isAtEnd()) {
-                    continue;
-                }
-            }
-
-            // Real code line at indentation `col`.
-            if ((sawSpace && sawTab) || (sawSpace && indentStyle == 2) ||
-                (sawTab && indentStyle == 1)) {
-                diags_.error("E1008", "inconsistent use of tabs and spaces in indentation",
-                             makeSpan(indentStart, static_cast<uint32_t>(pos_)), {},
-                             {"use spaces consistently (4 spaces per indent level)"});
-            } else if (sawSpace) {
-                indentStyle = 1;
-            } else if (sawTab) {
-                indentStyle = 2;
-            }
-
-            const uint32_t indentEnd = static_cast<uint32_t>(pos_);
-            if (col > indentStack.back()) {
-                indentStack.push_back(col);
-                Token ind;
-                ind.kind = TokenKind::Indent;
-                ind.span = makeSpan(indentStart, indentEnd);
-                tokens.push_back(std::move(ind));
-            } else if (col < indentStack.back()) {
-                while (indentStack.size() > 1 && col < indentStack.back()) {
-                    indentStack.pop_back();
-                    Token ded;
-                    ded.kind = TokenKind::Dedent;
-                    ded.span = makeSpan(indentStart, indentEnd);
-                    tokens.push_back(std::move(ded));
-                }
-                if (col != indentStack.back()) {
-                    diags_.error("E1009", "inconsistent indentation: unindent does not match any outer indentation level",
-                                 makeSpan(indentStart, indentEnd));
-                }
-            }
-            atLineStart = false;
-        }
-
         // Skip horizontal whitespace, comments, explicit backslash line continuations, and newlines.
         const char ch = peek();
         if (ch == ' ' || ch == '\t') {
@@ -910,7 +807,6 @@ std::vector<Token> Lexer::tokenize() {
                 for (size_t k = 0; k < look; ++k) advance();
                 if (peek() == '\r') advance();
                 if (peek() == '\n') advance();
-                // Stay on the same logical line (do not set atLineStart = true).
                 continue;
             }
         }
@@ -920,15 +816,12 @@ std::vector<Token> Lexer::tokenize() {
             if (peek() == '\n') advance();
             const uint32_t nlEnd = static_cast<uint32_t>(pos_);
             pendingNewline = true;
-            if (trackIndentation_ && bracketDepth() == 0) {
-                if (lineHasToken) {
-                    Token nl;
-                    nl.kind = TokenKind::Newline;
-                    nl.span = makeSpan(nlStart, nlEnd);
-                    tokens.push_back(std::move(nl));
-                    lineHasToken = false;
-                }
-                atLineStart = true;
+            if (bracketDepth() == 0 && lineHasToken) {
+                Token nl;
+                nl.kind = TokenKind::Newline;
+                nl.span = makeSpan(nlStart, nlEnd);
+                tokens.push_back(std::move(nl));
+                lineHasToken = false;
             }
             continue;
         }
@@ -999,20 +892,11 @@ std::vector<Token> Lexer::tokenize() {
     }
 
     const uint32_t eofOffset = static_cast<uint32_t>(source_.size());
-    if (trackIndentation_) {
-        if (lineHasToken && bracketDepth() == 0) {
-            Token nl;
-            nl.kind = TokenKind::Newline;
-            nl.span = makeSpan(eofOffset, eofOffset);
-            tokens.push_back(std::move(nl));
-        }
-        while (indentStack.size() > 1) {
-            indentStack.pop_back();
-            Token ded;
-            ded.kind = TokenKind::Dedent;
-            ded.span = makeSpan(eofOffset, eofOffset);
-            tokens.push_back(std::move(ded));
-        }
+    if (lineHasToken && bracketDepth() == 0) {
+        Token nl;
+        nl.kind = TokenKind::Newline;
+        nl.span = makeSpan(eofOffset, eofOffset);
+        tokens.push_back(std::move(nl));
     }
 
     Token eof;

@@ -33,8 +33,7 @@ public:
     static constexpr uint32_t kMaxNestingDepth = 256;
 
     Parser(const std::vector<Token> &tokens, DiagnosticEngine &diags,
-           uint32_t initialDepth = 0, bool allowLegacyBlocks = false,
-           bool suppressLegacyBlockWarning = false) noexcept;
+           uint32_t initialDepth = 0) noexcept;
 
     [[nodiscard]] ast::Program parseProgram();
     [[nodiscard]] ast::ExprPtr parseStandaloneExpr();
@@ -72,7 +71,6 @@ private:
     [[nodiscard]] bool isAtEnd() const noexcept;
     [[nodiscard]] bool check(TokenKind kind) const noexcept;
     [[nodiscard]] bool checkIdent(std::string_view text) const noexcept;
-    [[nodiscard]] bool checkContextualEnd(size_t offset = 0) const noexcept;
     [[nodiscard]] bool isBraceNewlineBreak() const noexcept;
     [[nodiscard]] bool isAdjacentColonColon(size_t offset = 0) const noexcept;
     [[nodiscard]] bool isAdjacentFatArrow(size_t offset = 0) const noexcept;
@@ -83,7 +81,7 @@ private:
     void skipLineSeparators() noexcept;
     bool consumeLineEnd(const char *code, const char *message);
     void reportLegacySyntax(Span span, const char *legacyForm, const char *replacement);
-    void warnNonBraceBlock(Span span, ast::BlockStyle style);
+    void reportLegacyBlockSyntax(Span span, const char *context);
     [[nodiscard]] bool looksLikeTypeArgs(size_t offset, bool allowRecordLit) const noexcept;
     [[nodiscard]] bool looksLikeRecordLitAfter(size_t lbraceOffset,
                                                bool allowRecordLit = true) const noexcept;
@@ -114,28 +112,28 @@ private:
     std::optional<ast::TraitDecl> parseTraitDecl(bool isPub, Span startSpan);
     std::optional<ast::OnDecl> parseAttachDecl(Span startSpan);
     std::optional<ast::TestDecl> parseTestDecl(Span startSpan);
+    std::optional<ast::StaticAssertDecl> parseStaticAssertDecl(Span startSpan);
     bool parseHints(std::vector<ast::HintAttr> &out);
     std::optional<ast::FnDecl> parseFnDecl(bool isExtern, bool isPub, bool allowSelf, bool isConst,
                                            CallingConv callingConv, Span startSpan,
                                            bool allowBodyless = false);
     ast::TypeExprPtr parseType();
+    ast::TypeExprPtr parsePrimaryType();
 
-    // Parse `{ ... }` (official), or deprecated `: NEWLINE INDENT ... DEDENT`, `: ... end`, or `: inline_stmt`
+    // Parse `{ ... }` block (or single-line `: expr` inside match/dispatch arms when allowInlineColon is true).
     std::unique_ptr<ast::BlockExpr> parseSuiteBlock(Span headerSpan, const char *context,
-                                                    bool consumeTrailingEnd = true,
                                                     bool allowInlineColon = false);
-    std::unique_ptr<ast::BlockExpr> parseIndentedBlock(Span startSpan);
-    std::unique_ptr<ast::BlockExpr> parseBraceIndentedBlock(Span startSpan, uint32_t bodyCol);
     std::unique_ptr<ast::BlockExpr> parseBraceBlock(Span startSpan);
-    std::unique_ptr<ast::BlockExpr> parseEndBlock(Span startSpan, bool stopAtElifElse);
     std::unique_ptr<ast::BlockExpr> parseInlineBlock(Span startSpan);
-    [[nodiscard]] uint32_t columnOfSpanStart(uint32_t offset) const noexcept;
     void parseStmtIntoBlock(ast::BlockExpr &block);
     ast::StmtPtr parseVarBindingStmt();
     ast::StmtPtr parseColonEqBindingStmt();
     ast::StmtPtr parseTupleDestructStmt();
     std::optional<ast::DestructItem> parseDestructItem();
     ast::StmtPtr parseDeferStmt();
+    ast::StmtPtr parseErrDeferStmt();
+    ast::StmtPtr parseStaticAssertStmt();
+    ast::ExprPtr parseConstForExpr(Span startSpan);
 
     bool parseCallArgs(std::vector<ast::ExprPtr> &args,
                        std::vector<std::optional<std::string>> &argNames,
@@ -147,7 +145,7 @@ private:
     ast::ExprPtr parseUnary(bool allowRecordLit);
     ast::ExprPtr parsePostfix(bool allowRecordLit);
     ast::ExprPtr parsePrimary(bool allowRecordLit);
-    ast::ExprPtr parseIfExpr(bool allowOuterEnd = true, bool allowRecordLit = true);
+    ast::ExprPtr parseIfExpr(bool allowRecordLit = true);
     ast::ExprPtr parseMatchExpr();
     ast::ExprPtr parseDoBlockExpr();
     ast::ExprPtr parseZoneExpr();
@@ -178,9 +176,6 @@ private:
     uint32_t dispatchDepth_ = 0;
     bool depthErrorReported_ = false;
     bool usesFString_ = false;
-    bool allowLegacyBlocks_ = false;
-    bool suppressLegacyBlockWarning_ = false;
-    bool warnedNonBraceBlock_ = false;
 };
 
 } // namespace stag

@@ -20,7 +20,7 @@
 #include "stag/CHeaderGen.hpp"
 #include "stag/CImporter.hpp"
 #include "stag/CodeGen.hpp"
-#include "stag/FormatConfig.hpp"
+#include "stag/ConstEval.hpp"
 #include "stag/Hir.hpp"
 #include "stag/HintAnalysis.hpp"
 #include "stag/Lexer.hpp"
@@ -128,8 +128,7 @@ std::string normalizePathForKey(const std::string &p) {
     return ec ? p : absP.generic_string();
 }
 
-std::string computeBuildFlagsHash(const CompileOptions &options,
-                                  const std::optional<std::string> &discoveredFormatCfg) {
+std::string computeBuildFlagsHash(const CompileOptions &options) {
     Sha256 h;
     h.updateField("compiler", compilerBuildFingerprint());
     h.updateField("input", normalizePathForKey(options.inputPath));
@@ -138,7 +137,6 @@ std::string computeBuildFlagsHash(const CompileOptions &options,
     h.updateU64(options.debugFast ? 1ULL : 0ULL);
     h.updateU64(options.debugInfo ? 1ULL : 0ULL);
     h.updateU64(options.allowUnsafeLowLevel ? 1ULL : 0ULL);
-    h.updateU64(options.allowLegacyBlocks ? 1ULL : 0ULL);
     h.updateU64(options.verifyMemoryZ3 ? 1ULL : 0ULL);
     h.updateField("z3_path", options.z3Path);
     h.updateU64(options.z3TimeoutMs);
@@ -146,6 +144,11 @@ std::string computeBuildFlagsHash(const CompileOptions &options,
     h.updateU64(options.z3ProveTermination ? 1ULL : 0ULL);
     h.updateU64(options.z3Deep ? 1ULL : 0ULL);
     h.updateU64(options.z3FallbackSzsm ? 1ULL : 0ULL);
+    h.updateU64(options.z3StrictUnknown ? 1ULL : 0ULL);
+    h.updateU64(options.z3OnlyFilters.size());
+    for (const std::string &zf : options.z3OnlyFilters) {
+        h.updateField("z3_only", zf);
+    }
     h.updateU64(options.runtimeChecks ? 1ULL : 0ULL);
     h.updateU64(options.warningsAsErrors ? 1ULL : 0ULL);
     h.updateU64(static_cast<uint64_t>(options.parMode));
@@ -179,20 +182,6 @@ std::string computeBuildFlagsHash(const CompileOptions &options,
     h.updateU64(options.extraCFlags.size());
     for (const std::string &cf : options.extraCFlags) {
         h.updateField("cflg", cf);
-    }
-
-    if (!options.formatConfigPath.empty()) {
-        h.updateField("fmt_cfg", normalizePathForKey(options.formatConfigPath));
-        if (auto fHash = Sha256::hashFile(options.formatConfigPath)) {
-            h.updateField("fmt_cfg_sha", *fHash);
-        }
-    } else if (discoveredFormatCfg.has_value()) {
-        h.updateField("fmt_cfg_auto", normalizePathForKey(*discoveredFormatCfg));
-        if (auto fHash = Sha256::hashFile(*discoveredFormatCfg)) {
-            h.updateField("fmt_cfg_sha", *fHash);
-        }
-    } else {
-        h.updateField("fmt_cfg", "<none>");
     }
 
     return h.finalHex();
@@ -259,8 +248,7 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
     cImportOpts.defines = options.cDefines;
     cImportOpts.extraCFlags = options.extraCFlags;
     ModuleLoader loader(sources, diags, options.importPaths, options.virtualFiles, options.kitPath,
-                        options.enableEmbeddedKit, std::move(cImportOpts),
-                        options.allowLegacyBlocks);
+                        options.enableEmbeddedKit, std::move(cImportOpts));
     ModuleGraph graph = loader.loadFromRootBuffer(virtualPath, std::move(source));
     result.timings.parseMs = elapsedMsSince(tParse0);
 
@@ -276,29 +264,6 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
 
     if (diags.hasErrors() || graph.modules.empty()) {
         return result;
-    }
-
-    // Load and enforce `format.json` policy if explicitly provided or auto-discovered with enforce=true.
-    std::optional<FormatConfig> activeFormatConfig;
-    std::string activeFormatConfigDiskPath;
-    if (options.inlineFormatConfig.has_value()) {
-        activeFormatConfig = *options.inlineFormatConfig;
-    } else if (!options.formatConfigPath.empty()) {
-        FormatConfig cfg;
-        if (!loadFormatConfigFile(options.formatConfigPath, cfg, diags)) {
-            return result;
-        }
-        activeFormatConfig = cfg;
-        activeFormatConfigDiskPath = options.formatConfigPath;
-    } else if (auto discovered = discoverFormatConfig(virtualPath)) {
-        FormatConfig cfg;
-        if (!loadFormatConfigFile(*discovered, cfg, diags)) {
-            return result;
-        }
-        activeFormatConfigDiskPath = *discovered;
-        if (cfg.enforce) {
-            activeFormatConfig = cfg;
-        }
     }
 
     // Record exact content digests of all loaded on-disk files for incremental caching.
@@ -331,48 +296,19 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
             entry.sha256 = Sha256::hashString(sf->content);
             result.loadedFiles.push_back(std::move(entry));
         }
-        if (!activeFormatConfigDiskPath.empty() && seenPaths.insert(activeFormatConfigDiskPath).second) {
-            uint64_t cfgSz = 0;
-            if (auto cfgHash = Sha256::hashFile(activeFormatConfigDiskPath, &cfgSz)) {
-                result.loadedFiles.push_back(
-                    CachedSourceFileEntry{activeFormatConfigDiskPath, cfgSz, std::move(*cfgHash)});
-            }
-        }
         std::sort(result.loadedFiles.begin(), result.loadedFiles.end(),
                   [](const CachedSourceFileEntry &a, const CachedSourceFileEntry &b) {
                       return a.path < b.path;
                   });
     }
 
-    if (activeFormatConfig.has_value() && activeFormatConfig->enforce) {
-        const auto &rootMod = graph.modules[0];
-        if (const SourceFile *rootFile = sources.getFile(rootMod.fileId)) {
-            validateProgramStyle(rootMod.ast, rootFile->content, rootMod.fileId,
-                                 *activeFormatConfig, options.runtimeChecks, diags);
-        }
-        if (diags.hasErrors()) {
-            return result;
-        }
-    }
-
     const auto tSema0 = std::chrono::steady_clock::now();
     SemanticAnalyzer sema(diags, options.allowUnsafeLowLevel);
     hir::Program hirProgram = sema.analyze(graph, options.targetTriple);
-    result.timings.semaMs = elapsedMsSince(tSema0);
-
-    if (activeFormatConfig.has_value() && activeFormatConfig->enforce &&
-        activeFormatConfig->forbidUnusedWarnings && !diags.hasErrors()) {
-        for (const auto &d : diags.diagnostics()) {
-            if (d.severity == Severity::Warning) {
-                diags.error("E5012",
-                            "compiler warnings are forbidden by format.json "
-                            "(forbid_unused_warnings: true): " +
-                                d.message,
-                            d.span);
-                break;
-            }
-        }
+    if (!diags.hasErrors()) {
+        foldProgramConstants(hirProgram);
     }
+    result.timings.semaMs = elapsedMsSince(tSema0);
 
     if (options.emit == EmitKind::Hir) {
         std::ostringstream oss;
@@ -411,6 +347,10 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
         memOpts.z3.checkAllOverflow = options.z3StrictOverflow;
         memOpts.z3.proveTermination = options.z3ProveTermination;
         memOpts.z3.fallbackSzsm = options.z3FallbackSzsm;
+        memOpts.z3.autoFallbackOnUnknown = (!options.z3Deep && !options.z3StrictUnknown);
+        memOpts.z3.onlyFilters = options.z3OnlyFilters;
+        memOpts.z3.verbose = options.verbose;
+        memOpts.z3.verboseStream = options.verboseStream;
     }
     memAnalyzer.analyze(hirProgram, effectiveParMode, memOpts, &sources);
     result.timings.memMs = elapsedMsSince(tMem0);
@@ -570,9 +510,7 @@ int Driver::runCli(const CompileOptions &options, std::ostream &out, std::ostrea
 
     if (canUseCache) {
         cacheDir = resolveCacheDirectory(outPath, options.cacheDir);
-        const std::optional<std::string> discoveredFmt =
-            options.formatConfigPath.empty() ? discoverFormatConfig(options.inputPath) : std::nullopt;
-        flagsHash = computeBuildFlagsHash(options, discoveredFmt);
+        flagsHash = computeBuildFlagsHash(options);
         manifestPath = cacheDir / "manifests" / (flagsHash + ".manifest");
 
         if (auto manifest = loadBuildManifest(manifestPath)) {

@@ -27,7 +27,7 @@ std::vector<Token> lexString(const std::string &src, DiagnosticEngine &diags,
                              std::vector<Comment> *comments = nullptr) {
     SourceManager sm;
     const FileId fid = sm.addBuffer("<test>", src);
-    Lexer lexer(fid, sm.getFile(fid)->content, diags, 0, true, comments);
+    Lexer lexer(fid, sm.getFile(fid)->content, diags, 0, comments);
     return lexer.tokenize();
 }
 
@@ -219,26 +219,28 @@ STAG_TEST(lexer_pointers_slices_and_ranges) {
     }
 }
 
-STAG_TEST(lexer_indentation_blocks_and_brackets) {
+STAG_TEST(lexer_braces_line_continuation_and_new_tokens) {
     DiagnosticEngine diags;
     const auto toks = lexString(
-        "func f():\n"
-        "    if true:\n"
+        "func f() {\n"
+        "    if true {\n"
         "        x := (\n"
         "            1 +\n"
         "            2\n"
         "        )\n"
-        "    return 0\n",
+        "    }\n"
+        "    return 0\n"
+        "}\n",
         diags);
     STAG_CHECK(!diags.hasErrors());
-    int indents = 0;
-    int dedents = 0;
+    int lbraces = 0;
+    int rbraces = 0;
     for (const auto &t : toks) {
-        if (t.kind == TokenKind::Indent) ++indents;
-        if (t.kind == TokenKind::Dedent) ++dedents;
+        if (t.kind == TokenKind::LBrace) ++lbraces;
+        if (t.kind == TokenKind::RBrace) ++rbraces;
     }
-    STAG_CHECK_EQ(indents, 2);
-    STAG_CHECK_EQ(dedents, 2);
+    STAG_CHECK_EQ(lbraces, 2);
+    STAG_CHECK_EQ(rbraces, 2);
     STAG_CHECK_EQ(toks.back().kind, TokenKind::Eof);
 
     // Explicit backslash line continuation
@@ -246,27 +248,29 @@ STAG_TEST(lexer_indentation_blocks_and_brackets) {
         DiagnosticEngine dCont;
         const auto ct = lexString("x := 1 + \\\n    2\n", dCont);
         STAG_CHECK(!dCont.hasErrors());
-        int cInd = 0;
+        int newlines = 0;
         for (const auto &t : ct) {
-            if (t.kind == TokenKind::Indent) ++cInd;
+            if (t.kind == TokenKind::Newline) ++newlines;
         }
-        STAG_CHECK_EQ(cInd, 0);
+        STAG_CHECK_EQ(newlines, 1);
     }
 
-    // Mixed tabs and spaces -> E1008
+    // New error-handling & metaprogramming tokens: ??, errdefer, static_assert
     {
-        DiagnosticEngine dTab;
-        (void)lexString("func f():\n \tpass\n", dTab);
-        STAG_CHECK(dTab.hasErrors());
-        STAG_CHECK_EQ(dTab.diagnostics()[0].code, std::string("E1008"));
-    }
-
-    // Inconsistent dedent -> E1009
-    {
-        DiagnosticEngine dDed;
-        (void)lexString("func f():\n    x := 1\n  y := 2\n", dDed);
-        STAG_CHECK(dDed.hasErrors());
-        STAG_CHECK_EQ(dDed.diagnostics()[0].code, std::string("E1009"));
+        DiagnosticEngine dNew;
+        const auto nt = lexString("a ?? b\nerrdefer { static_assert(true) }\n", dNew);
+        STAG_CHECK(!dNew.hasErrors());
+        bool sawQQ = false;
+        bool sawErrDefer = false;
+        bool sawStaticAssert = false;
+        for (const auto &t : nt) {
+            if (t.kind == TokenKind::QuestionQuestion) sawQQ = true;
+            if (t.kind == TokenKind::KwErrDefer) sawErrDefer = true;
+            if (t.kind == TokenKind::KwStaticAssert) sawStaticAssert = true;
+        }
+        STAG_CHECK(sawQQ);
+        STAG_CHECK(sawErrDefer);
+        STAG_CHECK(sawStaticAssert);
     }
 }
 

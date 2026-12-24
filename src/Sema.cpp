@@ -442,6 +442,7 @@ SemanticAnalyzer::SavedSemaState SemanticAnalyzer::saveSemaState() {
     s.inCriticalDepth = inCriticalDepth_;
     s.currentTaskInstDepth = currentTaskInstDepth_;
     s.typeParamBindings = std::move(typeParamBindings_);
+    s.reflectBindings = std::move(reflectBindings_);
     s.inPlaceContext = inPlaceContext_;
     s.activeClosureCaptures = std::move(activeClosureCaptures_);
     currentFnId_ = hir::kInvalidFnId;
@@ -456,6 +457,7 @@ SemanticAnalyzer::SavedSemaState SemanticAnalyzer::saveSemaState() {
     activeCleanupDepth_ = 0;
     inCriticalDepth_ = 0;
     typeParamBindings_.clear();
+    reflectBindings_.clear();
     inPlaceContext_ = false;
     activeClosureCaptures_.clear();
     return s;
@@ -476,6 +478,7 @@ void SemanticAnalyzer::restoreSemaState(SavedSemaState &&saved) {
     inCriticalDepth_ = saved.inCriticalDepth;
     currentTaskInstDepth_ = saved.currentTaskInstDepth;
     typeParamBindings_ = std::move(saved.typeParamBindings);
+    reflectBindings_ = std::move(saved.reflectBindings);
     inPlaceContext_ = saved.inPlaceContext;
     activeClosureCaptures_ = std::move(saved.activeClosureCaptures);
 }
@@ -712,6 +715,7 @@ hir::Program SemanticAnalyzer::analyze(const ast::Program &astProgram,
     totalInstantiations_ = 0;
     nextInstMangleId_ = 0;
     typeParamBindings_.clear();
+    reflectBindings_.clear();
     recordInstCache_.clear();
     choiceInstCache_.clear();
     fnInstCache_.clear();
@@ -747,6 +751,7 @@ hir::Program SemanticAnalyzer::analyze(const ast::Program &astProgram,
     registerAllFunctionAndMethodSignatures(/*onlyConstFns=*/false);
     evaluateAllStatics();
     drainBodyWorklist();
+    evaluateAllStaticAsserts();
     collectReferencedCInlineUnits();
     collectRootExports();
 
@@ -785,6 +790,7 @@ hir::Program SemanticAnalyzer::analyze(const ModuleGraph &graph, const std::stri
     totalInstantiations_ = 0;
     nextInstMangleId_ = 0;
     typeParamBindings_.clear();
+    reflectBindings_.clear();
     recordInstCache_.clear();
     choiceInstCache_.clear();
     fnInstCache_.clear();
@@ -827,6 +833,7 @@ hir::Program SemanticAnalyzer::analyze(const ModuleGraph &graph, const std::stri
     registerAllFunctionAndMethodSignatures(/*onlyConstFns=*/false);
     evaluateAllStatics();
     drainBodyWorklist();
+    evaluateAllStaticAsserts();
     collectReferencedCInlineUnits();
     collectRootExports();
 
@@ -1809,10 +1816,12 @@ void SemanticAnalyzer::drainBodyWorklist() {
 std::optional<ConstValue> SemanticAnalyzer::evalConstExpr(const ast::Expr &expr,
                                                           std::optional<TypeId> expected) {
     const auto activeTypeBindings = typeParamBindings_;
+    const auto activeReflectBindings = reflectBindings_;
     const ModuleId activeMod = currentModId_;
     auto saved = saveSemaState();
     currentModId_ = activeMod;
     typeParamBindings_ = activeTypeBindings;
+    reflectBindings_ = activeReflectBindings;
 
     hir::Function synthFn;
     synthFn.name = "<const>";
@@ -3488,6 +3497,18 @@ bool SemanticAnalyzer::unifyTypePattern(
                     }
                 }
                 return true;
+            } else if constexpr (std::is_same_v<T, ast::ErrorUnionTypeExpr>) {
+                if (!tr.isErrorUnion(concrete)) return false;
+                const auto &members = tr.getChoice(tr.get(concrete).choiceId).errorUnionMembers;
+                if (members.size() != node.members.size()) return false;
+                for (size_t i = 0; i < node.members.size(); ++i) {
+                    if (node.members[i] &&
+                        !unifyTypePattern(*node.members[i], members[i], params, patternMod,
+                                          inferred, fixedBindings)) {
+                        return false;
+                    }
+                }
+                return true;
             } else if constexpr (std::is_same_v<T, ast::FnPtrTypeExpr>) {
                 if (!tr.isFnPtr(concrete)) return false;
                 const auto &fi = tr.get(concrete).fnPtrInfo;
@@ -4341,6 +4362,24 @@ TypeId SemanticAnalyzer::resolveType(const ast::TypeExpr &tyExpr) {
                         return *prim;
                     }
                 } else {
+                    // Compile-time reflection type projection: `f.type` / `v.payload_type` inside `const for`
+                    if (auto rIt = reflectBindings_.find(*node.moduleAlias);
+                        rIt != reflectBindings_.end()) {
+                        const auto &rb = rIt->second;
+                        if ((rb.kind == ast::ReflectKind::FieldsOf && node.name == "type") ||
+                            (rb.kind == ast::ReflectKind::VariantsOf &&
+                             (node.name == "payload_type" || node.name == "type"))) {
+                            return rb.type;
+                        }
+                        diags_.error("E2082",
+                                     "reflection variable '" + *node.moduleAlias +
+                                         "' has no type property named '" + node.name + "'",
+                                     tyExpr.span, {},
+                                     {rb.kind == ast::ReflectKind::FieldsOf
+                                          ? "use '" + *node.moduleAlias + ".type' for the field's static type"
+                                          : "use '" + *node.moduleAlias + ".payload_type' for the variant's payload type"});
+                        return TypeRegistry::kError;
+                    }
                     // Associated type projection: `Self::Item`, `T::Item`, or `ConcreteType::Item`.
                     const std::string projKey = *node.moduleAlias + "::" + node.name;
                     if (auto pit = typeParamBindings_.find(projKey);
@@ -4602,6 +4641,28 @@ TypeId SemanticAnalyzer::resolveType(const ast::TypeExpr &tyExpr) {
                     elems.push_back(et);
                 }
                 return program_.types.getTuple(std::move(elems));
+            } else if constexpr (std::is_same_v<T, ast::ErrorUnionTypeExpr>) {
+                std::vector<TypeId> members;
+                members.reserve(node.members.size());
+                for (const auto &m : node.members) {
+                    const TypeId mt = m ? resolveType(*m) : TypeRegistry::kError;
+                    if (program_.types.isError(mt)) return TypeRegistry::kError;
+                    if (program_.types.isNever(mt)) {
+                        diags_.error("E2063", "error union member cannot have type 'never'",
+                                     m->span);
+                        return TypeRegistry::kError;
+                    }
+                    if (program_.types.isZone(mt)) {
+                        diags_.error("E4006", "error union member cannot have type 'zone'",
+                                     m->span);
+                        return TypeRegistry::kError;
+                    }
+                    if (!checkNotOpaqueByValue(mt, m->span, "error union member")) {
+                        return TypeRegistry::kError;
+                    }
+                    members.push_back(mt);
+                }
+                return program_.types.getErrorUnion(std::move(members), tyExpr.span);
             } else if constexpr (std::is_same_v<T, ast::FnPtrTypeExpr>) {
                 std::vector<TypeId> pTypes;
                 pTypes.reserve(node.paramTypes.size());
@@ -5722,6 +5783,23 @@ bool SemanticAnalyzer::canImplicitlyCoerce(TypeId from, TypeId to) const noexcep
             if (tr.isPointer(from) && tr.get(from).ptrInfo.pointee == *textTy) return true;
         }
     }
+    // Safe structural error union widening: `E1` -> `E1 | E2` and `E1 | E2` -> `E1 | E2 | E3`
+    if (tr.isErrorUnion(to)) {
+        if (tr.findErrorUnionMember(to, from).has_value()) {
+            return true;
+        }
+        if (tr.isErrorUnion(from)) {
+            const auto &srcMembers = tr.getChoice(tr.get(from).choiceId).errorUnionMembers;
+            bool allInDst = !srcMembers.empty();
+            for (TypeId sm : srcMembers) {
+                if (!tr.findErrorUnionMember(to, sm).has_value()) {
+                    allInDst = false;
+                    break;
+                }
+            }
+            if (allInDst) return true;
+        }
+    }
     return false;
 }
 
@@ -5735,6 +5813,46 @@ hir::ExprPtr SemanticAnalyzer::coerceExpr(hir::ExprPtr expr, TypeId targetTy) {
     }
     const Span sp = expr->span;
     const auto &tr = program_.types;
+    // Structural error union widening: lift member or subset union into superset error union
+    if (tr.isErrorUnion(targetTy)) {
+        const ChoiceId dstCid = tr.get(targetTy).choiceId;
+        if (auto memberIdx = tr.findErrorUnionMember(targetTy, expr->type)) {
+            hir::ChoiceLitExpr lit;
+            lit.choiceId = dstCid;
+            lit.variantIndex = *memberIdx;
+            lit.tuplePayload = std::move(expr);
+            return std::make_unique<hir::Expr>(hir::Expr{std::move(lit), targetTy, sp});
+        }
+        if (tr.isErrorUnion(expr->type)) {
+            const ChoiceId srcCid = tr.get(expr->type).choiceId;
+            const auto srcMembers = tr.getChoice(srcCid).errorUnionMembers;
+            hir::WhenMatchExpr wm;
+            wm.subject = std::move(expr);
+            for (uint32_t i = 0; i < srcMembers.size(); ++i) {
+                const TypeId sm = srcMembers[i];
+                const auto dstIdx = tr.findErrorUnionMember(targetTy, sm);
+                if (!dstIdx.has_value()) continue;
+                pushScope();
+                const hir::LocalId payLoc =
+                    declareLocal("_eu_lift_" + std::to_string(i), sm, false, false, 0, sp);
+                popScope();
+                hir::ChoiceLitExpr lit;
+                lit.choiceId = dstCid;
+                lit.variantIndex = *dstIdx;
+                lit.tuplePayload = std::make_unique<hir::Expr>(
+                    hir::Expr{hir::LocalRef{payLoc, typeNeedsDrop(sm)}, sm, sp});
+                hir::MatchArm arm;
+                arm.kind = hir::MatchArmKind::ChoiceVariant;
+                arm.choiceId = srcCid;
+                arm.variantIndex = i;
+                arm.tupleBindLocal = payLoc;
+                arm.body = std::make_unique<hir::Expr>(hir::Expr{std::move(lit), targetTy, sp});
+                arm.span = sp;
+                wm.arms.push_back(std::move(arm));
+            }
+            return std::make_unique<hir::Expr>(hir::Expr{std::move(wm), targetTy, sp});
+        }
+    }
     if (tr.isStr(targetTy)) {
         if (auto textTy = findKitTextType(); textTy.has_value()) {
             if (auto asStrFn = findKitTextAsStrFn(*textTy); asStrFn.has_value()) {
@@ -6566,6 +6684,41 @@ hir::ExprPtr SemanticAnalyzer::checkExpr(const ast::Expr &expr, std::optional<Ty
                     }
                     return gref;
                 }
+                // Built-in compile-time target constants (`TARGET_OS`, `TARGET_ARCH`, `TARGET_PTR_BITS`)
+                if (node.name == "TARGET_OS") {
+                    std::string osName = "unknown";
+                    if (targetTriple_.isOSWindows()) osName = "windows";
+                    else if (targetTriple_.isOSLinux()) osName = "linux";
+                    else if (targetTriple_.isOSDarwin()) osName = "macos";
+                    else if (targetTriple_.isOSFreeBSD()) osName = "freebsd";
+                    return std::make_unique<hir::Expr>(
+                        hir::Expr{hir::StrConst{std::move(osName)}, TypeRegistry::kStr, expr.span});
+                }
+                if (node.name == "TARGET_ARCH") {
+                    std::string archName = "unknown";
+                    switch (targetTriple_.getArch()) {
+                    case llvm::Triple::x86_64: archName = "x86_64"; break;
+                    case llvm::Triple::aarch64:
+                    case llvm::Triple::aarch64_be: archName = "aarch64"; break;
+                    case llvm::Triple::x86: archName = "x86"; break;
+                    case llvm::Triple::arm:
+                    case llvm::Triple::armeb: archName = "arm"; break;
+                    case llvm::Triple::riscv64: archName = "riscv64"; break;
+                    case llvm::Triple::riscv32: archName = "riscv32"; break;
+                    case llvm::Triple::wasm32: archName = "wasm32"; break;
+                    case llvm::Triple::wasm64: archName = "wasm64"; break;
+                    default: archName = targetTriple_.getArchName().str(); break;
+                    }
+                    return std::make_unique<hir::Expr>(
+                        hir::Expr{hir::StrConst{std::move(archName)}, TypeRegistry::kStr, expr.span});
+                }
+                if (node.name == "TARGET_PTR_BITS") {
+                    const uint64_t ptrBits =
+                        dataLayout_ ? static_cast<uint64_t>(dataLayout_->getPointerSizeInBits())
+                                    : 64ULL;
+                    return std::make_unique<hir::Expr>(
+                        hir::Expr{hir::IntConst{ptrBits}, TypeRegistry::kI64, expr.span});
+                }
                 if (auto fnId = lookupVisibleFn(std::nullopt, node.name, expr.span, false)) {
                     const TypeId fnTy = fnIdToFnPtrType(*fnId);
                     return std::make_unique<hir::Expr>(
@@ -6644,6 +6797,19 @@ hir::ExprPtr SemanticAnalyzer::checkExpr(const ast::Expr &expr, std::optional<Ty
                 return d;
             } else if constexpr (std::is_same_v<T, ast::TryExpr>) {
                 return checkTryExpr(node, expr.span);
+            } else if constexpr (std::is_same_v<T, ast::CoalesceExpr>) {
+                return checkCoalesceExpr(node, expr.span, expected);
+            } else if constexpr (std::is_same_v<T, ast::OrElseExpr>) {
+                return checkOrElseExpr(node, expr.span, expected);
+            } else if constexpr (std::is_same_v<T, ast::ReflectFieldExpr>) {
+                auto rf = checkReflectField(node, expr.span);
+                if (!outerPlaceCtx && !shouldBorrowAsStr(rf->type) && typeNeedsDrop(rf->type) &&
+                    isAddressablePlace(*rf)) {
+                    consumePlaceAsValue(*rf, expr.span);
+                }
+                return rf;
+            } else if constexpr (std::is_same_v<T, ast::ConstForExpr>) {
+                return checkConstFor(node, expr.span);
             } else if constexpr (std::is_same_v<T, ast::FStringExpr>) {
                 return checkFStringExpr(node, expr.span);
             } else if constexpr (std::is_same_v<T, ast::FieldAccessExpr>) {
@@ -7434,6 +7600,26 @@ ast::TypeExprPtr SemanticAnalyzer::tryExprToTypeExpr(const ast::Expr &expr) cons
         }
         return nullptr;
     }
+    if (const auto *bin = std::get_if<ast::BinaryExpr>(&expr.node);
+        bin && bin->op == ast::BinaryOp::BitOr && bin->lhs && bin->rhs) {
+        auto lhsTy = tryExprToTypeExpr(*bin->lhs);
+        auto rhsTy = tryExprToTypeExpr(*bin->rhs);
+        if (!lhsTy || !rhsTy) {
+            return nullptr;
+        }
+        ast::ErrorUnionTypeExpr eu;
+        if (auto *leu = std::get_if<ast::ErrorUnionTypeExpr>(&lhsTy->node)) {
+            for (auto &m : leu->members) eu.members.push_back(std::move(m));
+        } else {
+            eu.members.push_back(std::move(lhsTy));
+        }
+        if (auto *reu = std::get_if<ast::ErrorUnionTypeExpr>(&rhsTy->node)) {
+            for (auto &m : reu->members) eu.members.push_back(std::move(m));
+        } else {
+            eu.members.push_back(std::move(rhsTy));
+        }
+        return std::make_unique<ast::TypeExpr>(ast::TypeExpr{std::move(eu), expr.span});
+    }
     if (const auto *ix = std::get_if<ast::IndexExpr>(&expr.node)) {
         auto headTy = tryExprToTypeExpr(*ix->base);
         auto argTy = tryExprToTypeExpr(*ix->index);
@@ -7498,6 +7684,28 @@ bool SemanticAnalyzer::tryExtractStaticBracketHead(const ast::Expr &baseExpr,
         }
         return isGenericTargetInMod(modules_[ait->second], outSegs[1]);
     }
+    if (outSegs.size() == 1 && allowGenericFn) {
+        // Built-in generic compiler intrinsics taking `[T]` type arguments (including type introspection).
+        static const std::unordered_set<std::string> kBuiltinGenericIntrinsics = {
+            "type_name", "field_count", "variant_count",
+            "is_int", "is_signed", "is_unsigned", "is_float", "is_bool",
+            "is_ptr", "is_slice", "is_array", "is_record", "is_choice", "is_str", "is_tuple",
+            "has_field", "has_method",
+            "bit_cast", "simd_splat", "simd_load", "simd_load_unaligned", "simd_bitcast",
+            "ptr_offset", "ptr_read", "ptr_write", "ptr_read_unaligned", "ptr_write_unaligned",
+            "ptr_read_volatile", "ptr_write_volatile", "ptr_read_nontemporal",
+            "ptr_write_nontemporal", "slice_from_raw", "drop_in_place", "forget",
+            "mem_copy", "mem_move", "assume_aligned", "black_box",
+            "select_branchless", "ct_select", "atomic_load", "atomic_load_acquire",
+            "atomic_load_relaxed", "atomic_store", "atomic_store_release",
+            "atomic_store_relaxed", "atomic_cas", "atomic_xchg",
+            "atomic_fetch_add", "atomic_fetch_sub", "atomic_fetch_and",
+            "atomic_fetch_or", "atomic_fetch_xor",
+        };
+        if (kBuiltinGenericIntrinsics.count(root) > 0) {
+            return true;
+        }
+    }
     if (isGenericTargetInMod(mod, root)) {
         return true;
     }
@@ -7509,6 +7717,36 @@ bool SemanticAnalyzer::tryExtractStaticBracketHead(const ast::Expr &baseExpr,
 
 hir::ExprPtr SemanticAnalyzer::checkFieldAccess(const ast::FieldAccessExpr &f, Span span,
                                                 std::optional<TypeId> expected) {
+    // Compile-time reflection properties inside `const for f in fields_of[T]` / `variants_of[T]`
+    if (const auto *id = std::get_if<ast::IdentExpr>(&f.base->node)) {
+        if (auto rIt = reflectBindings_.find(id->name); rIt != reflectBindings_.end()) {
+            const auto &rb = rIt->second;
+            if (f.field == "name") {
+                return std::make_unique<hir::Expr>(
+                    hir::Expr{hir::StrConst{rb.name}, TypeRegistry::kStr, span});
+            }
+            if (f.field == "index") {
+                return std::make_unique<hir::Expr>(hir::Expr{
+                    hir::IntConst{static_cast<uint64_t>(rb.index)}, TypeRegistry::kI64, span});
+            }
+            if (rb.kind == ast::ReflectKind::FieldsOf && f.field == "is_bitfield") {
+                return std::make_unique<hir::Expr>(
+                    hir::Expr{hir::BoolConst{rb.isBitfield}, TypeRegistry::kBool, span});
+            }
+            if (rb.kind == ast::ReflectKind::VariantsOf && f.field == "has_payload") {
+                return std::make_unique<hir::Expr>(
+                    hir::Expr{hir::BoolConst{rb.hasPayload}, TypeRegistry::kBool, span});
+            }
+            diags_.error("E2082",
+                         "reflection variable '" + id->name + "' has no value property named '" +
+                             f.field + "'",
+                         f.fieldSpan, {},
+                         {rb.kind == ast::ReflectKind::FieldsOf
+                              ? "valid field reflection properties are '.name', '.index', '.is_bitfield', and type '.type'"
+                              : "valid variant reflection properties are '.name', '.index', '.has_payload', and type '.payload_type'"});
+            return makeErrorExpr(span);
+        }
+    }
     // Disambiguate modern `Maybe[Text].None` / `mod.Maybe[Text].None`
     if (const auto *ix = std::get_if<ast::IndexExpr>(&f.base->node)) {
         std::vector<std::string> segs;
@@ -11584,7 +11822,109 @@ hir::ExprPtr SemanticAnalyzer::checkBlock(const ast::BlockExpr &block,
             if (program_.types.isNever(checked->type) && !divergeSpan.has_value()) {
                 divergeSpan = checked->span;
             }
+            // Warn on silently discarded fallible Outcome[T, E] values (`W2009`)
+            if (!program_.types.isError(checked->type) && program_.types.isChoice(checked->type) &&
+                !std::holds_alternative<ast::AssignExpr>(e->expr->node)) {
+                const ChoiceDef &ch =
+                    program_.types.getChoice(program_.types.get(checked->type).choiceId);
+                bool hasOk = false;
+                bool hasErr = false;
+                if (ch.variants.size() == 2) {
+                    for (const auto &v : ch.variants) {
+                        if (v.name == "Ok" && v.kind == VariantKind::Tuple) hasOk = true;
+                        else if (v.name == "Err" && v.kind == VariantKind::Tuple) hasErr = true;
+                    }
+                }
+                if (hasOk && hasErr) {
+                    diags_.warning(
+                        "W2009",
+                        "unused '" + ch.name + "' result that must be handled",
+                        stmt->span, {},
+                        {"propagate with '?', handle with 'or |e| { ... }' or 'match', or "
+                         "explicitly discard with '_ := ...'"});
+                }
+            }
             hirBlock.stmts.push_back(hir::Stmt{hir::ExprStmt{std::move(checked)}, stmt->span});
+        } else if (const auto *ed = std::get_if<ast::ErrDeferStmt>(&stmt->node)) {
+            const auto &tr = program_.types;
+            const TypeId fnRetTy = curFn().returnType;
+            bool retIsOutcome = false;
+            bool retIsMaybe = false;
+            TypeId errPayloadTy = TypeRegistry::kError;
+            if (tr.isChoice(fnRetTy)) {
+                const ChoiceDef &retCh = tr.getChoice(tr.get(fnRetTy).choiceId);
+                bool hasOk = false, hasErr = false, hasSome = false, hasNone = false;
+                for (const auto &v : retCh.variants) {
+                    if (v.name == "Ok" && v.kind == VariantKind::Tuple) hasOk = true;
+                    else if (v.name == "Err" && v.kind == VariantKind::Tuple) {
+                        hasErr = true;
+                        errPayloadTy = v.tuplePayloadType;
+                    } else if (v.name == "Some" && v.kind == VariantKind::Tuple) hasSome = true;
+                    else if (v.name == "None" && v.kind == VariantKind::Unit) hasNone = true;
+                }
+                retIsOutcome = (retCh.variants.size() == 2 && hasOk && hasErr);
+                retIsMaybe = (retCh.variants.size() == 2 && hasSome && hasNone);
+            }
+            if (!retIsOutcome && !retIsMaybe) {
+                diags_.error("E2087",
+                             "'errdefer' is only valid inside a function returning an 'Outcome' "
+                             "or 'Maybe' choice, found '" +
+                                 tr.format(fnRetTy) + "'",
+                             stmt->span, {},
+                             {"use regular 'defer' in functions without fallible return types"});
+                continue;
+            }
+            std::optional<hir::LocalId> errBindLoc;
+            pushScope();
+            if (ed->errBindName.has_value()) {
+                if (!retIsOutcome) {
+                    diags_.error("E2087",
+                                 "'errdefer |" + *ed->errBindName +
+                                     "|' requires a function returning 'Outcome[T, E]' (not 'Maybe')",
+                                 ed->errBindSpan, {},
+                                 {"remove '|" + *ed->errBindName + "|' when using 'errdefer' in a 'Maybe' function"});
+                } else {
+                    const TypeId bindTy = typeNeedsDrop(errPayloadTy)
+                                              ? program_.types.getPointer(errPayloadTy, false)
+                                              : errPayloadTy;
+                    const hir::LocalId lid =
+                        declareLocal(*ed->errBindName, bindTy, false, false, 0, ed->errBindSpan);
+                    localUsage_[lid].read = true;
+                    errBindLoc = lid;
+                }
+            }
+            ++deferDepth_;
+            auto body = checkExpr(*ed->body, TypeRegistry::kUnit);
+            --deferDepth_;
+            popScope();
+            if (!tr.isError(body->type) && !tr.isUnit(body->type) && !tr.isNever(body->type)) {
+                diags_.error("E2088",
+                             "'errdefer' body must have type 'unit', found '" +
+                                 tr.format(body->type) + "'",
+                             body->span, {},
+                             {"add ';' inside the 'errdefer' body to discard its value"});
+            }
+            ++activeCleanupDepth_;
+            hirBlock.stmts.push_back(
+                hir::Stmt{hir::DeferStmt{std::move(body), /*isErrDefer=*/true, errBindLoc},
+                          stmt->span});
+        } else if (const auto *sa = std::get_if<ast::StaticAssertStmt>(&stmt->node)) {
+            auto cv = evalConstExpr(*sa->condition, TypeRegistry::kBool);
+            if (!cv.has_value()) {
+                diags_.error("E2080",
+                             "'static_assert' condition must be a compile-time constant 'bool' "
+                             "expression",
+                             sa->condition->span);
+            } else if (cv->kind != ConstKind::Bool) {
+                diags_.error("E2080",
+                             "'static_assert' condition must evaluate to 'bool'",
+                             sa->condition->span);
+            } else if (!cv->boolVal) {
+                std::string msg = sa->message.empty()
+                                      ? "static assertion failed"
+                                      : ("static assertion failed: " + sa->message);
+                diags_.error("E2080", std::move(msg), stmt->span);
+            }
         } else if (const auto *d = std::get_if<ast::DeferStmt>(&stmt->node)) {
             ++deferDepth_;
             hir::ExprPtr hirAction;
@@ -11625,7 +11965,8 @@ hir::ExprPtr SemanticAnalyzer::checkBlock(const ast::BlockExpr &block,
             }
             --deferDepth_;
             ++activeCleanupDepth_;
-            hirBlock.stmts.push_back(hir::Stmt{hir::DeferStmt{std::move(hirAction)}, stmt->span});
+            hirBlock.stmts.push_back(
+                hir::Stmt{hir::DeferStmt{std::move(hirAction), false, hir::kInvalidLocalId}, stmt->span});
         }
     }
 
@@ -11873,6 +12214,27 @@ void SemanticAnalyzer::checkLoopContracts(const std::vector<ast::HintAttr> &attr
 hir::ExprPtr SemanticAnalyzer::checkIf(const ast::IfExpr &ifExpr, Span span,
                                        std::optional<TypeId> expected) {
     const auto &tr = program_.types;
+    if (ifExpr.isConst) {
+        auto cv = evalConstExpr(*ifExpr.condition, TypeRegistry::kBool);
+        if (!cv.has_value()) {
+            diags_.error("E2080",
+                         "'if const' condition must be a compile-time constant 'bool' expression",
+                         ifExpr.condition->span);
+            return makeErrorExpr(span);
+        }
+        if (cv->kind != ConstKind::Bool) {
+            diags_.error("E2028", "'if const' condition must evaluate to 'bool'",
+                         ifExpr.condition->span);
+            return makeErrorExpr(span);
+        }
+        if (cv->boolVal) {
+            return checkBlock(*ifExpr.thenBranch, expected);
+        }
+        if (ifExpr.elseBranch) {
+            return checkExpr(*ifExpr.elseBranch, expected);
+        }
+        return std::make_unique<hir::Expr>(hir::Expr{hir::UnitConst{}, TypeRegistry::kUnit, span});
+    }
     auto cond = checkExpr(*ifExpr.condition, TypeRegistry::kBool);
     if (!tr.isError(cond->type) && !tr.isNever(cond->type) && !tr.isBool(cond->type)) {
         std::vector<std::string> helps;
@@ -12274,9 +12636,62 @@ hir::ExprPtr SemanticAnalyzer::checkWhenMatch(const ast::WhenMatchExpr &wm, Span
                 const ChoiceDef chCopy = tr.getChoice(subjChoiceId);
                 bool choiceMatched = false;
                 bool choiceErrored = false;
-                if (const auto patCid =
-                        lookupVisibleChoice(cp->moduleAlias, cp->choiceName, cp->choiceSpan, false);
-                    patCid.has_value()) {
+                std::optional<uint32_t> resolvedErrorUnionIdx;
+                if (chCopy.isErrorUnion) {
+                    // Match an error union member by type: `case IoErr(e): ...` or `case mod.IoErr(e): ...`
+                    ast::NamedTypeExpr memTyAst;
+                    if (cp->isErrorUnionPattern) {
+                        memTyAst.moduleAlias = cp->moduleAlias;
+                        memTyAst.name = cp->variantName;
+                    } else {
+                        // Parsed as `mod.TypeName(e)` (`choiceName = mod`, `variantName = TypeName`)
+                        memTyAst.moduleAlias = cp->moduleAlias.has_value()
+                                                   ? (*cp->moduleAlias + "." + cp->choiceName)
+                                                   : cp->choiceName;
+                        memTyAst.name = cp->variantName;
+                    }
+                    // Clone typeArgs via resolveType directly if present
+                    TypeId memberTy = TypeRegistry::kError;
+                    if (cp->typeArgs.empty()) {
+                        ast::TypeExpr te{std::move(memTyAst), arm.pattern.span};
+                        memberTy = resolveType(te);
+                    } else {
+                        // Resolve generic member type with explicit type arguments
+                        std::vector<TypeId> rArgs;
+                        bool argBad = false;
+                        for (const auto &ta : cp->typeArgs) {
+                            TypeId rt = ta ? resolveType(*ta) : TypeRegistry::kError;
+                            if (tr.isError(rt)) { argBad = true; break; }
+                            rArgs.push_back(rt);
+                        }
+                        if (!argBad) {
+                            if (auto gr = lookupVisibleGenericRecord(memTyAst.moduleAlias, memTyAst.name,
+                                                                     arm.pattern.span, false)) {
+                                RecordId rid = instantiateRecord(*gr, rArgs, arm.pattern.span);
+                                if (rid != kInvalidRecordId) memberTy = program_.types.getRecord(rid).typeId;
+                            } else if (auto gc = lookupVisibleGenericChoice(memTyAst.moduleAlias, memTyAst.name,
+                                                                            arm.pattern.span, false)) {
+                                ChoiceId cid = instantiateChoice(*gc, rArgs, arm.pattern.span);
+                                if (cid != kInvalidChoiceId) memberTy = program_.types.getChoice(cid).typeId;
+                            }
+                        }
+                    }
+                    if (tr.isError(memberTy)) {
+                        choiceErrored = true;
+                    } else if (auto idxOpt = tr.findErrorUnionMember(subjTy, memberTy)) {
+                        choiceMatched = true;
+                        resolvedErrorUnionIdx = *idxOpt;
+                    } else {
+                        diags_.error("E2083",
+                                     "type '" + tr.format(memberTy) +
+                                         "' is not a member of error union '" + chCopy.name + "'",
+                                     arm.pattern.span);
+                        choiceErrored = true;
+                    }
+                } else if (const auto patCid =
+                               lookupVisibleChoice(cp->moduleAlias, cp->choiceName, cp->choiceSpan,
+                                                   false);
+                           patCid.has_value()) {
                     if (!cp->typeArgs.empty()) {
                         diags_.error("E2101",
                                      "choice '" + cp->choiceName + "' is not generic",
@@ -12331,14 +12746,16 @@ hir::ExprPtr SemanticAnalyzer::checkWhenMatch(const ast::WhenMatchExpr &wm, Span
                                  cp->choiceSpan);
                     hadError = true;
                 } else {
-                    std::optional<uint32_t> vIdx;
+                    std::optional<uint32_t> vIdx = resolvedErrorUnionIdx;
                     std::vector<std::string> varNames;
-                    for (uint32_t i = 0; i < chCopy.variants.size(); ++i) {
-                        if (chCopy.variants[i].name == cp->variantName) {
-                            vIdx = i;
-                            break;
+                    if (!vIdx.has_value()) {
+                        for (uint32_t i = 0; i < chCopy.variants.size(); ++i) {
+                            if (chCopy.variants[i].name == cp->variantName) {
+                                vIdx = i;
+                                break;
+                            }
+                            varNames.push_back(chCopy.variants[i].name);
                         }
-                        varNames.push_back(chCopy.variants[i].name);
                     }
                     if (!vIdx.has_value()) {
                         std::vector<std::string> helps;
@@ -12353,10 +12770,13 @@ hir::ExprPtr SemanticAnalyzer::checkWhenMatch(const ast::WhenMatchExpr &wm, Span
                         hadError = true;
                     } else {
                         if (coveredVariants[*vIdx]) {
-                            diags_.error("E2081",
-                                         "duplicate match pattern for variant '" + chCopy.name +
-                                             "." + cp->variantName + "'",
-                                         arm.pattern.span);
+                            const std::string dupMsg =
+                                chCopy.isErrorUnion
+                                    ? ("duplicate match pattern for error union member '" +
+                                       cp->variantName + "'")
+                                    : ("duplicate match pattern for variant '" + chCopy.name + "." +
+                                       cp->variantName + "'");
+                            diags_.error("E2081", dupMsg, arm.pattern.span);
                             hadError = true;
                         }
                         coveredVariants[*vIdx] = true;
@@ -12369,20 +12789,30 @@ hir::ExprPtr SemanticAnalyzer::checkWhenMatch(const ast::WhenMatchExpr &wm, Span
                         if (vInfo.kind == VariantKind::Unit) {
                             if (cp->hasTupleBind || cp->hasRecordFields) {
                                 diags_.error("E2084",
-                                             "unit variant '" + chCopy.name + "::" + vInfo.name +
+                                             "unit variant '" + chCopy.name + "." + vInfo.name +
                                                  "' takes no payload pattern",
                                              arm.pattern.span);
                                 hadError = true;
                             }
                         } else if (vInfo.kind == VariantKind::Tuple) {
                             if (!cp->hasTupleBind || cp->hasRecordFields) {
-                                diags_.error("E2084",
-                                             "tuple variant '" + chCopy.name + "::" + vInfo.name +
-                                                 "' requires a payload binding pattern",
-                                             arm.pattern.span, {},
-                                             {"match as '" + chCopy.name + "::" + vInfo.name +
-                                              "(val)' or '" + chCopy.name + "::" + vInfo.name +
-                                              "(_)'"});
+                                if (chCopy.isErrorUnion) {
+                                    diags_.error("E2084",
+                                                 "error union member '" + vInfo.name +
+                                                     "' requires a payload binding pattern",
+                                                 arm.pattern.span, {},
+                                                 {"match as '" + vInfo.name + "(e)' or '" +
+                                                  vInfo.name + "(_)'"});
+                                } else {
+                                    diags_.error("E2084",
+                                                 "tuple variant '" + chCopy.name + "." +
+                                                     vInfo.name +
+                                                     "' requires a payload binding pattern",
+                                                 arm.pattern.span, {},
+                                                 {"match as '" + chCopy.name + "." + vInfo.name +
+                                                  "(val)' or '" + chCopy.name + "." + vInfo.name +
+                                                  "(_)'"});
+                                }
                                 hadError = true;
                             } else if (cp->tupleBindDeref) {
                                 if (!subjectIsPtrChoice) {
@@ -14791,6 +15221,12 @@ hir::ExprPtr SemanticAnalyzer::checkClosureExpr(const ast::ClosureExpr &cl, Span
                 } else if (const auto *df = std::get_if<ast::DeferStmt>(&st->node)) {
                     if (df->condition) self(*df->condition, innerBound, self);
                     if (df->body) self(*df->body, innerBound, self);
+                } else if (const auto *ed = std::get_if<ast::ErrDeferStmt>(&st->node)) {
+                    std::unordered_set<std::string> edBound = innerBound;
+                    if (ed->errBindName.has_value()) edBound.insert(*ed->errBindName);
+                    if (ed->body) self(*ed->body, edBound, self);
+                } else if (const auto *sa = std::get_if<ast::StaticAssertStmt>(&st->node)) {
+                    if (sa->condition) self(*sa->condition, innerBound, self);
                 }
             }
             if (blk.tail) self(*blk.tail, innerBound, self);
@@ -14805,6 +15241,8 @@ hir::ExprPtr SemanticAnalyzer::checkClosureExpr(const ast::ClosureExpr &cl, Span
                 }
                 if (const auto *fa = std::get_if<ast::FieldAccessExpr>(&cur->node)) {
                     cur = fa->base.get();
+                } else if (const auto *rf = std::get_if<ast::ReflectFieldExpr>(&cur->node)) {
+                    cur = rf->base.get();
                 } else if (const auto *ix = std::get_if<ast::IndexExpr>(&cur->node)) {
                     if (ix->index) self(*ix->index, bound, self);
                     cur = ix->base.get();
@@ -14833,6 +15271,27 @@ hir::ExprPtr SemanticAnalyzer::checkClosureExpr(const ast::ClosureExpr &cl, Span
                     if (n.operand) self(*n.operand, bound, self);
                 } else if constexpr (std::is_same_v<N, ast::TryExpr>) {
                     if (n.operand) self(*n.operand, bound, self);
+                } else if constexpr (std::is_same_v<N, ast::CoalesceExpr>) {
+                    if (n.lhs) self(*n.lhs, bound, self);
+                    if (n.rhs) self(*n.rhs, bound, self);
+                } else if constexpr (std::is_same_v<N, ast::OrElseExpr>) {
+                    if (n.lhs) self(*n.lhs, bound, self);
+                    if (n.handler) {
+                        std::unordered_set<std::string> hBound = bound;
+                        if (n.errBindName.has_value()) hBound.insert(*n.errBindName);
+                        self(*n.handler, hBound, self);
+                    }
+                } else if constexpr (std::is_same_v<N, ast::ReflectFieldExpr>) {
+                    if (n.base) self(*n.base, bound, self);
+                } else if constexpr (std::is_same_v<N, ast::ConstForExpr>) {
+                    if (n.body) {
+                        std::unordered_set<std::string> cfBound = bound;
+                        cfBound.insert(n.varName);
+                        std::unordered_set<std::string> saved = std::move(bound);
+                        bound = std::move(cfBound);
+                        walkBlock(*n.body);
+                        bound = std::move(saved);
+                    }
                 } else if constexpr (std::is_same_v<N, ast::FStringExpr>) {
                     for (const auto &p : n.parts) {
                         if (p.isExpr && p.expr) self(*p.expr, bound, self);
@@ -15038,8 +15497,11 @@ hir::ExprPtr SemanticAnalyzer::checkClosureExpr(const ast::ClosureExpr &cl, Span
                 hadCaptureErr = true;
                 continue;
             }
-            const bool needsMutRef = fv.isMutated || (fv.isMethodRecv && locDecl.isMutable);
-            if (fv.isMutated && !locDecl.isMutable) {
+            const bool isMutPtrVal =
+                tr.isPointer(locDecl.type) && tr.get(locDecl.type).ptrInfo.isMutable;
+            const bool needsMutRef =
+                (fv.isMutated && !isMutPtrVal) || (fv.isMethodRecv && locDecl.isMutable);
+            if (fv.isMutated && !locDecl.isMutable && !isMutPtrVal) {
                 diags_.error("E2143",
                              "closure cannot mutate immutable variable '" + fv.name + "'", fv.span,
                              {DiagnosticNote{"'" + fv.name + "' declared immutable here",
@@ -15137,6 +15599,7 @@ hir::ExprPtr SemanticAnalyzer::checkClosureExpr(const ast::ClosureExpr &cl, Span
     const uint32_t cid = nextClosureId_++;
     const ModuleId activeMod = currentModId_;
     const auto activeTypeBinds = typeParamBindings_;
+    const auto activeReflectBinds = reflectBindings_;
     const bool outerIsConst = (syntheticFn_ != nullptr || currentFnId_ != hir::kInvalidFnId) &&
                               curFn().isConst;
 
@@ -15183,6 +15646,7 @@ hir::ExprPtr SemanticAnalyzer::checkClosureExpr(const ast::ClosureExpr &cl, Span
         auto saved = saveSemaState();
         currentModId_ = activeMod;
         typeParamBindings_ = activeTypeBinds;
+        reflectBindings_ = activeReflectBinds;
         currentFnId_ = fnId;
         pushScope();
         for (uint32_t i = 0; i < cl.params.size(); ++i) {
@@ -15264,6 +15728,7 @@ hir::ExprPtr SemanticAnalyzer::checkClosureExpr(const ast::ClosureExpr &cl, Span
         auto saved = saveSemaState();
         currentModId_ = activeMod;
         typeParamBindings_ = activeTypeBinds;
+        reflectBindings_ = activeReflectBinds;
         currentFnId_ = callFnId;
         pushScope();
         const hir::LocalId selfLoc = declareLocal("_closure_self", selfPtrTy, false, true, 0, span);
@@ -15696,12 +16161,20 @@ hir::ExprPtr SemanticAnalyzer::checkTryExpr(const ast::TryExpr &t, Span span) {
         hir::ChoiceLitExpr retNoneLit;
         retNoneLit.choiceId = retCid;
         retNoneLit.variantIndex = *retNoneIdx;
-        auto retNoneExpr = std::make_unique<hir::Expr>(hir::Expr{
+        hir::BlockExpr coldNoneBlk;
+        coldNoneBlk.stmts.push_back(hir::Stmt{
+            hir::ExprStmt{std::make_unique<hir::Expr>(hir::Expr{
+                hir::IntrinsicExpr{hir::IntrinsicKind::ErrorTracePush, TypeRegistry::kUnit, {}},
+                TypeRegistry::kUnit, span})},
+            span});
+        coldNoneBlk.tail = std::make_unique<hir::Expr>(hir::Expr{
             hir::ReturnExpr{std::make_unique<hir::Expr>(
                 hir::Expr{std::move(retNoneLit), fnRetTy, span})},
             TypeRegistry::kNever,
             span,
         });
+        auto retNoneExpr = std::make_unique<hir::Expr>(
+            hir::Expr{std::move(coldNoneBlk), TypeRegistry::kNever, span});
 
         hir::MatchArm noneArm;
         noneArm.kind = hir::MatchArmKind::ChoiceVariant;
@@ -15712,6 +16185,7 @@ hir::ExprPtr SemanticAnalyzer::checkTryExpr(const ast::TryExpr &t, Span span) {
 
         hir::WhenMatchExpr wm;
         wm.subject = std::move(op);
+        wm.isTryColdErr = true;
         wm.arms.push_back(std::move(someArm));
         wm.arms.push_back(std::move(noneArm));
         return std::make_unique<hir::Expr>(hir::Expr{std::move(wm), okValTy, span});
@@ -15736,13 +16210,52 @@ hir::ExprPtr SemanticAnalyzer::checkTryExpr(const ast::TryExpr &t, Span span) {
     const TypeId okValTy = opCh.variants[*okIdx].tuplePayloadType;
     const TypeId srcErrTy = opCh.variants[*errIdx].tuplePayloadType;
     const TypeId dstErrTy = retCh.variants[*retErrIdx].tuplePayloadType;
+    std::optional<hir::FnId> fromConvFn;
+    TypeId fromConvDstTy = dstErrTy;
     if (!canImplicitlyCoerce(srcErrTy, dstErrTy)) {
-        diags_.error("E2155",
-                     "incompatible error type for '?': operand has error '" + tr.format(srcErrTy) +
-                         "', but function returns error '" + tr.format(dstErrTy) + "'",
-                     span, {DiagnosticNote{"function declared here", curFn().span}},
-                     mismatchHelp(dstErrTy, srcErrTy));
-        return makeErrorExpr(span);
+        fromConvFn = findFromConversionMethod(dstErrTy, srcErrTy);
+        if (!fromConvFn.has_value() && tr.isErrorUnion(dstErrTy)) {
+            // Search each member of the destination error union for a unique `From` conversion.
+            const ChoiceDef &euCh = tr.getChoice(tr.get(dstErrTy).choiceId);
+            std::vector<std::pair<TypeId, hir::FnId>> matches;
+            for (const auto &v : euCh.variants) {
+                if (v.kind != VariantKind::Tuple) continue;
+                if (auto conv = findFromConversionMethod(v.tuplePayloadType, srcErrTy)) {
+                    matches.emplace_back(v.tuplePayloadType, *conv);
+                }
+            }
+            if (matches.size() == 1) {
+                fromConvDstTy = matches[0].first;
+                fromConvFn = matches[0].second;
+            } else if (matches.size() > 1) {
+                std::string candList;
+                for (size_t i = 0; i < matches.size(); ++i) {
+                    if (i > 0) candList += ", ";
+                    candList += "'" + tr.format(matches[i].first) + "'";
+                }
+                diags_.error("E2155",
+                             "ambiguous 'From' conversion for '?' from '" + tr.format(srcErrTy) +
+                                 "' into error union '" + tr.format(dstErrTy) +
+                                 "': multiple union members implement 'from' (" + candList + ")",
+                             span, {DiagnosticNote{"function declared here", curFn().span}},
+                             {"convert explicitly with 'or |e| { return Outcome.Err(TargetErr.from(e)) }'"});
+                return makeErrorExpr(span);
+            }
+        }
+        if (!fromConvFn.has_value()) {
+            std::vector<std::string> helps = mismatchHelp(dstErrTy, srcErrTy);
+            helps.push_back("use an error union return type '" + tr.format(dstErrTy) + " | " +
+                            tr.format(srcErrTy) + "', implement 'func from(e: " +
+                            tr.format(srcErrTy) + ") -> " + tr.format(dstErrTy) + "' on '" +
+                            tr.format(dstErrTy) + "', or handle inline with 'or |e| { ... }'");
+            diags_.error("E2155",
+                         "incompatible error type for '?': operand has error '" +
+                             tr.format(srcErrTy) + "', but function returns error '" +
+                             tr.format(dstErrTy) + "'",
+                         span, {DiagnosticNote{"function declared here", curFn().span}},
+                         std::move(helps));
+            return makeErrorExpr(span);
+        }
     }
 
     pushScope();
@@ -15761,31 +16274,432 @@ hir::ExprPtr SemanticAnalyzer::checkTryExpr(const ast::TryExpr &t, Span span) {
 
     hir::ExprPtr errRef = std::make_unique<hir::Expr>(
         hir::Expr{hir::LocalRef{errLoc, typeNeedsDrop(srcErrTy)}, srcErrTy, span});
-    errRef = coerceExpr(std::move(errRef), dstErrTy);
+    if (fromConvFn.has_value()) {
+        std::vector<hir::ExprPtr> convArgs;
+        convArgs.push_back(std::move(errRef));
+        errRef = std::make_unique<hir::Expr>(
+            hir::Expr{hir::CallExpr{*fromConvFn, std::move(convArgs)}, fromConvDstTy, span});
+        if (fromConvDstTy != dstErrTy) {
+            errRef = coerceExpr(std::move(errRef), dstErrTy);
+        }
+    } else {
+        errRef = coerceExpr(std::move(errRef), dstErrTy);
+    }
 
     hir::ChoiceLitExpr retErrLit;
     retErrLit.choiceId = retCid;
     retErrLit.variantIndex = *retErrIdx;
     retErrLit.tuplePayload = std::move(errRef);
 
-    hir::MatchArm errArm;
-    errArm.kind = hir::MatchArmKind::ChoiceVariant;
-    errArm.choiceId = opCid;
-    errArm.variantIndex = *errIdx;
-    errArm.tupleBindLocal = errLoc;
-    errArm.body = std::make_unique<hir::Expr>(hir::Expr{
+    hir::BlockExpr coldErrBlk;
+    coldErrBlk.stmts.push_back(hir::Stmt{
+        hir::ExprStmt{std::make_unique<hir::Expr>(hir::Expr{
+            hir::IntrinsicExpr{hir::IntrinsicKind::ErrorTracePush, TypeRegistry::kUnit, {}},
+            TypeRegistry::kUnit, span})},
+        span});
+    coldErrBlk.tail = std::make_unique<hir::Expr>(hir::Expr{
         hir::ReturnExpr{
             std::make_unique<hir::Expr>(hir::Expr{std::move(retErrLit), fnRetTy, span})},
         TypeRegistry::kNever,
         span,
     });
+
+    hir::MatchArm errArm;
+    errArm.kind = hir::MatchArmKind::ChoiceVariant;
+    errArm.choiceId = opCid;
+    errArm.variantIndex = *errIdx;
+    errArm.tupleBindLocal = errLoc;
+    errArm.body = std::make_unique<hir::Expr>(
+        hir::Expr{std::move(coldErrBlk), TypeRegistry::kNever, span});
     errArm.span = span;
 
     hir::WhenMatchExpr wm;
     wm.subject = std::move(op);
+    wm.isTryColdErr = true;
     wm.arms.push_back(std::move(okArm));
     wm.arms.push_back(std::move(errArm));
     return std::make_unique<hir::Expr>(hir::Expr{std::move(wm), okValTy, span});
+}
+
+std::optional<hir::FnId> SemanticAnalyzer::findFromConversionMethod(TypeId dstTy, TypeId srcTy) {
+    const auto &tr = program_.types;
+    if (tr.isError(dstTy) || tr.isError(srcTy)) return std::nullopt;
+    auto checkFn = [&](hir::FnId fid) -> bool {
+        if (fid >= program_.functions.size()) return false;
+        const auto &fn = program_.functions[fid];
+        return fn.paramTypes.size() == 1 && fn.paramTypes[0] == srcTy && fn.returnType == dstTy;
+    };
+    // 1. Inherent `attach DstErr { func from(e: SrcErr) -> DstErr }`
+    if (auto tIt = typeMethods_.find(dstTy); tIt != typeMethods_.end()) {
+        if (auto mIt = tIt->second.find("from"); mIt != tIt->second.end()) {
+            if (checkFn(mIt->second.fnId)) {
+                return mIt->second.fnId;
+            }
+        }
+    }
+    // 2. Trait impl `attach DstErr : From[SrcErr] { func from(e: SrcErr) -> DstErr }`
+    ensureAllGenericTraitImplsFor(dstTy);
+    if (auto tiIt = typeImplementedTraits_.find(dstTy); tiIt != typeImplementedTraits_.end()) {
+        for (TraitId tid : tiIt->second) {
+            auto implIt = traitImpls_.find(makeTraitImplKey(dstTy, tid));
+            if (implIt == traitImpls_.end()) continue;
+            if (auto mIt = implIt->second.methods.find("from");
+                mIt != implIt->second.methods.end()) {
+                if (checkFn(mIt->second.fnId)) {
+                    return mIt->second.fnId;
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+hir::ExprPtr SemanticAnalyzer::checkCoalesceExpr(const ast::CoalesceExpr &c, Span span,
+                                                 std::optional<TypeId> expected) {
+    const auto &tr = program_.types;
+    auto lhs = checkExpr(*c.lhs, std::nullopt);
+    const TypeId lhsTy = lhs->type;
+    if (tr.isError(lhsTy)) return makeErrorExpr(span);
+    if (tr.isNever(lhsTy)) return lhs;
+
+    if (!tr.isChoice(lhsTy)) {
+        diags_.error("E2156",
+                     "'?\?' operator requires a 'Maybe[T]' or 'Outcome[T, E]' operand, found '" +
+                         tr.format(lhsTy) + "'",
+                     c.lhs->span);
+        (void)checkExpr(*c.rhs, expected);
+        return makeErrorExpr(span);
+    }
+
+    const ChoiceId cid = tr.get(lhsTy).choiceId;
+    const ChoiceDef &ch = tr.getChoice(cid);
+    std::optional<uint32_t> valIdx, emptyIdx;
+    bool emptyHasPayload = false;
+    for (uint32_t i = 0; i < ch.variants.size(); ++i) {
+        const auto &v = ch.variants[i];
+        if (v.name == "Ok" && v.kind == VariantKind::Tuple) valIdx = i;
+        else if (v.name == "Err" && v.kind == VariantKind::Tuple) {
+            emptyIdx = i;
+            emptyHasPayload = true;
+        } else if (v.name == "Some" && v.kind == VariantKind::Tuple) valIdx = i;
+        else if (v.name == "None" && v.kind == VariantKind::Unit) {
+            emptyIdx = i;
+            emptyHasPayload = false;
+        }
+    }
+    if (ch.variants.size() != 2 || !valIdx.has_value() || !emptyIdx.has_value()) {
+        diags_.error("E2156",
+                     "choice '" + ch.name + "' cannot be used with '?\?' operator",
+                     c.lhs->span, {},
+                     {"'?\?' requires variants 'Some(T), None' or 'Ok(T), Err(E)'"});
+        (void)checkExpr(*c.rhs, expected);
+        return makeErrorExpr(span);
+    }
+
+    const TypeId okValTy = ch.variants[*valIdx].tuplePayloadType;
+    auto rhs = checkExpr(*c.rhs, okValTy);
+    if (!tr.isError(rhs->type) && !tr.isNever(rhs->type)) {
+        if (canImplicitlyCoerce(rhs->type, okValTy)) {
+            rhs = coerceExpr(std::move(rhs), okValTy);
+        } else {
+            diags_.error("E2020",
+                         "mismatched fallback type for '?\?': expected '" + tr.format(okValTy) +
+                             "', found '" + tr.format(rhs->type) + "'",
+                         rhs->span, {}, mismatchHelp(okValTy, rhs->type));
+            return makeErrorExpr(span);
+        }
+    }
+
+    pushScope();
+    const hir::LocalId valLoc = declareLocal("_coal_ok", okValTy, false, false, 0, span);
+    std::optional<hir::LocalId> dropErrLoc;
+    if (emptyHasPayload) {
+        const TypeId errTy = ch.variants[*emptyIdx].tuplePayloadType;
+        dropErrLoc = declareLocal("_coal_err", errTy, false, false, 0, span);
+        localUsage_[*dropErrLoc].read = true;
+    }
+    popScope();
+
+    hir::MatchArm okArm;
+    okArm.kind = hir::MatchArmKind::ChoiceVariant;
+    okArm.choiceId = cid;
+    okArm.variantIndex = *valIdx;
+    okArm.tupleBindLocal = valLoc;
+    okArm.body = std::make_unique<hir::Expr>(
+        hir::Expr{hir::LocalRef{valLoc, typeNeedsDrop(okValTy)}, okValTy, span});
+    okArm.span = span;
+
+    hir::MatchArm emptyArm;
+    emptyArm.kind = hir::MatchArmKind::ChoiceVariant;
+    emptyArm.choiceId = cid;
+    emptyArm.variantIndex = *emptyIdx;
+    emptyArm.tupleBindLocal = dropErrLoc;
+    emptyArm.body = std::move(rhs);
+    emptyArm.span = c.rhs->span;
+
+    hir::WhenMatchExpr wm;
+    wm.subject = std::move(lhs);
+    wm.isTryColdErr = true;
+    wm.arms.push_back(std::move(okArm));
+    wm.arms.push_back(std::move(emptyArm));
+    return std::make_unique<hir::Expr>(hir::Expr{std::move(wm), okValTy, span});
+}
+
+hir::ExprPtr SemanticAnalyzer::checkOrElseExpr(const ast::OrElseExpr &oe, Span span,
+                                               std::optional<TypeId> /*expected*/) {
+    const auto &tr = program_.types;
+    auto lhs = checkExpr(*oe.lhs, std::nullopt);
+    const TypeId lhsTy = lhs->type;
+    if (tr.isError(lhsTy)) return makeErrorExpr(span);
+    if (tr.isNever(lhsTy)) return lhs;
+
+    if (!tr.isChoice(lhsTy)) {
+        diags_.error("E2156",
+                     "'or' handler requires a 'Maybe[T]' or 'Outcome[T, E]' operand, found '" +
+                         tr.format(lhsTy) + "'",
+                     oe.lhs->span);
+        return makeErrorExpr(span);
+    }
+
+    const ChoiceId cid = tr.get(lhsTy).choiceId;
+    const ChoiceDef &ch = tr.getChoice(cid);
+    std::optional<uint32_t> valIdx, emptyIdx;
+    bool isOutcome = false;
+    for (uint32_t i = 0; i < ch.variants.size(); ++i) {
+        const auto &v = ch.variants[i];
+        if (v.name == "Ok" && v.kind == VariantKind::Tuple) valIdx = i;
+        else if (v.name == "Err" && v.kind == VariantKind::Tuple) {
+            emptyIdx = i;
+            isOutcome = true;
+        } else if (v.name == "Some" && v.kind == VariantKind::Tuple) valIdx = i;
+        else if (v.name == "None" && v.kind == VariantKind::Unit) {
+            emptyIdx = i;
+            isOutcome = false;
+        }
+    }
+    if (ch.variants.size() != 2 || !valIdx.has_value() || !emptyIdx.has_value()) {
+        diags_.error("E2156",
+                     "choice '" + ch.name + "' cannot be used with 'or' error handler",
+                     oe.lhs->span, {},
+                     {"'or' requires variants 'Some(T), None' or 'Ok(T), Err(E)'"});
+        return makeErrorExpr(span);
+    }
+
+    const TypeId okValTy = ch.variants[*valIdx].tuplePayloadType;
+    if (oe.errBindName.has_value() && !isOutcome) {
+        diags_.error("E2157",
+                     "'or |" + *oe.errBindName +
+                         "|' cannot bind an error payload on 'Maybe' (use 'or { ... }' instead)",
+                     oe.errBindSpan);
+        return makeErrorExpr(span);
+    }
+
+    pushScope();
+    const hir::LocalId valLoc = declareLocal("_or_ok", okValTy, false, false, 0, span);
+    popScope();
+
+    pushScope();
+    std::optional<hir::LocalId> errLoc;
+    if (isOutcome) {
+        const TypeId errTy = ch.variants[*emptyIdx].tuplePayloadType;
+        const std::string bindName = oe.errBindName.value_or("_or_err");
+        const Span bindSpan = oe.errBindName.has_value() ? oe.errBindSpan : span;
+        errLoc = declareLocal(bindName, errTy, false, false, 0, bindSpan);
+        if (!oe.errBindName.has_value()) {
+            localUsage_[*errLoc].read = true;
+        }
+    }
+    auto handlerExpr = checkExpr(*oe.handler, okValTy);
+    popScope();
+
+    if (!tr.isError(handlerExpr->type) && !tr.isNever(handlerExpr->type)) {
+        if (canImplicitlyCoerce(handlerExpr->type, okValTy)) {
+            handlerExpr = coerceExpr(std::move(handlerExpr), okValTy);
+        } else {
+            diags_.error("E2020",
+                         "mismatched type in 'or' handler: expected '" + tr.format(okValTy) +
+                             "' (or diverging control flow), found '" +
+                             tr.format(handlerExpr->type) + "'",
+                         handlerExpr->span, {}, mismatchHelp(okValTy, handlerExpr->type));
+            return makeErrorExpr(span);
+        }
+    }
+
+    hir::MatchArm okArm;
+    okArm.kind = hir::MatchArmKind::ChoiceVariant;
+    okArm.choiceId = cid;
+    okArm.variantIndex = *valIdx;
+    okArm.tupleBindLocal = valLoc;
+    okArm.body = std::make_unique<hir::Expr>(
+        hir::Expr{hir::LocalRef{valLoc, typeNeedsDrop(okValTy)}, okValTy, span});
+    okArm.span = span;
+
+    hir::MatchArm emptyArm;
+    emptyArm.kind = hir::MatchArmKind::ChoiceVariant;
+    emptyArm.choiceId = cid;
+    emptyArm.variantIndex = *emptyIdx;
+    emptyArm.tupleBindLocal = errLoc;
+    emptyArm.body = std::move(handlerExpr);
+    emptyArm.span = oe.handler->span;
+
+    hir::WhenMatchExpr wm;
+    wm.subject = std::move(lhs);
+    wm.isTryColdErr = true;
+    wm.arms.push_back(std::move(okArm));
+    wm.arms.push_back(std::move(emptyArm));
+    return std::make_unique<hir::Expr>(hir::Expr{std::move(wm), okValTy, span});
+}
+
+hir::ExprPtr SemanticAnalyzer::checkReflectField(const ast::ReflectFieldExpr &rf, Span span) {
+    const auto &tr = program_.types;
+    auto rIt = reflectBindings_.find(rf.fieldVarName);
+    if (rIt == reflectBindings_.end() || rIt->second.kind != ast::ReflectKind::FieldsOf) {
+        diags_.error("E2082",
+                     "'" + rf.fieldVarName +
+                         "' is not an active field reflection variable from 'const for ... in fields_of[T]'",
+                     rf.fieldVarSpan);
+        return makeErrorExpr(span);
+    }
+    const ReflectVarBinding rb = rIt->second;
+
+    auto base = checkPlaceExpr(*rf.base);
+    const TypeId origTy = base->type;
+    if (tr.isError(origTy)) return makeErrorExpr(span);
+    if (tr.isNever(origTy)) return base;
+
+    bool autoDeref = false;
+    TypeId effectiveTy = origTy;
+    if (tr.isPointer(origTy)) {
+        autoDeref = true;
+        effectiveTy = tr.get(origTy).ptrInfo.pointee;
+    }
+    if (!tr.isRecord(effectiveTy) || tr.get(effectiveTy).recordId != rb.ownerRecordId) {
+        const RecordDef &ownerRec = tr.getRecord(rb.ownerRecordId);
+        diags_.error("E2082",
+                     "reflective field access '.(" + rf.fieldVarName + ")' belongs to record '" +
+                         ownerRec.name + "', but receiver has type '" + tr.format(effectiveTy) + "'",
+                     span);
+        return makeErrorExpr(span);
+    }
+    return std::make_unique<hir::Expr>(hir::Expr{
+        hir::FieldAccessExpr{std::move(base), rb.ownerRecordId, static_cast<uint32_t>(rb.index),
+                             autoDeref},
+        rb.type,
+        span,
+    });
+}
+
+hir::ExprPtr SemanticAnalyzer::checkConstFor(const ast::ConstForExpr &cf, Span span) {
+    const auto &tr = program_.types;
+    const TypeId targetTy = cf.targetType ? resolveType(*cf.targetType) : TypeRegistry::kError;
+    if (tr.isError(targetTy)) {
+        return makeErrorExpr(span);
+    }
+
+    hir::BlockExpr unrolled;
+    std::optional<ReflectVarBinding> prevBinding;
+    if (auto it = reflectBindings_.find(cf.varName); it != reflectBindings_.end()) {
+        prevBinding = it->second;
+    }
+
+    if (cf.kind == ast::ReflectKind::FieldsOf) {
+        if (!tr.isRecord(targetTy)) {
+            std::vector<std::string> helps;
+            if (tr.isPointer(targetTy) && tr.isRecord(tr.get(targetTy).ptrInfo.pointee)) {
+                helps.push_back("pass the record type '" +
+                                tr.format(tr.get(targetTy).ptrInfo.pointee) +
+                                "' directly to 'fields_of[...]' rather than pointer '" +
+                                tr.format(targetTy) + "'");
+            }
+            diags_.error("E2082",
+                         "'fields_of[T]' requires a record or union type, found '" +
+                             tr.format(targetTy) + "'",
+                         cf.targetType->span, {}, std::move(helps));
+            return makeErrorExpr(span);
+        }
+        const RecordId rid = tr.get(targetTy).recordId;
+        const RecordDef recCopy = tr.getRecord(rid);
+        for (size_t i = 0; i < recCopy.fields.size(); ++i) {
+            const auto &fld = recCopy.fields[i];
+            ReflectVarBinding rb;
+            rb.kind = ast::ReflectKind::FieldsOf;
+            rb.name = fld.name;
+            rb.index = static_cast<int64_t>(i);
+            rb.type = fld.type;
+            rb.isBitfield = fld.isBitfield;
+            rb.ownerRecordId = rid;
+            reflectBindings_[cf.varName] = std::move(rb);
+            auto iterBlk = checkBlock(*cf.body, TypeRegistry::kUnit);
+            unrolled.stmts.push_back(hir::Stmt{hir::ExprStmt{std::move(iterBlk)}, cf.body->span});
+        }
+    } else {
+        if (!tr.isChoice(targetTy)) {
+            diags_.error("E2082",
+                         "'variants_of[T]' requires a choice or error union type, found '" +
+                             tr.format(targetTy) + "'",
+                         cf.targetType->span);
+            return makeErrorExpr(span);
+        }
+        const ChoiceId cid = tr.get(targetTy).choiceId;
+        const ChoiceDef chCopy = tr.getChoice(cid);
+        for (size_t i = 0; i < chCopy.variants.size(); ++i) {
+            const auto &v = chCopy.variants[i];
+            ReflectVarBinding rb;
+            rb.kind = ast::ReflectKind::VariantsOf;
+            rb.name = v.name;
+            rb.index = static_cast<int64_t>(i);
+            rb.hasPayload = (v.kind != VariantKind::Unit);
+            if (v.kind == VariantKind::Tuple) {
+                rb.type = v.tuplePayloadType;
+            } else if (v.kind == VariantKind::Record) {
+                std::vector<TypeId> fieldTys;
+                fieldTys.reserve(v.fields.size());
+                for (const auto &pf : v.fields) {
+                    fieldTys.push_back(pf.type);
+                }
+                rb.type = program_.types.getTuple(std::move(fieldTys));
+            } else {
+                rb.type = TypeRegistry::kUnit;
+            }
+            rb.ownerChoiceId = cid;
+            reflectBindings_[cf.varName] = std::move(rb);
+            auto iterBlk = checkBlock(*cf.body, TypeRegistry::kUnit);
+            unrolled.stmts.push_back(hir::Stmt{hir::ExprStmt{std::move(iterBlk)}, cf.body->span});
+        }
+    }
+
+    if (prevBinding.has_value()) {
+        reflectBindings_[cf.varName] = std::move(*prevBinding);
+    } else {
+        reflectBindings_.erase(cf.varName);
+    }
+    return std::make_unique<hir::Expr>(hir::Expr{std::move(unrolled), TypeRegistry::kUnit, span});
+}
+
+void SemanticAnalyzer::evaluateAllStaticAsserts() {
+    for (ModuleId mid = 0; mid < modules_.size(); ++mid) {
+        if (!modules_[mid].ast) continue;
+        currentModId_ = mid;
+        for (const auto &sa : modules_[mid].ast->staticAsserts) {
+            if (!sa.condition) continue;
+            auto cv = evalConstExpr(*sa.condition, TypeRegistry::kBool);
+            if (!cv.has_value()) {
+                diags_.error("E2080",
+                             "'static_assert' condition must be a compile-time constant 'bool' "
+                             "expression",
+                             sa.condition->span);
+            } else if (cv->kind != ConstKind::Bool) {
+                diags_.error("E2080",
+                             "'static_assert' condition must evaluate to 'bool'",
+                             sa.condition->span);
+            } else if (!cv->boolVal) {
+                std::string msg = sa.message.empty()
+                                      ? "static assertion failed"
+                                      : ("static assertion failed: " + sa.message);
+                diags_.error("E2080", std::move(msg), sa.span);
+            }
+        }
+    }
 }
 
 std::optional<hir::ExprPtr> SemanticAnalyzer::tryCheckBuiltinIntrinsic(
@@ -15831,6 +16745,153 @@ std::optional<hir::ExprPtr> SemanticAnalyzer::tryCheckBuiltinIntrinsic(
         }
         return t;
     };
+
+    // ---- Compile-time Typed Structural Reflection & Type Introspection (Method 2) ----
+    if (name == "type_name") {
+        if (!checkArity(0)) return makeErrorExpr(fullSpan);
+        auto tOpt = requireSingleTypeArg();
+        if (!tOpt) return makeErrorExpr(fullSpan);
+        return std::make_unique<hir::Expr>(
+            hir::Expr{hir::StrConst{tr.format(*tOpt)}, TypeRegistry::kStr, fullSpan});
+    }
+    if (name == "field_count") {
+        if (!checkArity(0)) return makeErrorExpr(fullSpan);
+        auto tOpt = requireSingleTypeArg();
+        if (!tOpt) return makeErrorExpr(fullSpan);
+        const uint64_t cnt = tr.isRecord(*tOpt)
+                                 ? static_cast<uint64_t>(tr.getRecord(tr.get(*tOpt).recordId).fields.size())
+                                 : 0ULL;
+        return std::make_unique<hir::Expr>(
+            hir::Expr{hir::IntConst{cnt}, TypeRegistry::kI64, fullSpan});
+    }
+    if (name == "variant_count") {
+        if (!checkArity(0)) return makeErrorExpr(fullSpan);
+        auto tOpt = requireSingleTypeArg();
+        if (!tOpt) return makeErrorExpr(fullSpan);
+        const uint64_t cnt = tr.isChoice(*tOpt)
+                                 ? static_cast<uint64_t>(tr.getChoice(tr.get(*tOpt).choiceId).variants.size())
+                                 : 0ULL;
+        return std::make_unique<hir::Expr>(
+            hir::Expr{hir::IntConst{cnt}, TypeRegistry::kI64, fullSpan});
+    }
+    if (name == "is_int" || name == "is_signed" || name == "is_unsigned" ||
+        name == "is_float" || name == "is_bool" || name == "is_ptr" ||
+        name == "is_slice" || name == "is_array" || name == "is_record" ||
+        name == "is_choice" || name == "is_str" || name == "is_tuple") {
+        if (!checkArity(0)) return makeErrorExpr(fullSpan);
+        auto tOpt = requireSingleTypeArg();
+        if (!tOpt) return makeErrorExpr(fullSpan);
+        const TypeId t = *tOpt;
+        bool val = false;
+        if (name == "is_int") val = tr.isConcreteInt(t);
+        else if (name == "is_signed") val = tr.isSignedInt(t);
+        else if (name == "is_unsigned") val = tr.isUnsignedInt(t);
+        else if (name == "is_float") val = tr.isConcreteFloat(t);
+        else if (name == "is_bool") val = tr.isBool(t);
+        else if (name == "is_ptr") val = tr.isPointer(t);
+        else if (name == "is_slice") val = tr.isSlice(t);
+        else if (name == "is_array") val = tr.isArray(t);
+        else if (name == "is_record") val = tr.isRecord(t);
+        else if (name == "is_choice") val = tr.isChoice(t);
+        else if (name == "is_str") val = tr.isStr(t);
+        else if (name == "is_tuple") val = tr.isTuple(t);
+        return std::make_unique<hir::Expr>(
+            hir::Expr{hir::BoolConst{val}, TypeRegistry::kBool, fullSpan});
+    }
+    if (name == "has_field") {
+        if (!checkArity(1)) return makeErrorExpr(fullSpan);
+        auto tOpt = requireSingleTypeArg();
+        if (!tOpt) return makeErrorExpr(fullSpan);
+        auto nameCv = evalConstExpr(*args[0], TypeRegistry::kStr);
+        if (!nameCv.has_value() || nameCv->kind != ConstKind::Str) {
+            diags_.error("E2082", "'has_field[T](name)' requires a compile-time string argument",
+                         args[0]->span);
+            return makeErrorExpr(fullSpan);
+        }
+        bool found = false;
+        if (tr.isRecord(*tOpt)) {
+            const auto &rec = tr.getRecord(tr.get(*tOpt).recordId);
+            for (const auto &f : rec.fields) {
+                if (f.name == nameCv->strVal) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        return std::make_unique<hir::Expr>(
+            hir::Expr{hir::BoolConst{found}, TypeRegistry::kBool, fullSpan});
+    }
+    if (name == "has_method") {
+        if (!checkArity(1)) return makeErrorExpr(fullSpan);
+        auto tOpt = requireSingleTypeArg();
+        if (!tOpt) return makeErrorExpr(fullSpan);
+        auto nameCv = evalConstExpr(*args[0], TypeRegistry::kStr);
+        if (!nameCv.has_value() || nameCv->kind != ConstKind::Str) {
+            diags_.error("E2082", "'has_method[T](name)' requires a compile-time string argument",
+                         args[0]->span);
+            return makeErrorExpr(fullSpan);
+        }
+        bool found = false;
+        if (auto tIt = typeMethods_.find(*tOpt); tIt != typeMethods_.end()) {
+            found = (tIt->second.count(nameCv->strVal) > 0);
+        }
+        if (!found) {
+            if (auto gIt = typeGenericMethods_.find(*tOpt); gIt != typeGenericMethods_.end()) {
+                found = (gIt->second.count(nameCv->strVal) > 0);
+            }
+        }
+        if (!found) {
+            ensureAllGenericTraitImplsFor(*tOpt);
+            if (auto tiIt = typeImplementedTraits_.find(*tOpt);
+                tiIt != typeImplementedTraits_.end()) {
+                for (TraitId tid : tiIt->second) {
+                    auto implIt = traitImpls_.find(makeTraitImplKey(*tOpt, tid));
+                    if (implIt != traitImpls_.end() &&
+                        implIt->second.methods.count(nameCv->strVal) > 0) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return std::make_unique<hir::Expr>(
+            hir::Expr{hir::BoolConst{found}, TypeRegistry::kBool, fullSpan});
+    }
+
+    // ---- Zero-Cost Error Return Trace Intrinsics (backed by 16-slot thread-local ring buffer) ----
+    if (name == "__stag_err_trace_depth") {
+        if (!checkNoTypeArgs() || !checkArity(0)) return makeErrorExpr(fullSpan);
+        return std::make_unique<hir::Expr>(hir::Expr{
+            hir::IntrinsicExpr{hir::IntrinsicKind::ErrorTraceDepth, TypeRegistry::kI64, {}},
+            TypeRegistry::kI64, fullSpan});
+    }
+    if (name == "__stag_err_trace_clear") {
+        if (!checkNoTypeArgs() || !checkArity(0)) return makeErrorExpr(fullSpan);
+        return std::make_unique<hir::Expr>(hir::Expr{
+            hir::IntrinsicExpr{hir::IntrinsicKind::ErrorTraceClear, TypeRegistry::kUnit, {}},
+            TypeRegistry::kUnit, fullSpan});
+    }
+    if (name == "__stag_err_trace_file" || name == "__stag_err_trace_line" ||
+        name == "__stag_err_trace_func") {
+        if (!checkNoTypeArgs() || !checkArity(1)) return makeErrorExpr(fullSpan);
+        auto idx = checkExpr(*args[0], TypeRegistry::kI64);
+        if (!tr.isError(idx->type) && !tr.isConcreteInt(idx->type)) {
+            diags_.error("E2026", "'" + name + "' requires an integer frame index", idx->span);
+            return makeErrorExpr(fullSpan);
+        }
+        idx = coerceExpr(std::move(idx), TypeRegistry::kI64);
+        std::vector<hir::ExprPtr> hargs;
+        hargs.push_back(std::move(idx));
+        const hir::IntrinsicKind k = (name == "__stag_err_trace_file")
+                                         ? hir::IntrinsicKind::ErrorTraceFile
+                                         : (name == "__stag_err_trace_line"
+                                                ? hir::IntrinsicKind::ErrorTraceLine
+                                                : hir::IntrinsicKind::ErrorTraceFunc);
+        const TypeId retTy =
+            (k == hir::IntrinsicKind::ErrorTraceLine) ? TypeRegistry::kI64 : TypeRegistry::kStr;
+        return std::make_unique<hir::Expr>(
+            hir::Expr{hir::IntrinsicExpr{k, retTy, std::move(hargs)}, retTy, fullSpan});
+    }
     auto isAtomicScalar = [&](TypeId t) -> bool {
         return tr.isConcreteInt(t) || tr.isBool(t) || tr.isPointer(t);
     };

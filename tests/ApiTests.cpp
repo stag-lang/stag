@@ -73,16 +73,18 @@ test "basic" {
     STAG_REQUIRE(parseOut.ok());
     STAG_CHECK(!parseOut.dumpAst().empty());
 
-    // Default parse rejects legacy indentation blocks with E1090; allowLegacyBlocks permits with W1001.
+    // Legacy indentation and `end` blocks are unconditionally rejected with E1090.
     const std::string legacySrc = "func f() -> i64:\n    return 1\n";
     const auto rejectedLegacy = parse(legacySrc, "legacy.stag");
     STAG_CHECK(!rejectedLegacy.ok());
     STAG_CHECK(rejectedLegacy.renderDiagnostics(false).find("E1090") != std::string::npos);
-    ParseOptions legacyOpts;
-    legacyOpts.allowLegacyBlocks = true;
-    const auto allowedLegacy = parse(legacySrc, "legacy.stag", legacyOpts);
-    STAG_CHECK(allowedLegacy.ok());
-    STAG_CHECK(allowedLegacy.renderDiagnostics(false).find("W1001") != std::string::npos);
+
+    // One-way legacy migration translates indentation/end syntax to canonical braces.
+    const auto migrated = migrateLegacy(legacySrc, "legacy.stag");
+    STAG_REQUIRE(migrated.ok());
+    STAG_CHECK(migrated.formatted.find('{') != std::string::npos);
+    const auto parsedMigrated = parse(migrated.formatted, "legacy.stag");
+    STAG_CHECK(parsedMigrated.ok());
 
     const auto symbols = collectTopLevelSymbols(parseOut.program, parseOut.sources);
     STAG_REQUIRE(symbols.size() == 4u);
@@ -105,24 +107,17 @@ test "basic" {
     STAG_CHECK_EQ(symbols[3].name, std::string("basic"));
 }
 
-STAG_TEST(api_format_and_style_config_validation) {
+STAG_TEST(api_format_and_legacy_migration) {
     const std::string messy = "func  add( a:i64,b:i64 ) -> i64 = a+b\n";
     const auto fmtOut = stag::api::format(messy, "messy.stag");
     STAG_REQUIRE(fmtOut.ok());
     STAG_CHECK_EQ(fmtOut.formatted, std::string("func add(a: i64, b: i64) -> i64 = a + b\n"));
 
-    std::string cfgErr;
-    const auto cfg = parseFormatConfig(R"({"require_return_type": true, "naming_functions": "snake_case"})",
-                                       cfgErr);
-    STAG_REQUIRE(cfg.has_value());
-    STAG_CHECK(cfgErr.empty());
-
-    const auto okStyle = checkStyle("func good_fn(x: i64) -> i64 = x\n", *cfg, "good.stag");
-    STAG_CHECK(okStyle.ok());
-
-    const auto badStyle = checkStyle("func BadName(x: i64) = x\n", *cfg, "bad.stag");
-    STAG_CHECK(!badStyle.ok());
-    STAG_CHECK(!badStyle.renderDiagnostics().empty());
+    const std::string legacyEnd = "func double_val(x: i64) -> i64:\n    return x * 2\nend\n";
+    const auto migOut = stag::api::migrateLegacy(legacyEnd, "legacy.stag");
+    STAG_REQUIRE(migOut.ok());
+    STAG_CHECK(migOut.formatted.find("func double_val(x: i64) -> i64 {\n") != std::string::npos);
+    STAG_CHECK(migOut.formatted.find("end") == std::string::npos);
 }
 
 STAG_TEST(api_load_modules_analyze_and_compile_llvm_ir) {
@@ -202,6 +197,50 @@ STAG_TEST(api_file_helpers_and_error_reporting) {
 
     std::error_code ec;
     fs::remove(tmpPath, ec);
+}
+
+STAG_TEST(api_migrate_legacy_complex_real_world_edge_cases) {
+    // Covers real-world edge cases discovered during migration of large legacy codebases:
+    //  1. Multi-line record literals inside function call parentheses `push(Rec { ... })`
+    //  2. Multi-statement semicolon lines with trailing inline `if cond: return`
+    //  3. Single-line `case PAT: if cond: stmt` inside `match`
+    //  4. Inline `if !(if c then a else b): continue` (nested `then` inside parens)
+    //  5. F-strings containing nested double quotes and brackets inside `{ ... }`
+    const std::string legacySrc = R"(record Item:
+    x: i64
+
+func ansi(s: str) -> str:
+    return s
+
+func helper(v: i64) -> (bool, i64):
+    return (v > 0, v)
+
+func test_all(flag: bool, n: i64) -> i64:
+    var acc: i64 = 0
+    for i in 0..n:
+        if !(if flag then i > 1 else i > 2): continue
+        (ok, val) := helper(i); if !ok: return 0
+        s := f"{ansi("[1;36m")}{val}{ansi("[0m")}"
+        _ := s
+        match val:
+            case 1: if flag: acc += 10
+            case _: acc += val
+    _ := helper(Item {
+        x: acc
+    }.x)
+    return acc
+
+func main() -> i32:
+    return test_all(true, 5) as i32
+)";
+
+    const auto mig = migrateLegacy(legacySrc, "legacy_complex.stag");
+    STAG_REQUIRE(mig.ok());
+    STAG_CHECK(mig.formatted.find('{') != std::string::npos);
+
+    // Must re-parse cleanly in strict brace-only mode with zero errors.
+    const auto reparsed = parse(mig.formatted, "legacy_complex.stag");
+    STAG_CHECK(reparsed.ok());
 }
 
 } // namespace

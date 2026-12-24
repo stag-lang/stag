@@ -194,7 +194,9 @@ void dumpExpr(const Expr &expr, const Program &prog, const Function &fn, std::os
                         if (e->expr) dumpExpr(*e->expr, prog, fn, os, level + 2);
                     } else if (const auto *d = std::get_if<DeferStmt>(&stmt.node)) {
                         indent(os, level + 1);
-                        os << "Defer\n";
+                        os << (d->isErrDefer ? "ErrDefer" : "Defer");
+                        if (d->errBindLocal.has_value()) os << " %" << *d->errBindLocal;
+                        os << "\n";
                         if (d->action) dumpExpr(*d->action, prog, fn, os, level + 2);
                     }
                 }

@@ -28,8 +28,7 @@ namespace stag {
 class Lexer {
 public:
     Lexer(FileId fileId, std::string_view source, DiagnosticEngine &diags,
-          uint32_t baseOffset = 0, bool trackIndentation = true,
-          std::vector<Comment> *comments = nullptr) noexcept;
+          uint32_t baseOffset = 0, std::vector<Comment> *comments = nullptr) noexcept;
 
     [[nodiscard]] std::vector<Token> tokenize();
 
@@ -57,7 +56,6 @@ private:
     size_t pos_ = 0;
     size_t lineStartOffset_ = 0;
     uint32_t baseOffset_ = 0;
-    bool trackIndentation_ = true;
     std::vector<Comment> *comments_ = nullptr;
 };
 

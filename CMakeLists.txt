@@ -61,7 +61,6 @@ add_library(stag_lib STATIC
     src/Ast.cpp
     src/Parser.cpp
     src/Formatter.cpp
-    src/FormatConfig.cpp
     src/CImporter.cpp
     src/CHeaderGen.cpp
     src/ModuleLoader.cpp

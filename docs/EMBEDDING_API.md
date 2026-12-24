@@ -13,7 +13,7 @@ This document is the complete specification for the public C++20 library interfa
 5. [Source Span Resolution and Top-Level Symbol Inspection](#5-source-span-resolution-and-top-level-symbol-inspection)
 6. [Stage 1: Lexical Analysis (`lex`)](#6-stage-1-lexical-analysis-lex)
 7. [Stage 2: Parsing and AST Construction (`parse`, `parseFile`)](#7-stage-2-parsing-and-ast-construction-parse-parsefile)
-8. [Stage 3: Formatting and Style Policy Validation (`format`, `checkStyle`)](#8-stage-3-formatting-and-style-policy-validation-format-checkstyle)
+8. [Stage 3: Canonical Formatting and One-Way Legacy Migration (`format`, `migrateLegacy`)](#8-stage-3-canonical-formatting-and-one-way-legacy-migration-format-migratelegacy)
 9. [Stage 4: Multi-Module Loading (`loadModules`, `loadModulesFromFile`)](#9-stage-4-multi-module-loading-loadmodules-loadmodulesfromfile)
 10. [Stage 5: Static Analysis, HIR, SZSM, Parallelizer, and Hints (`analyze`, `analyzeFile`)](#10-stage-5-static-analysis-hir-szsm-parallelizer-and-hints-analyze-analyzefile)
 11. [Stage 6: Code Generation and LLVM IR (`compileToLlvmIr`, `compileFileToLlvmIr`)](#11-stage-6-code-generation-and-llvm-ir-compiletollvmir-compilefiletollvmir)
@@ -33,7 +33,7 @@ flowchart LR
     S1 --> S2["stag::api::parse() / parseFile()\n-> ParseOutput (ast::Program, dumpAst)"]
     S2 --> SYM["stag::api::collectTopLevelSymbols()\n-> vector<SymbolSummary>"]
     S2 --> S3A["stag::api::format()\n-> FormatOutput (beta, E1999 check)"]
-    S2 --> S3B["stag::api::checkStyle()\n-> StyleCheckOutput (E5001..E5012)"]
+    S2 --> S3B["stag::api::migrateLegacy()\n-> FormatOutput (one-way legacy -> braces)"]
     S2 --> S4["stag::api::loadModules()\n-> ModuleLoadOutput (ModuleGraph)"]
     S4 --> S5["stag::api::analyze() / analyzeFile()\n-> AnalysisOutput (HIR, SZSM, Par, Hints)"]
     S5 --> S6["stag::api::compileToLlvmIr()\n-> CompileIrOutput (verified LLVM IR)"]
@@ -42,7 +42,7 @@ flowchart LR
 | Use Case | Recommended Entry Point(s) | Executes LLVM? |
 |---|---|---|
 | Syntax highlighter / token counter | `lex` | No |
-| Formatter / AST linter / doc extractor / symbol outline | `parse`, `parseFile`, `collectTopLevelSymbols`, `format`, `checkStyle` | No |
+| Formatter / migration / AST linter / doc extractor / symbol outline | `parse`, `parseFile`, `collectTopLevelSymbols`, `format`, `migrateLegacy` | No |
 | Dependency graph inspector | `loadModules`, `loadModulesFromFile` | No |
 | Type checker / IDE server / escape & race analyzer / hint auditor | `analyze`, `analyzeFile` | No |
 | Custom backend / IR pass / JIT / verifier | `compileToLlvmIr`, `compileFileToLlvmIr` | Yes |
@@ -79,7 +79,7 @@ target_link_libraries(my_stag_tool PRIVATE stag_lib)
 - **LLVM Dependency**: LLVM 20 or newer (`find_package(LLVM REQUIRED CONFIG)`).
 - **Exceptions**: `stag_lib` is compiled with `-fno-exceptions`. All `stag::api` functions report errors through `DiagnosticEngine` and `ok()` without throwing C++ exceptions.
 - **RTTI**: `stag_lib` propagates `-fno-rtti` when LLVM was built with `LLVM_ENABLE_RTTI=OFF`.
-- **Single-Include Header**: `#include <stag/Stag.hpp>` transitively includes all public Stag compiler headers (`Ast.hpp`, `Diagnostics.hpp`, `Driver.hpp`, `EmbeddedKit.hpp`, `FormatConfig.hpp`, `Formatter.hpp`, `HintAnalysis.hpp`, `Hir.hpp`, `Lexer.hpp`, `MemoryAnalysis.hpp`, `ModuleLoader.hpp`, `Optimizer.hpp`, `Parser.hpp`, `Sema.hpp`, `SourceManager.hpp`, `Token.hpp`, `Type.hpp`).
+- **Single-Include Header**: `#include <stag/Stag.hpp>` transitively includes all public Stag compiler headers (`Ast.hpp`, `Diagnostics.hpp`, `Driver.hpp`, `EmbeddedKit.hpp`, `Formatter.hpp`, `HintAnalysis.hpp`, `Hir.hpp`, `Lexer.hpp`, `MemoryAnalysis.hpp`, `ModuleLoader.hpp`, `Optimizer.hpp`, `Parser.hpp`, `Sema.hpp`, `SourceManager.hpp`, `Token.hpp`, `Type.hpp`).
 
 ---
 
@@ -117,7 +117,7 @@ All version values are populated at CMake configure time from the repository `VE
 
 | Function | Return Type | Description |
 |---|---|---|
-| `stag::api::version()` | `std::string_view` | Full semantic version string (e.g. `"0.1.0"` or `"1.0.0-rc.1"`). |
+| `stag::api::version()` | `std::string_view` | Full semantic version string (e.g. `"0.2.1"` or `"1.0.0-rc.1"`). |
 | `stag::api::versionMajor()` | `int` | Major version component. |
 | `stag::api::versionMinor()` | `int` | Minor version component. |
 | `stag::api::versionPatch()` | `int` | Patch version component. |
@@ -165,12 +165,14 @@ Values: `Import`, `Constant`, `Static`, `ExternGlobal`, `Record`, `Union`, `Choi
 Input (`sample.stag`):
 ```stag
 const LIMIT: i64 = 10
-pub record Vec2:
+pub record Vec2 {
     x: i64
     y: i64
+}
 pub func add(a: i64, b: i64) -> i64 = a + b
-test "basic":
+test "basic" {
     _ := add(1, 2)
+}
 ```
 
 Output (`SymbolSummary` entries):
@@ -189,7 +191,6 @@ test      basic  (pub=false, const=false) @ sample.stag:6:1-7:18
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `trackIndentation` | `bool` | `true` | Emit `TokenKind::Indent` and `TokenKind::Dedent` for indentation blocks. |
 | `captureComments` | `bool` | `true` | Record `//` and `/* ... */` comments in `LexOutput::comments`. |
 | `maxErrors` | `size_t` | `64` | Maximum diagnostic errors recorded before truncation. |
 
@@ -278,9 +279,9 @@ Program
 
 ---
 
-## 8. Stage 3: Formatting and Style Policy Validation (`format`, `checkStyle`)
+## 8. Stage 3: Canonical Formatting and One-Way Legacy Migration (`format`, `migrateLegacy`)
 
-### Formatting (`format`)
+### Canonical Formatting (`format`)
 
 ```cpp
 [[nodiscard]] FormatOutput format(std::string_view source,
@@ -288,40 +289,23 @@ Program
                                   const FormatOptions &options = {});
 ```
 
-`FormatOptions` fields: `indentWidth` (`4`), `indentStyle` (`Spaces` | `Tabs`), `blockStyle` (`Indent` | `Braces` | `End`), `semicolons` (`Optional` | `Required` | `Forbidden`). Use `FormatOptions::fromConfig(cfg)` to derive options from a `FormatConfig`.
+Stag uses a single fixed canonical format (4-space indentation, `{ ... }` brace blocks, no trailing semicolons, final trailing newline).
 
-> **Beta Status**: The formatter is currently marked beta. Before returning `success = true`, it runs an internal re-lex and re-parse verification pass (`E1999`) so parse-clean source code is never silently corrupted.
+> **Beta Status**: The formatter is currently marked beta. Before returning `success = true`, it runs an internal strict brace-only re-lex and re-parse verification pass (`E1999`) so parse-clean source code is never silently corrupted.
 
 #### Input / Output Example (`format`)
 
 Input: `func  add( a:i64,b:i64 ) -> i64 = a+b\n`
 Output (`out.formatted`): `func add(a: i64, b: i64) -> i64 = a + b\n`
 
-### Configuration & Style Validation
+### One-Way Legacy Migration (`migrateLegacy`)
 
 ```cpp
-[[nodiscard]] std::optional<FormatConfig> parseFormatConfig(std::string_view jsonText,
-                                                            std::string &errorOut);
-
-[[nodiscard]] std::optional<FormatConfig> loadFormatConfig(const std::string &configPath,
-                                                           std::string &errorOut);
-
-[[nodiscard]] std::optional<std::string> findFormatConfig(const std::string &sourcePath);
-
-[[nodiscard]] StyleCheckOutput checkStyle(std::string_view source, const FormatConfig &config,
-                                          std::string virtualPath = "<memory.stag>",
-                                          bool runtimeChecksEnabled = true);
+[[nodiscard]] FormatOutput migrateLegacy(std::string_view source,
+                                         std::string virtualPath = "<memory.stag>");
 ```
 
-#### Input / Output Example (`checkStyle`)
-
-Config JSON: `{"require_return_type": true, "naming_functions": "snake_case"}`
-Input: `func BadName(x: i64) = x\n`
-Output (`out.ok() == false`, `out.renderDiagnostics()`):
-```text
-ERROR E5007 (bad.stag:1:1): function 'BadName' must declare an explicit return type (format.json: require_return_type)
-ERROR E5010 (bad.stag:1:1): function name 'BadName' violates naming_functions policy 'snake_case'
-```
+Translates legacy indentation-based (`:`) or `end`-delimited `.stag` source code one-way into canonical `{ ... }` brace syntax and formats the result. Reverse translation is not supported.
 
 ---
 
@@ -406,7 +390,7 @@ func scale_add(dst: []mut i64, src: []i64, k: i64):
 Outputs:
 - `out.dumpMemoryReport()`:
 ```text
-=== Stag Memory & Parallelism Proof Certificates (SZSM v0.1.0) ===
+=== Stag Memory & Parallelism Proof Certificates (SZSM v0.2.1) ===
 func scale_add:
   effect: ArgMemReadWrite
   param dst ([]mut i64): writeonly nocapture
@@ -415,7 +399,7 @@ func scale_add:
 ```
 - `out.dumpParallelReport()`:
 ```text
-=== Stag Auto-Parallelization Report (v0.1.0, mode=auto) ===
+=== Stag Auto-Parallelization Report (v0.2.1, mode=auto) ===
 func scale_add:
   loop #0 (iv=i): [PARALLELIZED site #0 | PAR-PROVED: Independent] cost~8cyc/iter, min_trips=14063
     proof: Bernstein-proved: W(i) ∩ W(j) = ∅ and W(i) ∩ R(j) = ∅ for all i != j
@@ -423,7 +407,7 @@ Summary: 1 loop(s) analyzed, 1 mathematically proved parallel-safe, 1 scheduled 
 ```
 - `out.dumpHintReport()`:
 ```text
-=== Stag Optimization Hint Report (v0.1.0) ===
+=== Stag Optimization Hint Report (v0.2.1) ===
   scale_add [loop #0]: @vectorize (auto) - innermost Bernstein-proved independent/reduction loop
 Summary: 1 hint(s) (1 auto, 0 manual)
 ```
@@ -505,7 +489,7 @@ summary: 1 error, 0 warnings
 | `E1999` | Internal formatter safety re-parse check failure |
 | `E2000..E2199` / `W2001..W2099` | Semantic analyzer errors and warnings |
 | `E4001..E4009` | SZSM memory safety and borrow errors |
-| `E5000..E5012` | `format.json` configuration and style policy errors |
+| `E4011..E4018` / `W4001` | Z3 formal SMT memory verification errors and standard-mode SZSM fallback warning |
 | `E6001..E6003` / `W6001..W6008` | Optimization hint syntax errors and contradiction warnings |
 | `E8001..E8009` | Backend, target lookup, and code emission errors |
 

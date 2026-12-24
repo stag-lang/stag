@@ -35,7 +35,7 @@ namespace stag {
 namespace {
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.2.0"
+#define STAG_VERSION_STRING "0.2.1"
 #endif
 
 bool isCOrCppKeyword(std::string_view s) noexcept {

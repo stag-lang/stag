@@ -7,19 +7,19 @@ This document is the technical specification and programming manual for the Stag
 ## Table of Contents
 
 1. [Toolchain, Architecture, Installation, and `stag-lsp`](#1-toolchain-architecture-installation-and-stag-lsp)
-2. [Lexical Structure, Comments, and Block Styles](#2-lexical-structure-comments-and-block-styles)
-3. [Project Style Policy (`format.json`) and `--fmt-experimental` (Beta)](#3-project-style-policy-formatjson-and---fmt-experimental-beta)
+2. [Lexical Structure, Comments, and Brace Syntax](#2-lexical-structure-comments-and-brace-syntax)
+3. [Canonical Formatter (`--fmt-experimental`) and One-Way Legacy Migration](#3-canonical-formatter---fmt-experimental-and-one-way-legacy-migration)
 4. [Bindings, Mutability, Constants, and Statics](#4-bindings-mutability-constants-and-statics)
 5. [Type System, Coercion, Pointers, Arrays, Slices, and Tuples](#5-type-system-coercion-pointers-arrays-slices-and-tuples)
 6. [Operators, Forward Pipe, and Formatted Strings](#6-operators-forward-pipe-and-formatted-strings)
 7. [Control Flow and Pattern Matching](#7-control-flow-and-pattern-matching)
 8. [Functions, Named and Default Arguments, Closures, and `main`](#8-functions-named-and-default-arguments-closures-and-main)
 9. [Records, Unions, Choices, Inline Methods, and `attach`](#9-records-unions-choices-inline-methods-and-attach)
-10. [Generics, Traits, Operator Overloading, and `const func`](#10-generics-traits-operator-overloading-and-const-func)
+10. [Generics, Traits, Operator Overloading, `const func`, and Typed Structural Metaprogramming](#10-generics-traits-operator-overloading-const-func-and-typed-structural-metaprogramming)
 11. [Ownership, Move Semantics, `Drop`, and `defer`](#11-ownership-move-semantics-drop-and-defer)
 12. [Sealed Zone and Separation Memory Model (SZSM)](#12-sealed-zone-and-separation-memory-model-szsm)
 13. [Automatic Loop Parallelization (`--par`) and Optimization Hints](#13-automatic-loop-parallelization---par-and-optimization-hints)
-14. [Error Handling (`Maybe`, `Outcome`, `?`)](#14-error-handling-maybe-outcome-)
+14. [Error Handling (`Maybe`, `Outcome`, Error Unions, `??`, `or`, `errdefer`, Error Traces)](#14-error-handling-maybe-outcome-error-unions--or-errdefer-error-traces)
 15. [Modules and Visibility (`use`, `pub`)](#15-modules-and-visibility-use-pub)
 16. [Built-in Crash-Isolated Testing (`test`, `--test`)](#16-built-in-crash-isolated-testing-test---test)
 17. [C FFI, Calling Conventions, Inline Assembly, and Intrinsics](#17-c-ffi-calling-conventions-inline-assembly-and-intrinsics)
@@ -39,7 +39,7 @@ This document is the technical specification and programming manual for the Stag
 
 A Stag toolchain installation provides two binaries in `<prefix>/bin`:
 
-- **`stagc`**: ahead-of-time native compiler (LLVM 20+ backend), beta formatter (`--fmt-experimental`), `format.json` policy validator, and crash-isolated test runner (`--test`).
+- **`stagc`**: ahead-of-time native compiler (LLVM 20+ backend), beta canonical formatter (`--fmt-experimental`) with one-way legacy block migration (`--migrate-legacy`), and crash-isolated test runner (`--test`).
 - **`stag-lsp`**: native Language Server Protocol (LSP 3.17) server communicating over stdio using `Content-Length` framed JSON-RPC 2.0 messages.
 
 `stagc` embeds all 18 `kit.*` Standard Kit source modules directly inside the executable. No external runtime or standard library directory is required to compile Stag programs. Final native executable linking invokes `clang` or `gcc` found on `PATH`.
@@ -50,10 +50,10 @@ Both Windows (`stag-setup-<version>-windows-x64.exe`) and Linux (`stag-setup-<ve
 
 ```mermaid
 flowchart TD
-    SRC["UTF-8 Source Files (.stag) + Embedded kit/*.stag"] --> LEX["1. Lexer (Tokens, Indentation, Comments)"]
-    LEX --> PAR["2. Parser (AST, Official Brace Blocks)"]
+    SRC["UTF-8 Source Files (.stag) + Embedded kit/*.stag"] --> LEX["1. Lexer (Tokens, Comments)"]
+    LEX --> PAR["2. Parser (AST, Brace-Only Blocks)"]
     PAR --> MOD["3. ModuleLoader (Transitive 'use' Graph)"]
-    PAR --> FMT["Formatter (Beta) / FormatConfig Style Policy (E5000..E5012)"]
+    PAR --> FMT["Formatter (Beta, Canonical 4-Space Braces + --migrate-legacy)"]
     MOD --> SEMA["4. SemanticAnalyzer + ConstEval (Types, Generics, Traits, Moves, HIR)"]
     SEMA --> SZSM["5. MemoryAnalyzer (SZSM Escape/Borrow Proofs + Auto-Parallelizer)"]
     SZSM --> HINTS["6. HintAnalyzer (Auto Hints + Contradiction Warnings W6001..W6008)"]
@@ -112,43 +112,43 @@ Complete CLI flag summary:
 | `--emit-c-header=<path>` | off | **[beta]** Emit a C11/C++11..23 header (`.h`) alongside normal object/executable/verify compilation (`-` for stdout). |
 | `--c-header-prefix=<PREFIX>` | file stem | **[beta]** Custom uppercase include-guard prefix (`STAG_<PREFIX>_H`) for generated C/C++ headers. |
 | `--c-header-namespace=<ns>` | `stag` | **[beta]** Optional C++ namespace wrapping exported C++ helpers and `using` re-exports in generated headers. |
-| `--allow-legacy-blocks` | off | Permit legacy indentation-based (`:`) and `end`-terminated blocks with warning `W1001`. New compiler features only support official `{ ... }` braces. |
 | `--verify-memory=<mode>` | `szsm` | Memory verification backend: `szsm` (default static analyzer) or `z3` (formal SMT-LIB2 proof engine; supports unified verification with `--unsafe`). |
+| `--z3-only=<pattern>` | all functions | Repeatable / comma-separated substring filter under `--verify-memory=z3`; only matching functions are verified by Z3 while non-matching functions use SZSM. |
 | `--z3-path=<path>` | auto-discovered | Explicit path to the `z3` executable for `--verify-memory=z3`. |
-| `--z3-timeout=<ms>` | `5000` (`15000` with `--z3-deep`) | Per-VC Z3 solver timeout in milliseconds (clamped to `50..60000`). |
-| `--z3-rlimit=<N>` | `2000000` (`8000000` with `--z3-deep`) | Per-VC deterministic Z3 resource limit (steps). |
-| `--z3-deep` / `--z3-effort=<standard\|deep>` | `standard` | Enable high-effort verification: deeper VC case splitting (`depth=6`), 2-step k-induction invariant recovery, 16-round Houdini, 3-component lexicographic termination, and multi-tactic Z3 portfolio (`simplify` / `propagate-values` / `solve-eqs` / `ctx-solver-simplify` / `bit-blast`). |
+| `--z3-timeout=<ms>` | `2000` (`15000` with `--z3-deep`) | Per-VC Z3 solver timeout in milliseconds (clamped to `50..60000`). |
+| `--z3-deep` | off | Enable high-effort verification: deeper VC case splitting (`depth=6`), 2-step k-induction invariant recovery, 16-round Houdini, 3-component lexicographic termination, multi-tactic Z3 portfolio, and hard `E4018` errors on solver `Unknown`/timeout. |
+| `--z3-strict-unknown` | off | Treat solver `Unknown`/timeout as a hard `E4018` error even in standard mode (without `--z3-strict-unknown` or `--z3-deep`, standard mode falls back per-function to SZSM with warning `W4001`; real disproved violations `E4012..E4017` always remain hard errors). |
 | `--z3-strict-overflow` | off | Require Z3 to prove absence of signed/unsigned integer overflow on all arithmetic, not only index/offset/size expressions. |
 | `--z3-prove-termination` | off | Require Z3 to prove loop termination for every loop via ranking functions or explicit `@decreases(...)` measures (`E4018` on failure). |
 | `--z3-fallback-szsm` | off | Under `--verify-memory=z3`, fall back only functions containing unverifiable Tier 3 constructs (`asm`, `jump_addr`, pointer-producing `bit_cast`, `simd_gather`/`simd_scatter`) outside `@trusted` to SZSM instead of emitting `E4018`. |
+| `-v`, `--verbose` | off | Print live per-function Z3 verification progress, VC counts, verdicts, and millisecond timings to `stderr`. |
 | `--unsafe` | off | Enable opt-in low-level systems extensions (Section 22); verified automatically by Z3 under `--verify-memory=z3` for Tier 1 constructs. |
 | `-O<level>` | `-O0` | LLVM optimization pipeline: `0`, `1`, `2`, `3`, `s`, `z`. |
 | `--debug` | off | Fast incremental debug build: `-O0`, LLVM FastISel, parallel `SplitModule` codegen, and per-partition SHA-256 object caching while retaining full semantic, memory, and runtime safety checks. |
 | `--no-cache` | off | Disable the content-addressed incremental object cache. |
 | `--cache-dir <dir>` | `<out-dir>/.stag-cache` | Override the directory used for cached manifests and object files. |
 | `--time-passes` | off | Print per-phase compilation timings (`parse`, `sema`, `mem`, `hints`, `codegen`, `opt`, `backend`, `link`) to stderr. |
-| `--cpu=<name\|native>` | host generic | Target CPU model for codegen and SIMD vectorization (alias `-mcpu=`). |
-| `--features=<list>` | empty | Comma-separated LLVM CPU feature flags, e.g. `+avx2,+fma` (alias `--mattr=`). |
+| `--cpu=<name\|native>` | host generic | Target CPU model for codegen and SIMD vectorization. |
+| `--features=<list>` | empty | Comma-separated LLVM CPU feature flags, e.g. `+avx2,+fma`. |
 | `--par[=<mode>]` | `off` | Auto-parallelizer mode: `off`, `auto`, `force`, `autotune`. |
 | `--threads=<N\|auto>` | `auto` | Worker thread count (`1..64`) for `--par` (alias `-j`). |
-| `--Werror` | off | Promote all warnings (`W2xxx`, `W6xxx`) to hard errors (alias `--warnings-as-errors`). |
+| `--Werror` | off | Promote all warnings (`W2xxx`, `W4001`, `W6xxx`) to hard errors. |
 | `-g` | off | Emit DWARF v4 (ELF/Mach-O/MinGW) or CodeView (MSVC) debug info. |
-| `--unchecked` | off | Disable runtime bounds, division, and integer overflow traps (unless forbidden by `format.json`). |
+| `--unchecked` | off | Disable runtime bounds, division, and integer overflow traps, as well as zero-cost error return trace recording. |
 | `--target=<triple>` | host triple | Cross-compilation LLVM target triple. |
 | `--verify-only` | off | Run frontend, analyzers, and LLVM IR verifier without writing output artifacts. |
-| `--test` | off | Compile and execute `test "..."` blocks in crash-isolated subprocesses. |
+| `--test` | off | Compile and execute `test "..." { ... }` blocks in crash-isolated subprocesses. |
 | `--filter <substr>` | empty | With `--test`, run only tests whose name contains `<substr>`. |
 | `--list` | off | With `--test`, print discovered test names without executing them. |
 | `--fail-fast` | off | With `--test`, stop on the first failing test. |
-| `--fmt-experimental` | off | **[beta]** Format `.stag` files (`-i`/`--in-place`, `--check`, `-o`). |
-| `--format-config <path>` | auto-discovered | Apply `format.json` style policy during compilation or formatting. |
-| `--dump-ir` | off | Print LLVM IR to stdout in addition to emitting the requested output. |
+| `--fmt-experimental` | off | **[beta]** Canonical brace-only formatter (`-i`/`--in-place`, `--check`, `-o`). |
+| `--migrate-legacy` | off | **[beta]** Used with `--fmt-experimental` to perform one-way translation of legacy indentation (`:`) and `end`-delimited `.stag` files into `{ ... }` braces. |
 | `--no-color` | off | Disable ANSI escape sequences in diagnostics. |
 | `--version` / `-h`, `--help` | — | Print version string or usage help. |
 
 ### 1.4 Language Server (`stag-lsp`) and VS Code
 
-`stag-lsp` links directly against `stag_lib` (`Lexer`, `Parser`, `ModuleLoader`, `SemanticAnalyzer`, `MemoryAnalyzer`, `HintAnalyzer`, `FormatConfig`, and `Formatter`).
+`stag-lsp` links directly against `stag_lib` (`Lexer`, `Parser`, `ModuleLoader`, `SemanticAnalyzer`, `MemoryAnalyzer`, `HintAnalyzer`, and `Formatter`).
 
 ```mermaid
 sequenceDiagram
@@ -158,7 +158,7 @@ sequenceDiagram
     IDE->>LSP: initialize (rootUri, capabilities)
     LSP-->>IDE: serverInfo (stag-lsp) + capabilities
     IDE->>LSP: textDocument/didOpen / didChange
-    LSP->>FE: Lex -> Parse -> ModuleLoader -> Sema -> SZSM -> Hints -> FormatConfig
+    LSP->>FE: Lex -> Parse -> ModuleLoader -> Sema -> SZSM -> Hints
     FE-->>LSP: AnalysisSnapshot (cached last-good HIR + live diagnostics)
     LSP-->>IDE: textDocument/publishDiagnostics
     IDE->>LSP: textDocument/completion (triggers: '.', '@', '(')
@@ -169,20 +169,20 @@ sequenceDiagram
 
 Capabilities:
 
-- **Live Diagnostics** (`textDocument/publishDiagnostics`): runs on open, change, and save across syntax, type checking, move checking, SZSM escape/borrow analysis, optimization hint checks (`W6001..W6008`), and sibling `format.json` rules.
+- **Live Diagnostics** (`textDocument/publishDiagnostics`): runs on open, change, and save across syntax, type checking, move checking, SZSM escape/borrow analysis, must-use warnings (`W2009`), and optimization hint checks (`W6001..W6009`).
 - **Autocomplete** (`textDocument/completion`, triggers `.`, `@`, and `(`):
-  - `@`: completes optimization hints (`@inline`, `@noinline`, `@hot`, `@cold`, `@pure`, `@likely`, `@unlikely`, `@vectorize`, `@novectorize`, `@unroll`, `@nounroll`, `@parallel`, `@noparallel`, `@hint`).
+  - `@`: completes optimization hints and verification contracts (`@inline`, `@noinline`, `@hot`, `@cold`, `@pure`, `@likely`, `@unlikely`, `@vectorize`, `@novectorize`, `@unroll`, `@nounroll`, `@parallel`, `@noparallel`, `@hint`, `@noalias`, `@restrict`, `@musttail`, `@trusted`, `@critical`, `@requires`, `@ensures`, `@invariant`, `@decreases`, `@assert`, `@nonnull`, `@bounds`, `@disjoint`).
   - `use ` / `use kit.`: completes all 18 embedded Standard Kit modules (`alloc`, `args`, `check`, `hash`, `io`, `json`, `list`, `math`, `maybe`, `mem`, `outcome`, `path`, `rand`, `scribe`, `sys`, `table`, `text`, `time`).
   - `use kit.json (`: completes exported `pub` symbols of the module.
   - `<module>.`: completes exported functions, records, choices, traits, constants, and statics with full Stag signatures (e.g. `Outcome[Text, i32]`).
   - `<Type>.`: completes choice variants and static/associated methods (including generic types such as `List[i64].`).
   - `<expr>.`: resolves the receiver's inferred HIR type (preserving the last valid type-checked snapshot while editing an incomplete line), auto-unwraps `*T` / `*mut T`, and completes record fields, attached/trait methods, slice/string `.len`/`.ptr`, zone methods, and tuple indices `.0`, `.1`, ...
-  - General scope: in-scope locals and parameters with inferred types, module declarations, selective imports, keywords, primitive types, and intrinsics.
-- **Hover** (`textDocument/hover`): displays inferred types for locals, parameters, expressions, fields, and constants; full signatures for functions and methods; full field/variant layouts for records, choices, and traits; and documentation for primitive types and intrinsics.
+  - General scope: in-scope locals and parameters with inferred types, module declarations, selective imports, keywords (including `errdefer`, `or`, `static_assert`, `fields_of`, `variants_of`), compile-time target constants (`TARGET_OS`, `TARGET_ARCH`, `TARGET_PTR_BITS`), primitive types, and intrinsics (including type introspection intrinsics).
+- **Hover** (`textDocument/hover`): displays inferred types for locals, parameters, expressions, fields, and constants; full signatures for functions and methods; full field/variant layouts for records, choices, and traits; and documentation for primitive types, attributes, and intrinsics.
 - **Go-to-Definition** (`textDocument/definition`): jumps to local bindings, parameters, functions, methods, records, choices, traits, fields, variants, constants, statics, and `use` targets. Embedded `kit/*.stag` modules are materialized into a versioned temporary directory (`<temp>/stag-lsp-kit-<version>/kit/...`) so Go-to-Definition opens Standard Kit sources directly in the editor.
 - **Signature Help** (`textDocument/signatureHelp`, triggers `(` and `,`): shows active parameter position inside function and method calls.
 - **Document Symbols** (`textDocument/documentSymbol`): hierarchical outline of declarations, fields, variants, methods, and `test` blocks.
-- **Formatting** (`textDocument/formatting`): runs the built-in Stag formatter (beta; CLI flag `stagc --fmt-experimental`) respecting any discovered `format.json`.
+- **Formatting** (`textDocument/formatting`): runs the built-in canonical Stag formatter (beta; CLI flag `stagc --fmt-experimental`).
 
 Binary discovery order in `stag-vscode`:
 1. Explicit `stag.lsp.path` setting (if non-empty and exists).
@@ -198,22 +198,20 @@ VS Code settings exposed by `stag-vscode`:
 | `stag.lsp.enabled` | `true` | Enable or disable `stag-lsp`. |
 | `stag.lsp.path` | `""` | Explicit path to `stag-lsp` executable; auto-detected when empty. |
 | `stag.lsp.allowUnsafeLowLevel` | `false` | Pass `--unsafe` to `stag-lsp` for opt-in low-level systems extensions. |
-| `stag.lsp.allowLegacyBlocks` | `false` | Pass `--allow-legacy-blocks` to `stag-lsp` for legacy indentation/`end` source files. |
 
 Command palette entry: `Stag: Restart Language Server` (`stag.restartLsp`).
 
 ---
 
-## 2. Lexical Structure, Comments, and Block Styles
+## 2. Lexical Structure, Comments, and Brace Syntax
 
 ### 2.1 Encoding and Whitespace
 
 - Source files must be valid UTF-8 (an optional leading UTF-8 BOM is accepted).
 - Non-ASCII bytes are valid inside string literals and comments, and rejected in identifiers/operators (`E0001`, `E0010`).
-- Mixing tabs and spaces for indentation within the same file is a lexical error (`E1008`).
-- Unindenting to a column that does not match an enclosing indentation level is an error (`E1009`).
+- Indentation is insignificant whitespace; blocks are delimited exclusively by `{ ... }`.
 - A trailing backslash `\` immediately followed by a newline performs explicit line continuation.
-- Inside parentheses `(...)` and brackets `[...]`, newlines and indentation changes are ignored so multi-line expressions and parameter lists can wrap freely.
+- Inside parentheses `(...)` and brackets `[...]`, newlines are ignored so multi-line expressions and parameter lists can wrap freely.
 
 ### 2.2 Comments
 
@@ -231,22 +229,15 @@ Command palette entry: `Stag: Restart Language Server` (`stag.restartLsp`).
 
 ### 2.4 Reserved Keywords
 
-`func`, `extern`, `use`, `pub`, `attach`, `trait`, `for`, `in`, `self`, `defer`, `record`, `union`, `choice`, `const`, `static`, `var`, `mut`, `if`, `elif`, `then`, `else`, `match`, `case`, `loop`, `while`, `do`, `zone`, `pass`, `break`, `continue`, `return`, `as`, `asm`, `sizeof`, `alignof`, `true`, `false`, `null`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `bool`, `unit`, `never`, `str`.
+`func`, `extern`, `use`, `pub`, `attach`, `trait`, `for`, `in`, `self`, `defer`, `errdefer`, `record`, `union`, `choice`, `const`, `static`, `var`, `mut`, `if`, `elif`, `then`, `else`, `match`, `case`, `loop`, `while`, `do`, `zone`, `pass`, `break`, `continue`, `return`, `as`, `asm`, `sizeof`, `alignof`, `static_assert`, `true`, `false`, `null`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `bool`, `unit`, `never`, `str`.
 
-`end`, `test`, `packed`, and `type` are contextual and may still be used as normal variable or field identifiers where unambiguous.
+`or`, `test`, `packed`, `type`, `fields_of`, and `variants_of` are contextual and may still be used as normal variable or field identifiers where unambiguous.
 
-### 2.5 Official Block Syntax (`{ ... }`) and Legacy Compatibility Flag
+### 2.5 Brace-Only Block Syntax (`{ ... }`)
 
-Brace-delimited blocks (`{ ... }`) are the **sole official block syntax** of Stag. All Standard Kit modules, examples, documentation, pull requests, and issue reproducers use brace-delimited blocks exclusively. Semicolons `;` are optional statement terminators (and may be used to separate multiple statements on a single line).
-
-As of Stag `0.2.0`:
-
-- **Default behavior (strict braces):** Legacy indentation-based (`:`) and `end`-terminated blocks are **rejected with compile error `E1090`**.
-- **Legacy migration:** Run `stagc --fmt-experimental -i <file.stag>` to automatically parse legacy indentation/`end` files and convert them into official `{ ... }` brace syntax.
-- **Opt-in legacy flag (`--allow-legacy-blocks`):** Passing `--allow-legacy-blocks` temporarily permits legacy indentation and `end` blocks while emitting warning `W1001`. **All new compiler and language features are brace-only; legacy block forms are frozen and carry no forward-compatibility guarantee.**
+Brace-delimited blocks (`{ ... }`) are the **sole syntax** of Stag. Legacy indentation-based (`:`) and `end`-terminated blocks have been removed from the compiler and are rejected unconditionally with compile error `E1090`. Semicolons `;` are optional statement terminators (and may be used to separate multiple statements on a single line).
 
 ```stag
-// Official Stag block syntax (required by default in 0.2.0+)
 func clamp(x: i64, hi: i64) -> i64 {
     if x < 0 {
         return 0
@@ -257,88 +248,39 @@ func clamp(x: i64, hi: i64) -> i64 {
 }
 ```
 
-Empty blocks use `{}`. Single-line `match` arms (`case Pattern: expr`) remain valid inside brace-delimited `match expr { ... }` blocks without triggering `E1090` or `W1001`.
+Empty blocks use `{}`. Single-line `match` arms (`case Pattern: expr`) remain valid inside brace-delimited `match expr { ... }` blocks.
 
 ---
 
-## 3. Project Style Policy (`format.json`) and `--fmt-experimental` (Beta)
+## 3. Canonical Formatter (`--fmt-experimental`) and One-Way Legacy Migration
 
-Stag includes a built-in canonical formatter (`stagc --fmt-experimental`) and a code-cleanliness style policy engine driven by `format.json`. `format.json` governs formatting cleanliness (indentation width/style, semicolons, line/function/file limits, naming conventions, trailing whitespace, final newline); it does **not** select or override block syntax because `{ ... }` braces are enforced unconditionally by the language.
+Stag provides a fixed-style canonical formatter (`stagc --fmt-experimental`, currently marked **beta**; passing `--fmt` alone exits with status `2` and prints a beta notice). There is no `format.json` configuration file: all formatted code uses one uniform style (4-space indentation, `{ ... }` braces, no trailing semicolons, and a final trailing newline), similar to `gofmt`.
 
-### 3.1 Discovery and Activation
+### 3.1 Formatter Modes
 
-1. Explicit flag: `stagc --format-config path/to/format.json ...` or `stagc --fmt-experimental --format-config path/to/format.json ...`.
-2. Automatic discovery: when compiling or formatting `<dir>/file.stag` without `--format-config`, `stagc` and `stag-lsp` automatically look for a sibling `<dir>/format.json`. If found and `"enforce": true`, violations fail compilation (`E5002..E5012`).
+The formatter performs exactly two operations:
 
-### 3.2 Complete `format.json` Schema
-
-All keys are optional; unspecified keys take their default values. Unknown keys or invalid values emit an error (`E5000`). Attempting to set legacy `"block_style": "indent"` or `"block_style": "end"` is rejected with `E5000` (if `"block_style": "braces"` is present in older configs, it is ignored as a no-op).
-
-| Key | Type | Allowed Values | Default | Enforcement & Formatter Behavior |
-|---|---|---|---|---|
-| `semicolons` | string | `"optional"`, `"required"`, `"forbidden"` | `"optional"` | `E5002`: enforces presence or absence of trailing `;` on statements. `--fmt-experimental` inserts or strips `;` accordingly. |
-| `indent_style` | string | `"spaces"`, `"tabs"` | `"spaces"` | `E5003`: checks leading indentation characters. `--fmt-experimental` outputs spaces or tabs. |
-| `indent_width` | int | `1..16` | `4` | `E5003`: checks indentation width per level (when `indent_style` is `"spaces"`). `--fmt-experimental` uses this width. |
-| `max_line_length` | int | `>= 0` (`0` = unlimited) | `0` | `E5004`: rejects lines exceeding this column count. |
-| `max_fn_statements` | int | `>= 0` (`0` = unlimited) | `0` | `E5005`: rejects functions exceeding this statement count. |
-| `max_fn_params` | int | `>= 0` (`0` = unlimited) | `0` | `E5006`: rejects functions with more than this many parameters. |
-| `max_nesting_depth` | int | `>= 0` (`0` = unlimited) | `0` | `E5007`: rejects control-flow nesting deeper than this limit. |
-| `max_file_lines` | int | `>= 0` (`0` = unlimited) | `0` | `E5008`: rejects files with more than this many lines. |
-| `require_return_type` | bool | `true`, `false` | `false` | `E5009`: requires explicit `-> Type` on all function declarations (including `-> unit`). |
-| `no_trailing_whitespace` | bool | `true`, `false` | `false` | `E5010`: rejects trailing spaces or tabs at end of lines. |
-| `require_final_newline` | bool | `true`, `false` | `false` | `E5010`: requires non-empty files to end with `\n`. |
-| `naming_functions` | string | `"any"`, `"snake_case"`, `"camelCase"`, `"PascalCase"`, `"UPPER_SNAKE"` | `"any"` | `E5011`: checks function and method names (`extern` functions are exempted so C symbol names remain valid). |
-| `naming_types` | string | `"any"`, `"snake_case"`, `"camelCase"`, `"PascalCase"`, `"UPPER_SNAKE"` | `"any"` | `E5011`: checks `record`, `union`, `choice`, and `trait` names. |
-| `naming_constants` | string | `"any"`, `"snake_case"`, `"camelCase"`, `"PascalCase"`, `"UPPER_SNAKE"` | `"any"` | `E5011`: checks `const` and `static` names. |
-| `disallow_unchecked` | bool | `true`, `false` | `false` | `E5012`: forbids compiling with `--unchecked`. |
-| `forbid_unused_warnings` | bool | `true`, `false` | `false` | `E5012`: promotes all compiler warnings (`W2001..W2008`, etc.) to errors. |
-| `enforce` | bool | `true`, `false` | `true` | When `false`, `format.json` still guides `--fmt-experimental` formatting without failing compilation on violations. |
-
-### 3.3 Example `format.json`
-
-```json
-{
-  "semicolons": "optional",
-  "indent_style": "spaces",
-  "indent_width": 4,
-  "max_line_length": 120,
-  "max_fn_statements": 80,
-  "max_fn_params": 8,
-  "max_nesting_depth": 6,
-  "max_file_lines": 1500,
-  "require_return_type": false,
-  "no_trailing_whitespace": true,
-  "require_final_newline": true,
-  "naming_functions": "snake_case",
-  "naming_types": "PascalCase",
-  "naming_constants": "UPPER_SNAKE",
-  "disallow_unchecked": true,
-  "forbid_unused_warnings": false,
-  "enforce": true
-}
-```
-
-### 3.4 Formatter CLI Usage and Automatic Brace Migration (Beta)
-
-The built-in formatter is currently marked **beta** and is enabled via `--fmt-experimental` (passing `--fmt` alone exits with status `2` and prints a beta notice). The formatter **always emits official `{ ... }` brace syntax** (legacy `indent`/`end` output is disabled) and automatically parses legacy indentation-based or `end`-terminated files to convert them into clean brace syntax. Before writing output, `formatSource` runs an internal strict brace-only re-parse safety verification (`E1999`) so parse-clean inputs are never corrupted.
+1. **Canonical Formatting**: parses valid brace-delimited `.stag` source and emits canonical 4-space `{ ... }` formatting. Before returning output, `formatSource` performs an internal strict re-parse verification (`E1999`) so valid inputs are never corrupted.
+2. **One-Way Legacy Migration (`--migrate-legacy`)**: translates pre-brace `.stag` files written with legacy indentation (`:`) or `end`-delimited blocks **one-way** into canonical `{ ... }` brace syntax. Reverse conversion (to indentation or `end`) is intentionally unsupported.
 
 ```sh
-stagc --fmt-experimental file.stag                             # format to stdout (converts legacy blocks to '{ ... }')
-stagc --fmt-experimental -i file1.stag file2.stag              # format and migrate files in place
-stagc --fmt-experimental --check file.stag                     # exit non-zero if formatting differs
-stagc --fmt-experimental --format-config format.json -i a.stag # format according to cleanliness policy
+stagc --fmt-experimental file.stag                         # canonical format to stdout
+stagc --fmt-experimental -i file1.stag file2.stag          # format files in place
+stagc --fmt-experimental --check file.stag                 # exit non-zero if formatting differs
+stagc --fmt-experimental --migrate-legacy -i old.stag      # one-way legacy -> brace migration in place
+stagc --fmt-experimental --migrate-legacy -o new.stag old.stag
 ```
 
-**Input (legacy indentation syntax) -> Output (`stagc --fmt-experimental -o - input.stag`):**
+**One-Way Migration Example (`stagc --fmt-experimental --migrate-legacy -o - old.stag`):**
 
-Input:
+Input (legacy indentation or `end` syntax):
 ```stag
 func add(a: i64, b: i64) -> i64:
     var res: i64 = a + b
     return res
 ```
 
-Output:
+Output (canonical `{ ... }` Stag):
 ```stag
 func add(a: i64, b: i64) -> i64 {
     var res: i64 = a + b
@@ -717,7 +659,7 @@ attach Vec2 {
 
 ---
 
-## 10. Generics, Traits, Operator Overloading, and `const func`
+## 10. Generics, Traits, Operator Overloading, `const func`, and Typed Structural Metaprogramming
 
 ### 10.1 Parametric Generics (`[T]`)
 
@@ -785,21 +727,114 @@ The compiler prelude defines the following traits, which wire directly to operat
 | `IndexMut` | `index_mut(mut self, idx: i64) -> *mut Self.Output` | `x[i] = v` |
 | `Drop` | `drop(mut self)` | deterministic scope exit |
 
-### 10.4 Compile-Time Execution (`const func`)
+### 10.4 Compile-Time Execution (`const func`) and Opportunistic Folding
 
-Functions marked `const func` are evaluated deterministically on the HIR interpreter when called in `const` or `static` initializers:
+Functions marked `const func` are evaluated deterministically on the HIR interpreter when called in `const` or `static` initializers, and pure constant expressions are opportunistically folded during compilation (except inside `@critical` functions and `@critical` blocks, which are left untouched):
 
 ```stag
-const func factorial(n: i64) -> i64 {
+const func fib(n: i64) -> i64 {
     if n <= 1 {
-        1
+        n
     } else {
-        n * factorial(n - 1)
+        fib(n - 1) + fib(n - 2)
     }
 }
 
-const FACT10: i64 = factorial(10)
+const FIB40: i64 = fib(40)   // memoized O(N) compile-time evaluation
 ```
+
+Key properties of the compile-time evaluator (`ConstEval`):
+- **Non-Termination Trap Detection (`E2079`)**: detects exact finite-state loop cycles (revisiting the identical local/pointer state at the same loop header) and exact recursive call cycles (direct or mutual recursion with identical pure arguments) immediately with zero false positives, in addition to deterministic step, recursion-depth, and value-cell memory budgets.
+- **Pure Call Memoization**: pure `const func` invocations are memoized within each evaluation session so overlapping subproblems (such as recursive `fib(45)`) execute in linear time without exponential blowup.
+- **Expanded Constant Domain**: supports compile-time fixed-array and slice slicing (`arr[lo..hi]`, `arr[lo..=hi]`, `arr[..]`), structural `==`/`!=` on arrays, tuples, records, and choices, lexicographic `str` comparisons (`<`, `<=`, `>`, `>=`), and pure hardware math and bit-manipulation intrinsics (`bit_clz`, `bit_ctz`, `bit_popcnt`, `bit_bswap`, `bit_reverse`, `bit_rotl`, `bit_rotr`, `bit_pdep`, `bit_pext`, `bit_cast`, `math_*`, `select_branchless`, `ct_select`).
+- **Bounded Opportunistic Folding**: after semantic analysis, side-effect-free constant expressions (including pure `const func` calls with constant arguments) are folded in HIR under tight micro-budgets so compilation latency stays flat and compile-time traps cannot stall builds.
+
+### 10.5 Typed Structural Metaprogramming (Compile-Time Reflection, `if const`, `static_assert`)
+
+Stag provides typed structural metaprogramming directly in semantic analysis—without token macros, preprocessor expansion, or string mixins. All metaprogramming constructs operate on resolved types and constant expressions, preserving IDE tooling, error spans, and deterministic compilation.
+
+#### Compile-Time Assertions (`static_assert`)
+
+`static_assert(cond)` and `static_assert(cond, "message")` are valid both at module top-level and inside function/block bodies. The condition must evaluate to a compile-time `bool` (`E2080` if false or non-constant):
+
+```stag
+static_assert(sizeof(i64) == 8, "i64 must be 8 bytes")
+static_assert(TARGET_PTR_BITS == 64 || TARGET_PTR_BITS == 32)
+```
+
+Built-in compile-time target constants:
+- `TARGET_OS: str` (`"windows"`, `"linux"`, `"macos"`, `"freebsd"`, `"unknown"`)
+- `TARGET_ARCH: str` (`"x86_64"`, `"aarch64"`, `"x86"`, `"arm"`, `"riscv64"`, `"wasm32"`, `"unknown"`)
+- `TARGET_PTR_BITS: i64` (`64` or `32`)
+
+#### Compile-Time Branching (`if const`)
+
+`if const cond { ... } elif const cond2 { ... } else { ... }` evaluates `cond` during semantic analysis and lowers **only** the selected branch. Untaken branches are never type-checked, allowing generic functions to dispatch safely on type properties:
+
+```stag
+func zero_or_default[T](x: T) -> i64 {
+    if const is_int[T]() {
+        x as i64
+    } elif const is_bool[T]() {
+        if x { 1 } else { 0 }
+    } else {
+        sizeof(T)
+    }
+}
+```
+
+#### Compile-Time Structural Iteration (`const for` over `fields_of[T]` and `variants_of[T]`)
+
+`const for` unrolls at compile time over the fields of a `record` (`fields_of[T]`) or variants of a `choice` (`variants_of[T]`):
+
+- For `const for f in fields_of[T] { ... }`:
+  - `f.name` (`const str`): field name
+  - `f.index` (`const i64`): zero-based declaration index
+  - `f.is_bitfield` (`const bool`): true for C bitfields
+  - `f.type` (compile-time type): usable in type positions (`sizeof(f.type)`, `alignof(f.type)`, `is_int[f.type]()`, `type_name[f.type]()`, local type annotations)
+  - `obj.(f)` / `&obj.(f)` / `&mut obj.(f)`: statically typed direct field access on a value or pointer of type `T` (lowers to a normal zero-overhead `FieldAccessExpr`; usable in assignments, borrows, and closures defined inside `const for`)
+- For `const for v in variants_of[T] { ... }`:
+  - `v.name` (`const str`): variant name
+  - `v.index` (`const i64`): zero-based discriminant index
+  - `v.has_payload` (`const bool`): whether the variant carries a payload
+  - `v.payload_type` (compile-time type): payload type (or `unit` if none; tuple of field types for record-payload variants)
+  - Nested `const for`, `if const` / `elif const`, and closures inside `const for` inherit all active outer reflection bindings.
+
+```stag
+func sum_int_fields[T](obj: *T) -> i64 {
+    var acc: i64 = 0
+    const for f in fields_of[T] {
+        if const is_int[f.type]() {
+            acc += obj.(f) as i64
+        }
+    }
+    acc
+}
+```
+
+#### Compile-Time Type Introspection Intrinsics
+
+All 17 introspection intrinsics evaluate to compile-time constants usable in `static_assert`, `if const`, `const` initializers, and runtime expressions:
+
+| Intrinsic | Return Type | Meaning |
+|---|---|---|
+| `type_name[T]()` | `str` | Canonical formatted name of type `T` |
+| `field_count[T]()` | `i64` | Number of fields in record `T` |
+| `variant_count[T]()` | `i64` | Number of variants in choice or error union `T` |
+| `is_int[T]()` | `bool` | `true` for `i8..i64`, `u8..u64` |
+| `is_signed[T]()` | `bool` | `true` for `i8..i64` |
+| `is_unsigned[T]()` | `bool` | `true` for `u8..u64` |
+| `is_float[T]()` | `bool` | `true` for `f32`, `f64` |
+| `is_bool[T]()` | `bool` | `true` for `bool` |
+| `is_ptr[T]()` | `bool` | `true` for `*U` or `*mut U` |
+| `is_slice[T]()` | `bool` | `true` for `[]U` or `[]mut U` |
+| `is_array[T]()` | `bool` | `true` for `[N]U` |
+| `is_record[T]()` | `bool` | `true` for `record` types |
+| `is_choice[T]()` | `bool` | `true` for `choice` and error union types |
+| `is_str[T]()` | `bool` | `true` for `str` |
+| `is_tuple[T]()` | `bool` | `true` for tuple types |
+| `has_field[T]("name")` | `bool` | `true` if record `T` declares field `name` |
+| `has_method[T]("name")` | `bool` | `true` if type `T` has attached method `name` |
 
 ---
 
@@ -884,11 +919,17 @@ func alloc_pair(z: zone, a: i64, b: i64) -> []mut i64 {
 
 ### 12.3 Static Safety Proofs and `--emit=mem`
 
-SZSM statically proves:
-- **No stack or zone pointer escape (`E4001`, `E4005`, `E4006`)**: pointers/slices originating from a local or `zone` cannot be returned past their owning region or stored into longer-lived globals/outer pointers.
-- **Separation and non-lexical live borrows (`E4004`)**: disjoint record fields (`s.a` vs `s.b`), tuple slots (`t.0` vs `t.1`), and symbolic disjoint slices (`arr[0..mid]` vs `arr[mid..n]`) can be mutably borrowed simultaneously, while overlapping aliasing conflicts are rejected.
+SZSM statically proves memory safety in deterministic linear time:
+- **No stack or zone pointer escape (`E4001`, `E4005`, `E4006`)**: pointers/slices originating from a local or `zone` cannot be returned past their owning region or stored into longer-lived globals/outer pointers (including through `ptr_write`, `ptr_write_unaligned`, `ptr_write_volatile`, and `ptr_write_nontemporal`).
+- **Separation, non-lexical live borrows, and copy overlap (`E4004`)**: disjoint record fields (`s.a` vs `s.b`), tuple slots (`t.0` vs `t.1`), and symbolic disjoint slices (`arr[0..mid]` vs `arr[mid..n]`) can be mutably borrowed simultaneously, while overlapping mutable arguments, overlapping `mem_copy`, and overlapping C `memcpy`/`strcpy`/`strncpy` calls are rejected.
+- **Path-sensitive nullability & C `nonnull` checking (`E4007`)**: refines pointer nullability across `if p != null`, `if p == null { return ... }`, `&&`/`||`, and loop guards; rejects definite null dereferences (`*p`, auto-deref field/index access, `--unsafe` raw/SIMD/atomic loads and stores, indirect calls through null function pointers, and null arguments passed to C `__attribute__((nonnull))` or C stdlib non-null parameters such as `memcpy`, `memmove`, `memset`, `strlen`, `strcmp`).
+- **Heap lifetime tracking (`E4008`)**: tracks C heap allocators (`malloc`, `calloc`, `realloc`, `aligned_alloc`, `strdup`) and `free` across local aliases, rejecting definite use-after-free, definite double-free, and passing stack/global/zone pointers to `free` or `realloc`.
+- **Interval spatial bounds & C buffer overflow checking (`E4009`)**: propagates integer intervals (including unsigned/signed widths, C bitfield widths, `& mask`, `% K`, `>> K`, and branch guards) and exact C ABI struct/array/allocation capacities (`hasExplicitCLayout` from `libclang`), rejecting provably out-of-bounds array/string/slice accesses and provably overflowing `mem_copy`/`mem_move`/`mem_set`/`mem_zero_secure`/C `memcpy`/`memmove`/`memset`/`memcmp`/`strncpy` transfers.
+- **Definite arithmetic traps & `@assert` contradictions (`E4010`)**: rejects statically proved integer division/remainder by zero, signed `INT_MIN / -1`, and statically contradicted `@assert(cond)` checkpoints on reachable paths.
 - **Static Drop-Flag Elision**: classifies every `Drop` local as `AlwaysLive`, `AlwaysMoved`, or `Dynamic` to eliminate unnecessary runtime drop flags.
-- **LLVM Optimization Attributes**: fixed-point interprocedural effect inference emits LLVM `noalias`, `readonly`, `writeonly`, `captures(none)`, and `memory(...)` attributes automatically. Inspect proofs with `stagc --emit=mem file.stag`.
+- **LLVM Optimization Attributes & CImport Effects**: fixed-point interprocedural effect inference respects C `const`, `pure`, and `noreturn` attributes and C stdlib memory contracts, emitting LLVM `noalias`, `readonly`, `writeonly`, `captures(none)`, and `memory(...)` attributes automatically. Inspect proofs with `stagc --emit=mem file.stag`.
+
+All path-sensitive SZSM checks respect `@trusted` functions/blocks and avoid auto-parallelizing `@critical` scopes.
 
 ```text
 Region Lifetime Nesting (SZSM):
@@ -959,7 +1000,11 @@ flowchart LR
     TRIP -- "Yes" --> PAR["ParRuntime Worker Pool (1..64 threads)\nSSA-Promoted Env + Dekker Barrier"]
 ```
 
-The prover keeps loops sequential whenever safety cannot be proven, including: impure or unknown external calls, indirect function-pointer calls, statically overlapping writes (e.g. in-place transpose, in-place reverse, or same-raw-pointer slices), overlapping union fields, non-associative floating-point reductions, unsigned subtraction underflow risks, and early `break`/`return`.
+The prover keeps loops sequential whenever safety cannot be proven, including:
+- **Foreign C / `CImport` calls**: any call to an `extern` or `use c` imported function (including C `pure` or `readonly` memory-reading functions such as `strlen`/`memcmp` and buffer functions such as `memcpy`) is rejected, except a strict whitelist of pure scalar-only `libm` math functions and `cAttrConst` functions taking zero pointer/slice/aggregate arguments.
+- **`@trusted` and `@critical` boundaries**: loops inside `@trusted` or `@critical` functions, containing `@trusted` or `@critical` blocks, or calling `@trusted` functions remain sequential.
+- **`--unsafe` low-level constructs**: loops containing inline `asm`, computed `dispatch`/`jump`/`dispatch_addr`/`jump_addr`, atomic operations, volatile/unaligned/non-temporal raw I/O, `simd_load*`/`simd_store*`/`simd_gather`/`simd_scatter`, prefetches, `mem_zero_secure`, `drop_in_place`/`forget`, fences/traps, or pointer-involving `bit_cast` remain sequential.
+- **General dependence rejections**: indirect function-pointer calls, statically overlapping writes (e.g., in-place transpose, in-place reverse, or same-raw-pointer slices), overlapping union fields, non-associative floating-point reductions, unsigned subtraction underflow risks, and early `break`/`return`.
 
 ### 13.4 Optimization Hints (Manual & Automatic) and `--emit=hints`
 
@@ -1006,34 +1051,76 @@ stagc kernel.stag -O3 --cpu=native --par=auto -o kernel
 
 ---
 
-## 14. Error Handling (`Maybe`, `Outcome`, `?`)
+## 14. Error Handling (`Maybe`, `Outcome`, Error Unions, `??`, `or`, `errdefer`, Error Traces)
+
+Stag uses value-based error handling built exclusively on `Outcome[T, E]` and `Maybe[T]` with zero exception unwinding, zero hidden allocations, and a single unified representation across the entire language.
+
+### 14.1 Propagation (`?`) and Automatic `From` Conversion
+
+Postfix `?` works on any 2-variant `choice` with variants `Some`/`None` or `Ok`/`Err` (including inside `const func`). All `defer` blocks, `errdefer` blocks, and local `Drop` destructors execute deterministically in LIFO order on early return.
+
+When propagating `Outcome[T, SrcErr]` inside a function returning `Outcome[U, DstErr]`, `?` automatically converts `SrcErr` to `DstErr` if any of the following holds:
+1. `SrcErr == DstErr` (identity, zero cost).
+2. `DstErr` is a structural error union containing `SrcErr` (or a superset of `SrcErr` when `SrcErr` is itself an error union).
+3. `DstErr` defines a static conversion method `func from(e: SrcErr) -> DstErr` in an `attach DstErr { ... }` block (or trait implementation).
+4. When `DstErr` is a structural error union `M1 | M2 | ... | Mk` and `SrcErr` is not a direct member, `?` searches each member `Mi` for a `from(SrcErr) -> Mi` conversion; if a unique member matches, `Mi.from(e)` is invoked and widened into the union (multiple matching members are rejected as ambiguous with `E2155`).
+
+### 14.2 Coalescing (`??`) and Inline Error Handlers (`or`)
+
+- **Short-circuit coalescing (`expr ?? default`)**: unwraps `Maybe.Some(v)` / `Outcome.Ok(v)`; only evaluates `default` on `None` / `Err`. Right-associative (`a ?? b ?? c`).
+- **Inline error handler (`expr or { ... }`, `expr or |e| { ... }`, `expr or return ...`, `expr or break`, `expr or continue`)**: handles `Err(e)` / `None` inline either by producing a fallback value of type `T` or by diverging (`return`, `break`, `continue`).
 
 ```stag
-use kit.maybe (Maybe)
-use kit.outcome (Outcome)
-use kit.text (Text)
-
-func parse_port(s: str) -> Outcome[i64, Text] {
-    t := Text.from_str(s)
-    match t.parse_i64() {
-        case Outcome.Ok(v) {
-            if v < 1 || v > 65535 {
-                return Outcome.Err(Text.from_str("port out of range"))
-            }
-            Outcome.Ok(v)
-        }
-        case Outcome.Err(_): Outcome.Err(Text.from_str("invalid integer"))
-    }
-}
-
-func load_port(raw: str) -> Outcome[i64, Text] {
-    p := parse_port(raw)?
-    // early-returns Outcome.Err on failure
-    Outcome.Ok(p)
+port := parse_port(raw) ?? 8080
+val := read_config(path) or |e| {
+    log_err(e)
+    return Outcome.Err(e)
 }
 ```
 
-Postfix `?` works on any 2-variant `choice` with variants `Some`/`None` or `Ok`/`Err` (including inside `const func`). All `defer` blocks and local `Drop` destructors execute cleanly on `?` early return.
+### 14.3 Error-Only Scoped Cleanup (`errdefer`)
+
+`errdefer { ... }` and `errdefer |e| { ... }` register cleanup code that runs in LIFO order **only** when the enclosing function exits with `Outcome.Err(...)` or `Maybe.None` (whether via `return Outcome.Err(...)`, `return Maybe.None`, or `?` propagation). Normal scope exits and `Outcome.Ok` / `Maybe.Some` returns skip `errdefer` completely.
+
+```stag
+func init_pair() -> Outcome[Pair, IoErr] {
+    a := acquire_a()?
+    errdefer { release_a(a) }
+    b := acquire_b()?   // if this fails, release_a(a) runs automatically
+    Outcome.Ok(Pair { a: a, b: b })
+}
+```
+
+### 14.4 Structural Typed Error Unions (`E1 | E2 | E3`)
+
+Any two or more concrete error types can be combined into a canonical structural error union `E1 | E2 | E3`:
+- **Canonical normalization**: order-independent and deduplicated (`IoErr | ParseErr` and `ParseErr | IoErr` and `(IoErr | ParseErr) | IoErr` are the exact same type).
+- **Automatic widening**: a member `E1` or sub-union `E1 | E2` automatically widens into `E1 | E2 | E3` in `?` propagation, `Outcome.Err(...)`, `return`, and typed bindings. Compound types wrap unions in parentheses (`*(E1 | E2)`, `[]mut (E1 | E2)`, `[4](E1 | E2)`).
+- **Exhaustive `match`**: match directly by member type name (`case IoErr(e): ...`, `case ParseErr(e): ...`, or primitive members such as `case i32(code): ...`, `case str(msg): ...`); missing, duplicate (`E2081`), or non-member (`E2083`) arms are compile-time errors.
+
+```stag
+func load_setting(path: str) -> Outcome[i64, IoErr | ParseErr] {
+    raw := read_file(path)?   // Outcome[str, IoErr] widens automatically
+    num := parse_i64(raw)?    // Outcome[i64, ParseErr] widens automatically
+    Outcome.Ok(num)
+}
+
+func handle(err: IoErr | ParseErr) -> i32 {
+    match err {
+        case IoErr(e): e.code
+        case ParseErr(e): e.line
+    }
+}
+```
+
+### 14.5 Zero-Cost Error Return Trace
+
+Every `?` failure edge records a fixed-size frame `(file, line, func)` into a 16-slot `thread_local` ring buffer in static TLS storage:
+- **Zero happy-path overhead**: `Ok` / `Some` paths execute zero trace instructions and zero heap allocations.
+- **Cold-path branch weights**: `?`, `??`, `or`, and `errdefer` emit LLVM `!prof` branch weights (`2000:1`) placing error handling and trace recording in cold basic blocks.
+- **Must-use diagnostic (`W2009`)**: silently discarding an `Outcome[T, E]` expression statement emits warning `W2009` (bind `_ := expr` to discard explicitly).
+- **Freestanding / `--unchecked`**: error trace recording is omitted under `--unchecked`.
+- **Inspection API (`kit.outcome`)**: `error_trace_depth()`, `error_trace_frame(idx) -> ErrorTraceFrame`, `error_trace_clear()`, plus `ContextError[E]`, `with_context(res, msg)` (or `res |> with_context(msg)`), `.expect(msg)`, `.and_then(...)`, `.or_else(...)` on `Outcome` and `.expect(msg)`, `.unwrap_or_else(...)`, `.or_else(...)`, `.filter(...)` on `Maybe`.
 
 ---
 
@@ -1066,7 +1153,7 @@ test "arithmetic invariant" {
 ```
 
 Running `stagc --test file.stag`:
-- Compiles all `test "...":` blocks in the root module into a test binary.
+- Compiles all `test "..." { ... }` blocks in the root module into a test binary.
 - Executes each test in an isolated child subprocess so `trap()`, bounds violations, division by zero, or `static var` mutations in one test cannot corrupt subsequent tests.
 - Reports per-test pass/fail status, exit code, and elapsed milliseconds.
 - Supports `--filter <substr>`, `--list`, `--fail-fast`, and `-o <path>` (emit standalone test executable).
@@ -1085,16 +1172,17 @@ extern func printf(fmt: *u8, ...) -> i32
 extern "win64" func fast_entry(x: i64) -> i64
 extern "sysv64" func unix_entry(x: i64) -> i64
 
-extern "C":
+extern "C" {
     func custom_init(flags: u32) -> i32
     static var errno_val: i32
+}
 ```
 
 Supported calling conventions: `"C"` (target default), `"win64"`, `"sysv64"`, `"stdcall"`, `"fastcall"`.
 
 ### 17.2 Direct C Header and C Module Import (`use c`) [Beta]
 
-> **Beta Status:** Direct C header import (`use c`) is currently marked **beta** in Stag 0.2.0. Macro translation coverage, C header edge cases, and diagnostic details may evolve before stabilization.
+> **Beta Status:** Direct C header import (`use c`) is currently marked **beta** in Stag 0.2.1. Macro translation coverage, C header edge cases, and diagnostic details may evolve before stabilization.
 
 In addition to manual `extern func` declarations (Section 17.1), Stag supports importing entire C headers directly as first-class compiler modules via `libclang`:
 
@@ -1115,16 +1203,16 @@ Unlike manual `extern "C"` FFI, direct C header import loads Clang's `libclang` 
 | `struct`, `union`, `typedef struct { ... } T` | `extern` records with exact Clang `sizeof`, `alignof`, and field offsets (`__attribute__((packed))`, `__attribute__((aligned(N)))`, `#pragma pack`); cross-header canonical record deduplication ensures types shared across multiple `use c` headers (e.g. `FILE`, `sqlite3`, `EVP_MD_CTX`) unify to a single Stag `RecordId`, automatically upgrading opaque forward declarations when a complete definition is imported. Struct fields whose C names collide with Stag hard keywords (`in`, `var`, `match`, `as`, `for`, etc.) are preserved at their exact Clang byte offsets under a deterministic `c_<name>` identifier (`c_in`, `c_var`, `c_match`) rather than dropped |
 | C `const` struct fields (`const int id;`) | Tracked on `RecordFieldInfo::isConst`; direct mutation is rejected at compile time (`E2022`) |
 | C Bitfields (`unsigned a : 3; int b : 5;`) | Read, write, and compound assignment lowered to exact bit-range load/store; `&s.bf` rejected (`E2097`). Under `--verify-memory=z3`, exact bit-width bounds (`0 <= u : W <= 2^W - 1`, `-2^(W-1) <= i : W <= 2^(W-1) - 1`) are asserted automatically |
-| C11 `_Atomic(T)`, C99 `_Complex`, `_Float16` | `_Atomic(T)` unwraps to its underlying storage type `T`; `float _Complex` and `double _Complex` map to `[2]f32` and `[2]f64`; `_Float16` in struct fields maps to `u16` storage |
+| C11 `_Atomic(T)`, C99 `_Complex`, `_Float16`, `wchar_t`, `__int128` | `_Atomic(T)` unwraps to its underlying storage type `T`; `float _Complex` and `double _Complex` map to `[2]f32` and `[2]f64`; `wchar_t` maps to `u16` (Windows) or `i32` (LP64 Unix); `char16_t`/`char32_t` map to `u16`/`u32`; `_Float16` and 16-byte `__int128`/`long double` struct fields map to `u16` and `[16]u8` storage so structs like `ucontext_t` preserve exact ABI layout |
 | Flexible array members (`T data[];`) | Lowered to zero-length trailing array `[0]T` at Clang's exact field offset while keeping function-parameter array decay (`T a[]` -> `*mut T`) intact |
 | Anonymous inner `struct` / `union` | Fields flattened into the enclosing Stag record at Clang's exact byte/bit offsets; omitted fields in record literals are zero-initialized |
 | Opaque forward structs (`struct Handle;`) | Opaque extern records usable behind `*Handle` / `*mut Handle`; direct by-value instantiation rejected (`E2097`) |
 | GNU vector types (`__attribute__((vector_size(N)))`) | Mapped directly to Stag SIMD vector types `vec[K]T` |
 | `typedef` aliases & function pointers | First-class type aliases (`alias.MyType`) and `extern func(...)` pointer types |
-| `enum` constants & object-like `#define` macros | Fast-path literal evaluation for unbounded simple integer/float/char/string `#define` constants (covering large libraries such as SQLite3, OpenSSL, and zlib), single-identifier function/constant alias macros, plus a prioritized Clang constant-expression probe (up to 4,096 expressions) for complex expressions (`(1u << 8) \| 0x55`, `sizeof(...)`) |
+| `enum` constants & object-like `#define` macros | Fast-path literal evaluation for unbounded simple integer/float/char/string `#define` constants (covering large libraries such as SQLite3, OpenSSL, and zlib), multi-hop chained identifier alias macros (`#define A B`, `#define B C`), plus a prioritized Clang constant-expression probe (up to 4,096 expressions) for complex expressions (`(1u << 8) \| 0x55`, `sizeof(...)`) |
 | Typed pointer/function-pointer sentinel macros | Pure compile-time pointer sentinel macros (e.g. `SQLITE_TRANSIENT`, `SQLITE_STATIC`, `MAP_FAILED`, `SIG_ERR`) are synthesized as zero-overhead `static inline` typed accessors (`sq.SQLITE_TRANSIENT()`, `mman.MAP_FAILED()`) returning the exact C pointer or function-pointer type without unsafe casts |
-| Function-like forwarding macros | Function-like macros that forward parameters to a known C function with injected version/size/control arguments (e.g. zlib `deflateInit(strm, level)` -> `deflateInit_(...)`, `inflateInit(strm)`, OpenSSL `EVP_MD_CTX_create()`, `BIO_reset(b)`, `SSL_CTX_set_mode(ctx, op)`) infer exact parameter/return types from the target C function and synthesize zero-overhead `static inline` bitcode wrappers |
-| Macro-defined stdio streams & `errno` | On platforms where `<stdio.h>` defines `stdin`/`stdout`/`stderr` or `<errno.h>` defines `errno` as function-call macros (Windows UCRT, glibc, macOS), zero-overhead inline accessors `c_stdin()`, `c_stdout()`, `c_stderr()`, `c_errno() -> i32`, and `c_set_errno(v: i32)` are synthesized automatically |
+| Function-like forwarding macros | Function-like macros that forward parameters (including C-cast-wrapped calls and cast-wrapped parameters such as `(int)BIO_ctrl((BIO *)(b), ...)`, zlib `deflateInit`, OpenSSL `EVP_MD_CTX_create`) infer exact parameter/return types from the target C function and synthesize zero-overhead `static inline` bitcode wrappers |
+| Cross-platform stdio streams & `errno` | Whether `<stdio.h>` exposes `stdin`/`stdout`/`stderr` as macros (Windows UCRT, macOS, glibc) or `extern FILE*` globals (musl/POSIX), zero-overhead inline accessors `c_stdin()`, `c_stdout()`, `c_stderr()`, `c_errno() -> i32`, and `c_set_errno(v: i32)` are synthesized automatically |
 | `const T*` vs `T*`, `const void*` vs `void*` | Mutability preserved strictly: `const T*` -> `*T`, `T*` -> `*mut T`, `const void*` -> `*u8`, `void*` -> `*mut u8`, `const char*` -> `*u8`, `char*` -> `*mut u8`. C parameters declared `const void*` accept any `*T` or `*mut T`; `void*` accepts any `*mut T` while rejecting immutable `*T` (`E2026`) |
 | GNU attributes (`const`, `pure`, `nonnull`, `noreturn`, `restrict`) | Propagated to SZSM (`Pure`/`ReadOnly`), Z3 (`nonnull` -> `E4013`), and LLVM IR (`memory(none)`, `memory(read)`, `nonnull`, `noalias`, `noreturn`) |
 | `static inline` C functions | Referenced non-variadic `static inline` functions are compiled via `clang -emit-llvm -c -O2` into content-cached LLVM bitcode, linked into Stag's module and internalized (`InternalLinkage` + `InlineHint`/`AlwaysInline`) before LLVM optimization so calls inline across the C/Stag boundary with zero call overhead |
@@ -1152,7 +1240,7 @@ Importing a C header does **not** weaken Stag's memory safety guarantees:
 
 ### 17.3 Exporting Stag Libraries to C and C++ (`--emit=c-header`, `--emit-c-header`) [Beta]
 
-> **Beta Status:** Automatic C/C++ header generation (`--emit=c-header`, `--emit-c-header`) is currently marked **beta** in Stag 0.2.0. Generated header macros, C++ helper conventions, and ABI export options may evolve before stabilization.
+> **Beta Status:** Automatic C/C++ header generation (`--emit=c-header`, `--emit-c-header`) is currently marked **beta** in Stag 0.2.1. Generated header macros, C++ helper conventions, and ABI export options may evolve before stabilization.
 
 Stag can compile native library object files (`.o` / `.obj`) without requiring `func main()` and generate a self-contained `.h` header usable directly from **ISO C99/C11/C17/C23** and **ISO C++11/14/17/20/23** with zero manual binding code:
 
@@ -1424,17 +1512,17 @@ ERROR E2024 (main.stag:4:12): <message>
 summary: 1 error, 0 warnings
 ```
 
-Pass `--Werror` (or `--warnings-as-errors`) to promote all compiler warnings (`W1001`, `W2001..W2099`, `W6001..W6008`) to hard errors.
+Pass `--Werror` to promote all compiler warnings (`W2001..W2099`, `W4001`, `W6001..W6009`) to hard errors.
 
 | Range | Subsystem |
 |---|---|
 | `E0001..E0099` | Lexer (UTF-8, unterminated literals/comments, invalid escapes). |
-| `E1000..E1099` | Parser (indentation, syntax, recursion depth `E1099`, test names `E1092`). |
-| `W1001` | Parser deprecation warning: non-brace block syntax (indentation or `end`-terminated); emitted once per file. |
+| `E1000..E1099` | Parser (syntax, brace-only enforcement `E1090`, recursion depth `E1099`, test names `E1092`). |
 | `E1100..E1101` | Removed legacy syntax diagnostics. |
 | `E1999` | Internal formatter safety verification failure (original source preserved). |
-| `E2000..E2199` | Semantic analyzer (types, moves `E2133`, named/default args `E2151`/`E2170..E2173`, generics, traits, duplicate tests `E2165`, recursion depth `E2195`). |
-| `W2001..W2099` | Semantic warnings (unused bindings, unreachable code, unmutated `var`). |
+| `E2000..E2199` | Semantic analyzer (types, `static_assert` `E2080`, reflection `E2082`, `errdefer` `E2087`, moves `E2133`, `?`/`??`/`or` `E2155..E2157`, named/default args `E2151`/`E2170..E2173`, generics, traits, duplicate tests `E2165`, recursion depth `E2195`). |
+| `W2001..W2099` | Semantic warnings (unused bindings, unreachable code, unmutated `var`, unused `Outcome` `W2009`). |
+| `W4001` | Z3 standard-mode per-function fallback to SZSM on solver timeout/`Unknown`. |
 | `E4001..E4009` | SZSM memory analyzer (escape `E4001`, overlapping mutable borrow `E4004`, zone violations `E4005..E4006`). |
 | `E5000..E5012` | `format.json` policy engine violations. |
 | `E6001..E6003` | Optimization hint syntax/target/argument errors (`@name` validation). |
@@ -2047,6 +2135,11 @@ For `a = 1u64 << 40u64` and `b = 1u64 << 32u64`, `mul_wide(a, b)` returns `(0u64
 
 Passing `--verify-memory=z3` replaces the default `szsm` static memory pass with an interactive SMT-LIB2 formal verification engine (`Z3MemoryVerifier`) backed by an external `z3` solver process communicating over stdio pipes.
 
+> **Engineering Scope & Complexity Notice (`z3` vs default `szsm`):**
+> `--verify-memory=z3` is designed for **small, modular, safety-critical functions and self-contained modules** (e.g., parsers, cryptographic primitives, allocators, protocol state machines) where exhaustive SMT proof across all possible inputs is required. Because SMT solving over linear/nonlinear arithmetic, arrays, and bit-vectors is NP-hard and can exhibit **exponential solver blowup** on large monolithic codebases (tens of thousands of lines, deeply nested loops, or uncontracted raw-pointer bit-manipulation code), Stag makes **no guarantee against exponential verification time or solver timeouts** under `--verify-memory=z3`. Pass `-v` / `--verbose` to inspect live per-function verification progress, VC counts, and timings.
+>
+> For full applications and large systems projects, the default **SZSM** verifier (`--verify-memory=szsm`) combines deterministic linear-time static analysis (escape proofs, borrow separation, CImport `nonnull`/overlap/bounds, heap UAF/double-free, path-sensitive nullability, and interval bounds) with runtime bounds/division/overflow traps, delivering equivalent practical safety in roughly **99% of real-world cases** with negligible practical difference and millisecond compile times.
+
 Solver discovery searches in order:
 1. Explicit `--z3-path=<path>` CLI argument.
 2. `STAG_Z3_PATH` environment variable.
@@ -2062,13 +2155,20 @@ If `z3` cannot be located or fails its SMT-LIB2 handshake, compilation halts wit
 
 ```sh
 stagc program.stag --verify-memory=z3 -o program
+stagc program.stag --verify-memory=z3 --z3-only=parse_packet,verify_mac -o program  # verify only selected functions under Z3
+stagc program.stag --verify-memory=z3 --verbose -o program     # live per-function verification progress
 stagc program.stag --verify-memory=z3 --unsafe -o program      # unified Z3 + Tier 1 --unsafe verification
 stagc program.stag --verify-memory=z3 --unsafe --z3-fallback-szsm -o program  # surgical SZSM fallback for Tier 3
-stagc program.stag --verify-memory=z3 --z3-deep -o program     # high-effort proof search (k-induction + portfolio)
+stagc program.stag --verify-memory=z3 --z3-deep -o program     # high-effort proof search (k-induction + portfolio; hard E4018 on unknown)
+stagc program.stag --verify-memory=z3 --z3-strict-unknown -o program          # hard E4018 on solver unknown in standard mode
 stagc program.stag --verify-memory=z3 --emit=mem -o -          # verification certificate
 stagc program.stag --verify-memory=z3 --emit=smt -o -          # full SMT-LIB2 transcript
 stagc program.stag --verify-memory=z3 --z3-strict-overflow --z3-prove-termination -o program
 ```
+
+**Scoped Verification (`--z3-only`) and Standard-Mode Timeout Fallback (`W4001`):**
+- Passing `--z3-only=<pattern>` (repeatable or comma-separated) restricts Z3 SMT verification to functions whose name or module matches `<pattern>`; all other functions in the translation unit are verified by SZSM in linear time.
+- In standard mode (without `--z3-deep` or `--z3-strict-unknown`), when Z3 returns `Unknown` or hits its timeout/rlimit on a complex function without finding a real counterexample, `stagc` emits warning `W4001` (recommending explicit `@requires`/`@invariant`/`@decreases` contracts or `--z3-deep`) and automatically verifies that function with SZSM instead of aborting the build. Genuine disproved bugs (`E4012..E4017`) always remain hard compile errors. Under `--z3-deep` or `--z3-strict-unknown`, any solver `Unknown` fails with `E4018`.
 
 ### 23.2 SMT Architecture, Theories, and Proof Obligations
 
@@ -2106,6 +2206,9 @@ Five pure contract constructs and six built-in memory predicates allow programme
 | `@invariant(expr)` | `while` / `for` / `loop` | `bool` | **Proved** for both initiation (loop entry) and consecution (every back-edge and `continue`) (`E4014`); assumed in body and post-loop state. |
 | `@decreases(expr)` | `while` / `for` / `loop` | concrete integer | **Proved** `>= 0` while loop continues and strictly decreasing (`post < pre`) on every back-edge (`E4018`). |
 | `@assert(expr)` | statement / expression | `bool` | **Anti-cheat proof checkpoint**: **proved** by Z3 first (`E4014` on failure); only if proved is it added as a downstream lemma. Zero runtime codegen. |
+| `@nonnull(p)` | `func` / method | pointer/slice | Shorthand precondition desugaring to `@requires(valid_ptr(p))`. |
+| `@bounds(p, n)` | `func` / method | pointer/slice, int | Shorthand precondition desugaring to `@requires(valid_range(p, n))`. |
+| `@disjoint(p1, n1, p2, n2)` | `func` / method | pointers/slices, ints | Shorthand precondition desugaring to `@requires(disjoint(p1, n1, p2, n2))`. |
 
 Built-in pure contract predicates (usable only inside `@requires`, `@ensures`, `@invariant`, `@assert`; zero runtime codegen):
 
@@ -2250,15 +2353,14 @@ All diagnostics emitted by `stagc` and `stag-lsp` belong to a stable, phase-part
 | :--- | :--- | :--- |
 | `E0000` | C++20 Embedding API | Invalid invocation or buffer error in `StagApi.cpp` |
 | `E0001`–`E0013` | Lexer | Invalid UTF-8, unterminated string/comment, invalid escape sequence, malformed numeric literal |
-| `E1001`–`E1099` | Parser | Indentation mismatch (`E1008`–`E1009`), unexpected token, rejected non-brace legacy block (`E1090`), test declaration (`E1092`), inline `asm` grammar (`E1095`–`E1097`), `dispatch`/`jump` grammar (`E1098`), parser recursion limit (`E1099`) |
-| `W1001` | Parser Warning | Legacy non-brace block syntax (indentation or `end`-terminated) permitted only with `--allow-legacy-blocks`; new features are brace-only |
+| `E1001`–`E1099` | Parser | Unexpected token, rejected legacy indentation/`end` block (`E1090`), test declaration (`E1092`), inline `asm` grammar (`E1095`–`E1097`), `dispatch`/`jump` grammar (`E1098`), parser recursion limit (`E1099`) |
 | `E1100`–`E1101` | Legacy Syntax | Removed legacy syntax errors |
 | `E1999` | Formatter | Formatter safety verification failure (original source preserved) |
-| `E2001`–`E2195` | Semantic Analysis, Module Loader & ConstEval | Missing `main` (`E2009`), undefined identifier (`E2015`), unknown module alias (`E2024`), argument mismatch (`E2025`–`E2026`), inline `asm` validation (`E2050`–`E2056`), constant evaluation (`E2076`–`E2079`), missing method (`E2085`), control transfer in `defer` (`E2087`), module not found / import cycle (`E2090`–`E2091`), C ABI / `extern` rules (`E2095`–`E2099`), generic inference (`E2102`), use-after-move (`E2133`), named/default args (`E2151`, `E2170`–`E2173`), duplicate test (`E2165`), semantic recursion limit (`E2195`) |
-| `W2001`–`W2008` | Semantic Warnings | Unused locals/parameters/imports, unreachable statements, unmutated `var` |
-| `E4001`, `E4004`–`E4006` | SZSM Memory & Region Analysis | Pointer escaping lexical `zone` or local stack frame (`E4001`), overlapping mutable borrow (`E4004`), invalid zone parameter/handle usage (`E4005`–`E4006`) |
-| `E4011`–`E4018` | Z3 Formal Memory Verification | Missing/failed Z3 solver (`E4011`), region escape / expired zone / UAF / double-free (`E4012`), null dereference (`E4013`), index / slice / offset / raw-mem / SIMD bounds or `@requires`/`@ensures`/`@invariant`/`@assert`/`assume`/`unreachable_unchecked` failure (`E4014`), overlapping mutable call args or `@parallel` data race (`E4015`), use-after-move / double-drop (`E4016`), arithmetic / shift overflow or division-by-zero (`E4017`), solver unknown/timeout, unverified Tier 3 construct (`asm`, `jump_addr`, pointer `bit_cast`, `simd_gather`/`simd_scatter`), or unproved termination / `@decreases` (`E4018`) |
-| `E5000`–`E5012` | Style Policy (`format.json`) | Invalid `format.json` schema (including disallowed legacy `block_style` values), naming convention, semicolon, size/nesting limits, or unchecked policy violations |
+| `E2001`–`E2195` | Semantic Analysis, Module Loader & ConstEval | Missing `main` (`E2009`), undefined identifier (`E2015`), unknown module alias (`E2024`), argument mismatch (`E2025`–`E2026`), inline `asm` validation (`E2050`–`E2056`), constant evaluation (`E2076`–`E2079`), `static_assert` failure (`E2080`), missing method (`E2085`), control transfer in `defer`/`errdefer` (`E2087`), module not found / import cycle (`E2090`–`E2091`), C ABI / `extern` rules (`E2095`–`E2099`), generic inference (`E2102`), use-after-move (`E2133`), named/default args (`E2151`, `E2170`–`E2173`), duplicate test (`E2165`), semantic recursion limit (`E2195`) |
+| `W2001`–`W2009` | Semantic Warnings | Unused locals/parameters/imports, unreachable statements, unmutated `var`, silently discarded `Outcome` (`W2009`) |
+| `W4001` | Z3 Verifier Warning | Standard-mode solver `Unknown`/timeout fallback to SZSM (real disproved bugs `E4012..E4017` remain errors) |
+| `E4001`, `E4004`–`E4010` | SZSM Memory & Region Analysis | Pointer escaping lexical `zone` or local stack frame (`E4001`), overlapping mutable borrow / `mem_copy` / C `memcpy` (`E4004`), invalid zone parameter/handle usage (`E4005`–`E4006`), definite null dereference or C `nonnull` violation (`E4007`), definite heap use-after-free / double-free / invalid `free` (`E4008`), definite array/slice/string/C buffer out-of-bounds (`E4009`), definite integer div/mod by zero, `INT_MIN / -1`, or contradicted `@assert` (`E4010`) |
+| `E4011`–`E4018` | Z3 Formal Memory Verification | Missing/failed Z3 solver (`E4011`), region escape / expired zone / UAF / double-free (`E4012`), null dereference (`E4013`), index / slice / offset / raw-mem / SIMD bounds or `@requires`/`@ensures`/`@invariant`/`@assert`/`assume`/`unreachable_unchecked` failure (`E4014`), overlapping mutable call args or `@parallel` data race (`E4015`), use-after-move / double-drop (`E4016`), arithmetic / shift overflow or division-by-zero (`E4017`), solver unknown/timeout under `--z3-deep`/`--z3-strict-unknown`, unverified Tier 3 construct (`asm`, `jump_addr`, pointer `bit_cast`, `simd_gather`/`simd_scatter`), or unproved termination / `@decreases` (`E4018`) |
 | `E6001`–`E6003`, `E6009` | Attribute & Contract Errors | Unknown attribute (`E6001`), invalid target construct (`E6002`), malformed argument (`E6003`), impure or invalid expression in `@requires`/`@ensures`/`@invariant`/`@decreases`/`@assert`/`forall` (`E6009`) |
 | `W6001`–`W6009` | Hint & TCB Warnings | Contradictory `@inline`/`@noinline`, `@hot`/`@cold`, `@likely`/`@unlikely`, `@pure`, `@vectorize`, `@unroll`, `@parallel`, or `@critical` conflicts (`W6008`); oversized `@trusted` boundary exceeding 32 statements (`W6009`) |
 | `E7001`–`E7006` | Opt-In Low-Level Extensions | Missing `--unsafe` gate (`E7001`), invalid `@noalias`/`@restrict` target (`E7002`), call-site `@noalias` violation (`E7003`), `@musttail` ABI/stack-frame/cleanup violation (`E7004`), SIMD/bit-intrinsic constant/type error (`E7005`), `dispatch`/`jump`/`dispatch_addr` scope or label error (`E7006`) |

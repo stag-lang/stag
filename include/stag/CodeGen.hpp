@@ -82,6 +82,8 @@ private:
         llvm::AllocaInst *tempDropPtr = nullptr;
         llvm::AllocaInst *tempDropFlag = nullptr;
         TypeId tempDropType = TypeRegistry::kError;
+        bool isErrDefer = false;
+        hir::LocalId errBindLocal = hir::kInvalidLocalId;
     };
 
     struct DeferScope {
@@ -92,7 +94,10 @@ private:
     void emitDropLocal(hir::LocalId lid);
     void emitDropValue(llvm::Value *val, TypeId ty);
     void emitCleanupAction(const CleanupAction &act);
-    void emitDefersDownTo(size_t targetDepth);
+    [[nodiscard]] bool hasPendingErrDefers(size_t targetDepth) const noexcept;
+    void emitDefersDownTo(size_t targetDepth, llvm::Value *retValForErr = nullptr,
+                          llvm::Value *sretPtrForErr = nullptr);
+    void ensureErrorTraceGlobals();
 
     [[nodiscard]] const TypeRegistry &types() const noexcept { return hirProgram_->types; }
     [[nodiscard]] llvm::Type *toLlvmType(TypeId type) const;
@@ -201,7 +206,8 @@ private:
     llvm::Value *emitDispatchAddr(const hir::DispatchAddrExpr &da);
     llvm::Value *emitAsm(const hir::AsmExpr &asmExpr, TypeId resultType);
     llvm::Value *emitPtrOffset(const hir::PtrOffsetExpr &po);
-    llvm::Value *emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resultType);
+    llvm::Value *emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resultType,
+                               Span intrSpan = Span{});
     llvm::Value *emitZone(const hir::ZoneExpr &ze, TypeId resultType,
                           llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
     llvm::Value *emitZoneOp(const hir::ZoneOpExpr &zo, TypeId resultType);
@@ -235,6 +241,9 @@ private:
     llvm::Function *zoneAllocFn_ = nullptr;
     llvm::Function *zoneSpillAllocFn_ = nullptr;
     llvm::Function *zoneDestroyFn_ = nullptr;
+    llvm::StructType *errTraceFrameTy_ = nullptr;
+    llvm::GlobalVariable *errTraceBufGlobal_ = nullptr;
+    llvm::GlobalVariable *errTraceLenGlobal_ = nullptr;
     std::vector<llvm::StructType *> llvmRecordTypes_;
     std::vector<bool> recordFinalized_;
     std::vector<std::vector<uint32_t>> recordFieldToLlvmIdx_;

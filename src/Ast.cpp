@@ -65,6 +65,22 @@ void dumpStmt(const Stmt &stmt, std::ostream &os, int level) {
         if (d->body) {
             dumpExpr(*d->body, os, level + 1);
         }
+    } else if (const auto *ed = std::get_if<ErrDeferStmt>(&stmt.node)) {
+        indent(os, level);
+        os << "ErrDefer";
+        if (ed->errBindName.has_value()) os << " |" << *ed->errBindName << "|";
+        os << "\n";
+        if (ed->body) {
+            dumpExpr(*ed->body, os, level + 1);
+        }
+    } else if (const auto *sa = std::get_if<StaticAssertStmt>(&stmt.node)) {
+        indent(os, level);
+        os << "StaticAssert";
+        if (!sa->message.empty()) os << " \"" << sa->message << "\"";
+        os << "\n";
+        if (sa->condition) {
+            dumpExpr(*sa->condition, os, level + 1);
+        }
     }
 }
 
@@ -161,6 +177,28 @@ void dumpExpr(const Expr &expr, std::ostream &os, int level) {
                 indent(os, level);
                 os << "Try ?\n";
                 if (node.operand) dumpExpr(*node.operand, os, level + 1);
+            } else if constexpr (std::is_same_v<T, CoalesceExpr>) {
+                indent(os, level);
+                os << "Coalesce ??\n";
+                if (node.lhs) dumpExpr(*node.lhs, os, level + 1);
+                if (node.rhs) dumpExpr(*node.rhs, os, level + 1);
+            } else if constexpr (std::is_same_v<T, OrElseExpr>) {
+                indent(os, level);
+                os << "OrElse";
+                if (node.errBindName.has_value()) os << " |" << *node.errBindName << "|";
+                os << "\n";
+                if (node.lhs) dumpExpr(*node.lhs, os, level + 1);
+                if (node.handler) dumpExpr(*node.handler, os, level + 1);
+            } else if constexpr (std::is_same_v<T, ReflectFieldExpr>) {
+                indent(os, level);
+                os << "ReflectField .(" << node.fieldVarName << ")\n";
+                if (node.base) dumpExpr(*node.base, os, level + 1);
+            } else if constexpr (std::is_same_v<T, ConstForExpr>) {
+                indent(os, level);
+                os << "ConstFor " << node.varName << " in "
+                   << (node.kind == ReflectKind::FieldsOf ? "fields_of[" : "variants_of[")
+                   << (node.targetType ? formatTypeExpr(*node.targetType) : "?") << "]\n";
+                if (node.body) dumpBlock(*node.body, os, level + 1);
             } else if constexpr (std::is_same_v<T, FieldAccessExpr>) {
                 indent(os, level);
                 os << "Field ." << node.field << "\n";
@@ -536,6 +574,13 @@ std::string formatTypeExpr(const TypeExpr &ty) {
                 }
                 if (n.elements.size() == 1) s += ",";
                 s += ")";
+                return s;
+            } else if constexpr (std::is_same_v<T, ErrorUnionTypeExpr>) {
+                std::string s;
+                for (size_t i = 0; i < n.members.size(); ++i) {
+                    if (i > 0) s += " | ";
+                    s += n.members[i] ? formatTypeExpr(*n.members[i]) : "?";
+                }
                 return s;
             }
         },

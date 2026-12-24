@@ -57,16 +57,21 @@ struct TokenVocab {
             "func", "const", "static", "var", "record", "choice", "trait", "attach",
             "extern", "packed", "union", "type", "pub", "in", "mut", "self", "Self",
             "if", "elif", "else", "then", "match", "case", "for", "while", "loop",
-            "break", "continue", "return", "defer", "zone", "do", "pass", "end",
+            "break", "continue", "return", "defer", "errdefer", "zone", "do", "pass",
             "use", "as", "and", "or", "not", "true", "false", "null", "unit",
-            "sizeof", "alignof", "asm", "volatile", "test", "i8", "i16", "i32",
+            "sizeof", "alignof", "static_assert", "fields_of", "variants_of",
+            "TARGET_OS", "TARGET_ARCH", "TARGET_PTR_BITS", "type_name", "field_count",
+            "variant_count", "is_int", "is_record", "has_field", "has_method",
+            "asm", "volatile", "test", "i8", "i16", "i32",
             "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "str", "char",
-            ":=", ":", ";", ",", ".", "..", "..=", "->", "|>", "?", "(", ")", "[", "]",
+            ":=", ":", ";", ",", ".", "..", "..=", "->", "|>", "?", "??", "(", ")", "[", "]",
             "{", "}", "+", "-", "*", "/", "%", "&", "|", "^", "~", "!", "<<", ">>",
             "==", "!=", "<", "<=", ">", ">=", "=", "+=", "-=", "*=", "/=", "%=",
             "&=", "|=", "^=", "<<=", ">>=", "@parallel", "@noparallel", "@vectorize",
             "@novectorize", "@unroll", "@inline", "@noinline", "@hot", "@cold",
-            "@pure", "@likely", "@unlikely", "\n", "    ", "0", "1", "2", "16", "-1"
+            "@pure", "@likely", "@unlikely", "@nonnull", "@bounds", "@disjoint",
+            "@requires", "@ensures", "@invariant", "@decreases", "@trusted", "@critical",
+            "\n", "    ", "0", "1", "2", "16", "-1"
         };
         for (const char *t : kSeedToks) (void)intern(t);
     }
@@ -85,9 +90,6 @@ std::vector<uint32_t> tokenizeProgram(const std::string &src, TokenVocab &vocab)
         if (tk.kind == stag::TokenKind::Eof) break;
         if (tk.kind == stag::TokenKind::Newline) {
             ids.push_back(vocab.intern("\n"));
-            continue;
-        }
-        if (tk.kind == stag::TokenKind::Indent || tk.kind == stag::TokenKind::Dedent) {
             continue;
         }
         if (!tk.text.empty()) {

@@ -473,21 +473,32 @@ void runEffectAndCaptureInference(hir::Program &program) {
                 "floor", "floorf", "ceil", "ceilf", "round", "roundf", "trunc",
                 "truncf", "fabs", "fabsf", "fma", "fmaf",
             };
+            static const std::unordered_set<std::string_view> kReadOnlyStdlibExterns = {
+                "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr", "strchr", "strrchr",
+                "strstr", "bcmp",
+            };
             static const std::unordered_set<std::string_view> kNonCapturingStdlibExterns = {
                 "malloc",     "calloc",    "realloc",  "free",      "memcpy",   "memmove",
-                "memset",     "memcmp",    "strlen",   "strcmp",    "strncmp",  "strchr",
-                "strstr",     "strtod",    "strtoll",  "strtoull",  "printf",   "fprintf",
-                "sprintf",    "snprintf",  "puts",     "fputs",     "fwrite",   "fread",
-                "fflush",     "fclose",    "fopen",    "ferror",    "feof",     "remove",
-                "rename",     "getenv",    "system",   "exit",      "abort",    "clock_gettime",
-                "gettimeofday", "time",    "localtime", "gmtime",
+                "memset",     "memcmp",    "memchr",   "strlen",    "strnlen",  "strcmp",
+                "strncmp",    "strcpy",    "strncpy",  "strcat",    "strncat",  "strchr",
+                "strrchr",    "strstr",    "strtod",   "strtoll",   "strtoull", "strdup",
+                "strndup",    "aligned_alloc",         "bzero",     "bcopy",    "bcmp",
+                "printf",     "fprintf",   "sprintf",  "snprintf",  "vsnprintf","sscanf",
+                "puts",       "fputs",     "fwrite",   "fread",     "fflush",   "fclose",
+                "fopen",      "fseek",     "ftell",    "rewind",    "ferror",   "feof",
+                "clearerr",   "fileno",    "remove",   "rename",    "getenv",   "system",
+                "exit",       "abort",     "clock_gettime",         "gettimeofday",
+                "time",       "localtime", "gmtime",   "read",      "write",    "pread",
+                "pwrite",     "close",     "open",     "stat",      "fstat",    "lstat",
+                "ioctl",      "fcntl",     "qsort",    "bsearch",
             };
             if (fn.isExtern && (fn.cAttrConst || kPureLibmExterns.count(fn.irName) > 0)) {
                 sum.effect = hir::MemoryEffectKind::Pure;
                 sum.canTrap = false;
-            } else if (fn.isExtern && fn.cAttrPure) {
+            } else if (fn.isExtern &&
+                       (fn.cAttrPure || kReadOnlyStdlibExterns.count(fn.irName) > 0)) {
                 sum.effect = hir::MemoryEffectKind::ReadOnly;
-                sum.canTrap = false;
+                sum.canTrap = (kReadOnlyStdlibExterns.count(fn.irName) > 0);
                 for (size_t p = 0; p < fn.paramTypes.size(); ++p) {
                     if (sum.params[p].isPointerOrSlice) {
                         sum.params[p].reads = true;
@@ -496,6 +507,18 @@ void runEffectAndCaptureInference(hir::Program &program) {
                         sum.params[p].usesPtrOffset = true;
                         sum.params[p].returned = false;
                     }
+                }
+            } else if (fn.isExtern && (fn.irName == "memcpy" || fn.irName == "memmove" ||
+                                       fn.irName == "memset")) {
+                sum.effect = hir::MemoryEffectKind::ArgMemReadWrite;
+                sum.canTrap = true;
+                for (size_t p = 0; p < fn.paramTypes.size(); ++p) {
+                    if (!sum.params[p].isPointerOrSlice) continue;
+                    sum.params[p].reads = (p == 1);
+                    sum.params[p].writes = (p == 0);
+                    sum.params[p].captured = false;
+                    sum.params[p].usesPtrOffset = true;
+                    sum.params[p].returned = (p == 0);
                 }
             } else {
                 sum.effect = hir::MemoryEffectKind::GlobalEffect;
@@ -1111,6 +1134,16 @@ void runEffectAndCaptureInference(hir::Program &program) {
                                 if (!aOrigs.empty()) markParamWrite(aOrigs[0]);
                                 return {};
                             case hir::IntrinsicKind::PtrReadVolatile:
+                            case hir::IntrinsicKind::AtomicLoadSeqCst:
+                            case hir::IntrinsicKind::AtomicLoadAcquire:
+                            case hir::IntrinsicKind::AtomicLoadRelaxed:
+                                if (!aOrigs.empty()) markParamRead(aOrigs[0]);
+                                sum.canTrap = true;
+                                addEffect(hir::MemoryEffectKind::GlobalEffect);
+                                return (typeContainsReference(program.types, e.type) &&
+                                        !aOrigs.empty())
+                                           ? aOrigs[0]
+                                           : std::set<uint32_t>{};
                             case hir::IntrinsicKind::PtrWriteVolatile:
                             case hir::IntrinsicKind::MemZeroSecure:
                             case hir::IntrinsicKind::DropInPlace:
@@ -1121,9 +1154,6 @@ void runEffectAndCaptureInference(hir::Program &program) {
                             case hir::IntrinsicKind::CompilerFence:
                             case hir::IntrinsicKind::MemoryFence:
                             case hir::IntrinsicKind::BlackBox:
-                            case hir::IntrinsicKind::AtomicLoadSeqCst:
-                            case hir::IntrinsicKind::AtomicLoadAcquire:
-                            case hir::IntrinsicKind::AtomicLoadRelaxed:
                             case hir::IntrinsicKind::AtomicStoreSeqCst:
                             case hir::IntrinsicKind::AtomicStoreRelease:
                             case hir::IntrinsicKind::AtomicStoreRelaxed:
@@ -1136,6 +1166,14 @@ void runEffectAndCaptureInference(hir::Program &program) {
                             case hir::IntrinsicKind::AtomicFetchXor:
                                 if (!aOrigs.empty()) markParamWrite(aOrigs[0]);
                                 sum.canTrap = true;
+                                addEffect(hir::MemoryEffectKind::GlobalEffect);
+                                return {};
+                            case hir::IntrinsicKind::ErrorTracePush:
+                            case hir::IntrinsicKind::ErrorTraceDepth:
+                            case hir::IntrinsicKind::ErrorTraceClear:
+                            case hir::IntrinsicKind::ErrorTraceFile:
+                            case hir::IntrinsicKind::ErrorTraceLine:
+                            case hir::IntrinsicKind::ErrorTraceFunc:
                                 addEffect(hir::MemoryEffectKind::GlobalEffect);
                                 return {};
                             case hir::IntrinsicKind::AssumeAligned:
@@ -1802,14 +1840,21 @@ void runEscapeProver(const hir::Program &program, DiagnosticEngine &diags) {
                         }
                         if (n.kind == hir::IntrinsicKind::SliceFromRaw ||
                             n.kind == hir::IntrinsicKind::StrFromRaw ||
-                            n.kind == hir::IntrinsicKind::PtrRead) {
+                            n.kind == hir::IntrinsicKind::PtrRead ||
+                            n.kind == hir::IntrinsicKind::PtrReadUnaligned ||
+                            n.kind == hir::IntrinsicKind::PtrReadVolatile ||
+                            n.kind == hir::IntrinsicKind::PtrReadNonTemporal ||
+                            n.kind == hir::IntrinsicKind::AssumeAligned) {
                             if (!aps.empty() && typeContainsReference(tr, e.type)) return aps[0];
-                        } else if (n.kind == hir::IntrinsicKind::PtrWrite && aps.size() >= 2 &&
-                                   checkErrors) {
+                        } else if ((n.kind == hir::IntrinsicKind::PtrWrite ||
+                                    n.kind == hir::IntrinsicKind::PtrWriteUnaligned ||
+                                    n.kind == hir::IntrinsicKind::PtrWriteVolatile ||
+                                    n.kind == hir::IntrinsicKind::PtrWriteNonTemporal) &&
+                                   aps.size() >= 2 && checkErrors) {
                             const uint32_t dstDepth = aps[0].maxZoneDepth();
                             if (const ZoneTag *dz = aps[1].deepestZone()) {
                                 if (dz->depth > dstDepth) {
-                                    reportZoneEscape(*dz, "via 'ptr_write' into outer memory",
+                                    reportZoneEscape(*dz, "via raw pointer write into outer memory",
                                                      e.span);
                                 }
                             }
@@ -2387,6 +2432,35 @@ void runSeparationAndBorrowProver(hir::Program &program, DiagnosticEngine &diags
                                 }
                             }
                         }
+                        // Strict C `restrict` overlap check for non-overlapping C stdlib copy routines
+                        // (`memcpy`, `strcpy`, `strncpy`), skipped inside `@trusted` functions.
+                        if (!fn.hints.trustedHint && calleeFn.isExtern &&
+                            (calleeFn.irName == "memcpy" || calleeFn.irName == "strcpy" ||
+                             calleeFn.irName == "strncpy") &&
+                            n.args.size() >= 2 && n.args[0] && n.args[1]) {
+                            bool zeroLen = false;
+                            if (n.args.size() >= 3 && n.args[2]) {
+                                if (const auto *ic = std::get_if<hir::IntConst>(&n.args[2]->node)) {
+                                    zeroLen = (ic->bits == 0);
+                                }
+                            }
+                            if (!zeroLen) {
+                                AccessPlace pDst = extractPlace(*n.args[0], true, extractPlace);
+                                AccessPlace pSrc = extractPlace(*n.args[1], true, extractPlace);
+                                if (comparePlaces(pDst, pSrc) == SepResult::MustOverlap) {
+                                    diags.error(
+                                        "E4004",
+                                        "overlapping memory regions in C call to '" +
+                                            calleeFn.irName +
+                                            "' (undefined behavior under C restrict semantics)",
+                                        n.args[1]->span,
+                                        {DiagnosticNote{"destination pointer passed here",
+                                                        n.args[0]->span}},
+                                        {"use 'memmove' instead of '" + calleeFn.irName +
+                                         "' when source and destination may overlap"});
+                                }
+                            }
+                        }
                     } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
                         std::vector<ActiveBorrow> activeBorrows;
                         const size_t nStmts = n.stmts.size();
@@ -2571,6 +2645,28 @@ void runSeparationAndBorrowProver(hir::Program &program, DiagnosticEngine &diags
                         for (const auto &a : n.args) {
                             if (a) self(*a, self);
                         }
+                        if (!fn.hints.trustedHint && n.kind == hir::IntrinsicKind::MemCopy &&
+                            n.args.size() >= 3 && n.args[0] && n.args[1] && n.args[2]) {
+                            bool zeroLen = false;
+                            if (const auto *ic = std::get_if<hir::IntConst>(&n.args[2]->node)) {
+                                zeroLen = (ic->bits == 0);
+                            }
+                            if (!zeroLen) {
+                                AccessPlace pDst = extractPlace(*n.args[0], true, extractPlace);
+                                AccessPlace pSrc = extractPlace(*n.args[1], true, extractPlace);
+                                if (comparePlaces(pDst, pSrc) == SepResult::MustOverlap) {
+                                    diags.error(
+                                        "E4004",
+                                        "aliasing conflict in 'mem_copy': destination and source "
+                                        "regions overlap",
+                                        n.args[1]->span,
+                                        {DiagnosticNote{"destination pointer passed here",
+                                                        n.args[0]->span}},
+                                        {"use 'mem_move' when source and destination buffers may "
+                                         "overlap"});
+                                }
+                            }
+                        }
                     } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
                         if (n.body) self(*n.body, self);
                     } else if constexpr (std::is_same_v<T, hir::ZoneOpExpr>) {
@@ -2625,6 +2721,1925 @@ void runSeparationAndBorrowProver(hir::Program &program, DiagnosticEngine &diags
                 sum.params[p].disjointProven = true;
             }
         }
+    }
+}
+
+// ============================================================================
+// Pass 3.5: Path-Sensitive Nullability, Heap Lifetime, CImport & Bounds Prover
+// (Polynomial-time abstract interpretation: E4007, E4008, E4009, E4010)
+// ============================================================================
+
+namespace {
+
+enum class SzNullState : uint8_t { Unknown = 0, Null, NonNull };
+enum class SzHeapState : uint8_t { Unknown = 0, StackOrGlobal, ZoneAlloc, HeapLive, HeapFreed };
+enum class SzBoolState : uint8_t { Unknown = 0, True, False };
+
+struct SzIntInterval {
+    int64_t lo = std::numeric_limits<int64_t>::min();
+    int64_t hi = std::numeric_limits<int64_t>::max();
+    bool known = false;
+
+    static constexpr SzIntInterval top() noexcept { return SzIntInterval{}; }
+    static constexpr SzIntInterval exact(int64_t v) noexcept { return SzIntInterval{v, v, true}; }
+    static constexpr SzIntInterval range(int64_t a, int64_t b) noexcept {
+        return (a <= b) ? SzIntInterval{a, b, true} : SzIntInterval{};
+    }
+    [[nodiscard]] constexpr bool isExact(int64_t &out) const noexcept {
+        if (known && lo == hi) {
+            out = lo;
+            return true;
+        }
+        return false;
+    }
+    [[nodiscard]] constexpr bool isZero() const noexcept {
+        return known && lo == 0 && hi == 0;
+    }
+};
+
+[[nodiscard]] bool szCheckedAdd(int64_t a, int64_t b, int64_t &out) noexcept {
+    if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+        (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] bool szCheckedSub(int64_t a, int64_t b, int64_t &out) noexcept {
+    if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+        (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
+        return false;
+    }
+    out = a - b;
+    return true;
+}
+
+[[nodiscard]] bool szCheckedMul(int64_t a, int64_t b, int64_t &out) noexcept {
+    if (a == 0 || b == 0) {
+        out = 0;
+        return true;
+    }
+    if ((a == -1 && b == std::numeric_limits<int64_t>::min()) ||
+        (b == -1 && a == std::numeric_limits<int64_t>::min())) {
+        return false;
+    }
+    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
+    if (prod / a != b) return false;
+    out = prod;
+    return true;
+}
+
+[[nodiscard]] SzIntInterval szIntervalForType(const TypeRegistry &tr, TypeId ty) noexcept {
+    if (ty == TypeRegistry::kU8) return SzIntInterval::range(0, 255);
+    if (ty == TypeRegistry::kI8) return SzIntInterval::range(-128, 127);
+    if (ty == TypeRegistry::kU16) return SzIntInterval::range(0, 65535);
+    if (ty == TypeRegistry::kI16) return SzIntInterval::range(-32768, 32767);
+    if (ty == TypeRegistry::kU32) return SzIntInterval::range(0, 4294967295LL);
+    if (ty == TypeRegistry::kI32) return SzIntInterval::range(-2147483648LL, 2147483647LL);
+    (void)tr;
+    return SzIntInterval::top();
+}
+
+[[nodiscard]] SzIntInterval szJoinInterval(const SzIntInterval &a,
+                                           const SzIntInterval &b) noexcept {
+    if (!a.known || !b.known) return SzIntInterval::top();
+    return SzIntInterval::range(std::min(a.lo, b.lo), std::max(a.hi, b.hi));
+}
+
+[[nodiscard]] std::optional<int64_t> szEstimateTypeBytes(const TypeRegistry &tr, TypeId ty,
+                                                         uint32_t depth = 0) noexcept {
+    if (depth > 16 || ty == TypeRegistry::kError || tr.isOpaqueRecord(ty)) return std::nullopt;
+    if (tr.isZeroSized(ty)) return 0;
+    const TypeEntry &te = tr.get(ty);
+    switch (te.kind) {
+    case TypeKind::Bool:
+    case TypeKind::I8:
+    case TypeKind::U8:
+        return 1;
+    case TypeKind::I16:
+    case TypeKind::U16:
+        return 2;
+    case TypeKind::I32:
+    case TypeKind::U32:
+    case TypeKind::F32:
+        return 4;
+    case TypeKind::I64:
+    case TypeKind::U64:
+    case TypeKind::F64:
+    case TypeKind::Pointer:
+    case TypeKind::FnPtr:
+        return 8;
+    case TypeKind::Slice:
+    case TypeKind::Str:
+        return 16;
+    case TypeKind::Array: {
+        auto elem = szEstimateTypeBytes(tr, te.arrayInfo.element, depth + 1);
+        if (!elem.has_value() || te.arrayInfo.length > static_cast<uint64_t>(INT64_MAX)) {
+            return std::nullopt;
+        }
+        int64_t total = 0;
+        if (!szCheckedMul(*elem, static_cast<int64_t>(te.arrayInfo.length), total)) {
+            return std::nullopt;
+        }
+        return total;
+    }
+    case TypeKind::Vector: {
+        auto elem = szEstimateTypeBytes(tr, te.vecInfo.element, depth + 1);
+        if (!elem.has_value()) return std::nullopt;
+        int64_t total = 0;
+        if (!szCheckedMul(*elem, static_cast<int64_t>(te.vecInfo.lanes), total)) {
+            return std::nullopt;
+        }
+        return total;
+    }
+    case TypeKind::Record: {
+        if (te.recordId >= tr.records().size()) return std::nullopt;
+        const RecordDef &rd = tr.getRecord(te.recordId);
+        if (rd.isOpaque) return std::nullopt;
+        if (rd.hasExplicitCLayout && rd.cSizeBytes <= static_cast<uint64_t>(INT64_MAX)) {
+            return static_cast<int64_t>(rd.cSizeBytes);
+        }
+        if (rd.isUnion) {
+            int64_t maxSz = 0;
+            for (const auto &f : rd.fields) {
+                auto fsz = szEstimateTypeBytes(tr, f.type, depth + 1);
+                if (!fsz.has_value()) return std::nullopt;
+                maxSz = std::max(maxSz, *fsz);
+            }
+            return maxSz;
+        }
+        int64_t offset = 0;
+        int64_t maxAlign = 1;
+        for (const auto &f : rd.fields) {
+            auto fsz = szEstimateTypeBytes(tr, f.type, depth + 1);
+            if (!fsz.has_value()) return std::nullopt;
+            const int64_t align = rd.isPacked ? 1 : std::clamp<int64_t>(*fsz, 1, 8);
+            maxAlign = std::max(maxAlign, align);
+            if (align > 1) {
+                const int64_t rem = offset % align;
+                if (rem != 0) {
+                    if (!szCheckedAdd(offset, align - rem, offset)) return std::nullopt;
+                }
+            }
+            if (!szCheckedAdd(offset, *fsz, offset)) return std::nullopt;
+        }
+        if (!rd.isPacked && maxAlign > 1) {
+            const int64_t rem = offset % maxAlign;
+            if (rem != 0) {
+                if (!szCheckedAdd(offset, maxAlign - rem, offset)) return std::nullopt;
+            }
+        }
+        return offset;
+    }
+    case TypeKind::Tuple: {
+        int64_t offset = 0;
+        int64_t maxAlign = 1;
+        for (TypeId el : te.tupleInfo.elements) {
+            auto esz = szEstimateTypeBytes(tr, el, depth + 1);
+            if (!esz.has_value()) return std::nullopt;
+            const int64_t align = std::clamp<int64_t>(*esz, 1, 8);
+            maxAlign = std::max(maxAlign, align);
+            if (align > 1) {
+                const int64_t rem = offset % align;
+                if (rem != 0 && !szCheckedAdd(offset, align - rem, offset)) return std::nullopt;
+            }
+            if (!szCheckedAdd(offset, *esz, offset)) return std::nullopt;
+        }
+        if (maxAlign > 1) {
+            const int64_t rem = offset % maxAlign;
+            if (rem != 0 && !szCheckedAdd(offset, maxAlign - rem, offset)) return std::nullopt;
+        }
+        return offset;
+    }
+    default:
+        return std::nullopt;
+    }
+}
+
+struct SzAbsVal {
+    SzNullState nullState = SzNullState::Unknown;
+    SzHeapState heapState = SzHeapState::Unknown;
+    SzBoolState boolState = SzBoolState::Unknown;
+    SzIntInterval interval = SzIntInterval::top();
+    std::optional<int64_t> maxByteCap;  // Sound upper bound on allocation bytes (for OOB checks)
+    std::optional<int64_t> exactElemLen; // Exact known element count (for [N]T, str lit, slices)
+    hir::LocalId aliasRoot = hir::kInvalidLocalId;
+    Span nullSpan;
+    Span freedSpan;
+};
+
+struct SzAbsState {
+    std::vector<SzAbsVal> locals;
+    bool reachable = true;
+};
+
+[[nodiscard]] SzAbsVal szJoinVal(const SzAbsVal &a, const SzAbsVal &b) noexcept {
+    SzAbsVal out;
+    out.nullState = (a.nullState == b.nullState) ? a.nullState : SzNullState::Unknown;
+    out.heapState = (a.heapState == b.heapState) ? a.heapState : SzHeapState::Unknown;
+    out.boolState = (a.boolState == b.boolState) ? a.boolState : SzBoolState::Unknown;
+    out.interval = szJoinInterval(a.interval, b.interval);
+    if (a.maxByteCap.has_value() && b.maxByteCap.has_value()) {
+        out.maxByteCap = std::max(*a.maxByteCap, *b.maxByteCap);
+    }
+    if (a.exactElemLen.has_value() && b.exactElemLen.has_value() &&
+        *a.exactElemLen == *b.exactElemLen) {
+        out.exactElemLen = a.exactElemLen;
+    }
+    out.aliasRoot = (a.aliasRoot == b.aliasRoot) ? a.aliasRoot : hir::kInvalidLocalId;
+    out.nullSpan = (out.nullState == SzNullState::Null) ? a.nullSpan : Span{};
+    out.freedSpan = (out.heapState == SzHeapState::HeapFreed) ? a.freedSpan : Span{};
+    return out;
+}
+
+[[nodiscard]] SzAbsState szJoinState(const SzAbsState &a, const SzAbsState &b) {
+    if (!a.reachable) return b;
+    if (!b.reachable) return a;
+    SzAbsState out;
+    out.reachable = true;
+    const size_t n = std::min(a.locals.size(), b.locals.size());
+    out.locals.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        out.locals[i] = szJoinVal(a.locals[i], b.locals[i]);
+    }
+    return out;
+}
+
+[[nodiscard]] bool isCStdlibNonNullArg(std::string_view fnName, size_t argIdx) noexcept {
+    if (fnName == "memcpy" || fnName == "memmove" || fnName == "memcmp" || fnName == "strcmp" ||
+        fnName == "strncmp" || fnName == "strcpy" || fnName == "strncpy" || fnName == "strcat" ||
+        fnName == "strncat" || fnName == "strstr") {
+        return argIdx == 0 || argIdx == 1;
+    }
+    if (fnName == "memset" || fnName == "strlen" || fnName == "strnlen" || fnName == "memchr" ||
+        fnName == "strchr" || fnName == "strrchr" || fnName == "bzero") {
+        return argIdx == 0;
+    }
+    return false;
+}
+
+[[nodiscard]] hir::LocalId szRootLocal(const hir::Expr &e) noexcept {
+    const hir::Expr *cur = &e;
+    for (int depth = 0; depth < 32 && cur; ++depth) {
+        if (const auto *lr = std::get_if<hir::LocalRef>(&cur->node)) return lr->local;
+        if (const auto *fa = std::get_if<hir::FieldAccessExpr>(&cur->node)) {
+            if (fa->autoDeref) return hir::kInvalidLocalId;
+            cur = fa->base.get();
+        } else if (const auto *ti = std::get_if<hir::TupleIndexExpr>(&cur->node)) {
+            if (ti->autoDeref) return hir::kInvalidLocalId;
+            cur = ti->base.get();
+        } else if (const auto *ix = std::get_if<hir::IndexExpr>(&cur->node)) {
+            if (ix->autoDeref) return hir::kInvalidLocalId;
+            cur = ix->base.get();
+        } else {
+            return hir::kInvalidLocalId;
+        }
+    }
+    return hir::kInvalidLocalId;
+}
+
+void collectLoopModifiedLocalsSz(const hir::Expr *e,
+                                 std::unordered_set<hir::LocalId> &modified,
+                                 bool &mayFreeAny) {
+    if (!e) return;
+    std::visit(
+        [&](const auto &n) {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, hir::AssignExpr>) {
+                if (n.target) {
+                    const hir::LocalId root = szRootLocal(*n.target);
+                    if (root != hir::kInvalidLocalId) modified.insert(root);
+                    collectLoopModifiedLocalsSz(n.target.get(), modified, mayFreeAny);
+                }
+                collectLoopModifiedLocalsSz(n.value.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::AddrOfExpr>) {
+                if (n.operand) {
+                    const hir::LocalId root = szRootLocal(*n.operand);
+                    if (root != hir::kInvalidLocalId) modified.insert(root);
+                    collectLoopModifiedLocalsSz(n.operand.get(), modified, mayFreeAny);
+                }
+            } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                mayFreeAny = true;
+                for (const auto &a : n.args) collectLoopModifiedLocalsSz(a.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::IndirectCallExpr>) {
+                mayFreeAny = true;
+                collectLoopModifiedLocalsSz(n.callee.get(), modified, mayFreeAny);
+                for (const auto &a : n.args) collectLoopModifiedLocalsSz(a.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                for (const auto &st : n.stmts) {
+                    if (const auto *b = std::get_if<hir::BindingStmt>(&st.node)) {
+                        modified.insert(b->local);
+                        collectLoopModifiedLocalsSz(b->init.get(), modified, mayFreeAny);
+                    } else if (const auto *es = std::get_if<hir::ExprStmt>(&st.node)) {
+                        collectLoopModifiedLocalsSz(es->expr.get(), modified, mayFreeAny);
+                    } else if (const auto *df = std::get_if<hir::DeferStmt>(&st.node)) {
+                        collectLoopModifiedLocalsSz(df->action.get(), modified, mayFreeAny);
+                    }
+                }
+                collectLoopModifiedLocalsSz(n.tail.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                collectLoopModifiedLocalsSz(n.condition.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.thenBranch.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.elseBranch.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::WhenExpr>) {
+                for (const auto &arm : n.arms) {
+                    collectLoopModifiedLocalsSz(arm.condition.get(), modified, mayFreeAny);
+                    collectLoopModifiedLocalsSz(arm.body.get(), modified, mayFreeAny);
+                }
+            } else if constexpr (std::is_same_v<T, hir::WhenMatchExpr>) {
+                collectLoopModifiedLocalsSz(n.subject.get(), modified, mayFreeAny);
+                for (const auto &arm : n.arms) {
+                    if (arm.tupleBindLocal.has_value()) modified.insert(*arm.tupleBindLocal);
+                    for (const auto &[_, lid] : arm.recordFieldBinds) modified.insert(lid);
+                    collectLoopModifiedLocalsSz(arm.body.get(), modified, mayFreeAny);
+                }
+            } else if constexpr (std::is_same_v<T, hir::LoopExpr>) {
+                collectLoopModifiedLocalsSz(n.condition.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.body.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
+                collectLoopModifiedLocalsSz(n.body.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::ZoneOpExpr>) {
+                collectLoopModifiedLocalsSz(n.arg0.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.arg1.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::UnaryExpr> ||
+                                 std::is_same_v<T, hir::DerefExpr>) {
+                collectLoopModifiedLocalsSz(n.operand.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::BinaryExpr>) {
+                collectLoopModifiedLocalsSz(n.lhs.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.rhs.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::CastExpr>) {
+                collectLoopModifiedLocalsSz(n.expr.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::IndexExpr>) {
+                collectLoopModifiedLocalsSz(n.base.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.index.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::SliceExpr>) {
+                collectLoopModifiedLocalsSz(n.base.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.start.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.end.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::FieldAccessExpr> ||
+                                 std::is_same_v<T, hir::TupleIndexExpr> ||
+                                 std::is_same_v<T, hir::SlicePropExpr>) {
+                collectLoopModifiedLocalsSz(n.base.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
+                collectLoopModifiedLocalsSz(n.base.get(), modified, mayFreeAny);
+                collectLoopModifiedLocalsSz(n.offset.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                for (const auto &a : n.args) collectLoopModifiedLocalsSz(a.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                collectLoopModifiedLocalsSz(n.indexExpr.get(), modified, mayFreeAny);
+                for (const auto &arm : n.arms) collectLoopModifiedLocalsSz(arm.body.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::ReturnExpr> ||
+                                 std::is_same_v<T, hir::BreakExpr>) {
+                collectLoopModifiedLocalsSz(n.value.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::ArrayLitExpr> ||
+                                 std::is_same_v<T, hir::TupleLitExpr>) {
+                for (const auto &el : n.elements) collectLoopModifiedLocalsSz(el.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::ArrayRepeatExpr>) {
+                collectLoopModifiedLocalsSz(n.value.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::RecordLitExpr>) {
+                for (const auto &[_, fe] : n.fieldInits) collectLoopModifiedLocalsSz(fe.get(), modified, mayFreeAny);
+            } else if constexpr (std::is_same_v<T, hir::ChoiceLitExpr>) {
+                collectLoopModifiedLocalsSz(n.tuplePayload.get(), modified, mayFreeAny);
+                for (const auto &[_, fe] : n.fieldInits) collectLoopModifiedLocalsSz(fe.get(), modified, mayFreeAny);
+            }
+        },
+        e->node);
+}
+
+} // namespace
+
+void runPathSensitiveSafetyProver(hir::Program &program, DiagnosticEngine &diags) {
+    const TypeRegistry &tr = program.types;
+
+    for (const auto &fn : program.functions) {
+        if (fn.isExtern || !fn.hasBody || !fn.body || fn.hints.trustedHint) continue;
+
+        const size_t nLocs = fn.locals.size();
+        SzAbsState initState;
+        initState.locals.resize(nLocs);
+        for (size_t i = 0; i < nLocs; ++i) {
+            const TypeId lt = fn.locals[i].type;
+            initState.locals[i].interval = szIntervalForType(tr, lt);
+            if (tr.isArray(lt)) {
+                const uint64_t len = tr.get(lt).arrayInfo.length;
+                if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                    initState.locals[i].exactElemLen = static_cast<int64_t>(len);
+                }
+                initState.locals[i].maxByteCap = szEstimateTypeBytes(tr, lt);
+            }
+        }
+
+        uint32_t trustedDepth = 0;
+        std::unordered_set<uint64_t> emittedDiagKeys;
+        auto emitOnce = [&](const char *code, std::string msg, Span sp,
+                            std::vector<DiagnosticNote> notes = {},
+                            std::vector<std::string> helps = {}) {
+            if (trustedDepth > 0) return;
+            const uint64_t key = (static_cast<uint64_t>(sp.fileId) << 40U) ^
+                                 (static_cast<uint64_t>(sp.begin) << 8U) ^
+                                 static_cast<uint64_t>(code[4]);
+            if (!emittedDiagKeys.insert(key).second) return;
+            diags.error(code, std::move(msg), sp, std::move(notes), std::move(helps));
+        };
+
+        auto checkPtrUsable = [&](const SzAbsVal &pv, std::string_view ctxDesc, Span sp,
+                                  bool checkNull = true) {
+            if (trustedDepth > 0) return;
+            if (pv.heapState == SzHeapState::HeapFreed) {
+                std::vector<DiagnosticNote> notes;
+                if (pv.freedSpan.isValid()) {
+                    notes.push_back(DiagnosticNote{"heap pointer was freed here", pv.freedSpan});
+                }
+                emitOnce("E4008",
+                         std::string("use-after-free in ") + std::string(ctxDesc) +
+                             ": pointer refers to freed heap memory",
+                         sp, std::move(notes),
+                         {"do not dereference, offset, or pass a pointer after 'free'"});
+                return;
+            }
+            if (checkNull && pv.nullState == SzNullState::Null) {
+                std::vector<DiagnosticNote> notes;
+                if (pv.nullSpan.isValid()) {
+                    notes.push_back(DiagnosticNote{"pointer became null here", pv.nullSpan});
+                }
+                emitOnce("E4007",
+                         std::string("definite null pointer dereference in ") + std::string(ctxDesc),
+                         sp, std::move(notes),
+                         {"guard pointer access with 'if ptr != null { ... }'"});
+            }
+        };
+
+        auto evalIntBinary = [&](ast::BinaryOp op, const SzIntInterval &a,
+                                 const SzIntInterval &b, TypeId resTy) -> SzIntInterval {
+            if (!a.known && !b.known) return szIntervalForType(tr, resTy);
+            if (op == ast::BinaryOp::BitAnd) {
+                if (b.known && b.lo >= 0 && b.hi >= 0) {
+                    if (a.known && a.lo == a.hi && b.lo == b.hi) {
+                        return SzIntInterval::exact(a.lo & b.lo);
+                    }
+                    return SzIntInterval::range(0, b.hi);
+                }
+                if (a.known && a.lo >= 0 && a.hi >= 0) {
+                    return SzIntInterval::range(0, a.hi);
+                }
+                return szIntervalForType(tr, resTy);
+            }
+            if (op == ast::BinaryOp::Rem) {
+                int64_t bv = 0;
+                if (b.isExact(bv) && bv > 0) {
+                    int64_t av = 0;
+                    if (a.isExact(av)) return SzIntInterval::exact(av % bv);
+                    if (a.known && a.lo >= 0) return SzIntInterval::range(0, bv - 1);
+                    return SzIntInterval::range(-(bv - 1), bv - 1);
+                }
+                return szIntervalForType(tr, resTy);
+            }
+            if (!a.known || !b.known) return szIntervalForType(tr, resTy);
+            int64_t lo = 0;
+            int64_t hi = 0;
+            switch (op) {
+            case ast::BinaryOp::Add:
+                if (szCheckedAdd(a.lo, b.lo, lo) && szCheckedAdd(a.hi, b.hi, hi)) {
+                    return SzIntInterval::range(lo, hi);
+                }
+                return szIntervalForType(tr, resTy);
+            case ast::BinaryOp::Sub:
+                if (szCheckedSub(a.lo, b.hi, lo) && szCheckedSub(a.hi, b.lo, hi)) {
+                    return SzIntInterval::range(lo, hi);
+                }
+                return szIntervalForType(tr, resTy);
+            case ast::BinaryOp::Mul: {
+                int64_t p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+                if (szCheckedMul(a.lo, b.lo, p1) && szCheckedMul(a.lo, b.hi, p2) &&
+                    szCheckedMul(a.hi, b.lo, p3) && szCheckedMul(a.hi, b.hi, p4)) {
+                    return SzIntInterval::range(std::min({p1, p2, p3, p4}),
+                                                std::max({p1, p2, p3, p4}));
+                }
+                return szIntervalForType(tr, resTy);
+            }
+            case ast::BinaryOp::Div: {
+                int64_t av = 0, bv = 0;
+                if (a.isExact(av) && b.isExact(bv) && bv != 0 &&
+                    !(av == std::numeric_limits<int64_t>::min() && bv == -1)) {
+                    return SzIntInterval::exact(av / bv);
+                }
+                if (b.lo > 0) {
+                    return SzIntInterval::range(a.lo / b.hi, a.hi / b.lo);
+                }
+                return szIntervalForType(tr, resTy);
+            }
+            case ast::BinaryOp::Shr: {
+                int64_t bv = 0;
+                if (b.isExact(bv) && bv >= 0 && bv < 63 && a.lo >= 0) {
+                    return SzIntInterval::range(a.lo >> bv, a.hi >> bv);
+                }
+                return szIntervalForType(tr, resTy);
+            }
+            case ast::BinaryOp::Shl: {
+                int64_t av = 0, bv = 0;
+                if (a.isExact(av) && b.isExact(bv) && bv >= 0 && bv < 63 && av >= 0) {
+                    const uint64_t shifted = static_cast<uint64_t>(av) << static_cast<uint32_t>(bv);
+                    if (shifted <= static_cast<uint64_t>(INT64_MAX)) {
+                        return SzIntInterval::exact(static_cast<int64_t>(shifted));
+                    }
+                }
+                return szIntervalForType(tr, resTy);
+            }
+            default:
+                return szIntervalForType(tr, resTy);
+            }
+        };
+
+        auto evalCmp = [&](ast::BinaryOp op, const SzAbsVal &lhs, const SzAbsVal &rhs,
+                           TypeId operandTy) -> SzBoolState {
+            if (tr.isPointer(operandTy)) {
+                if (op == ast::BinaryOp::Eq) {
+                    if (lhs.nullState == SzNullState::Null && rhs.nullState == SzNullState::Null) {
+                        return SzBoolState::True;
+                    }
+                    if ((lhs.nullState == SzNullState::Null && rhs.nullState == SzNullState::NonNull) ||
+                        (lhs.nullState == SzNullState::NonNull && rhs.nullState == SzNullState::Null)) {
+                        return SzBoolState::False;
+                    }
+                } else if (op == ast::BinaryOp::Ne) {
+                    if (lhs.nullState == SzNullState::Null && rhs.nullState == SzNullState::Null) {
+                        return SzBoolState::False;
+                    }
+                    if ((lhs.nullState == SzNullState::Null && rhs.nullState == SzNullState::NonNull) ||
+                        (lhs.nullState == SzNullState::NonNull && rhs.nullState == SzNullState::Null)) {
+                        return SzBoolState::True;
+                    }
+                }
+                return SzBoolState::Unknown;
+            }
+            if (!lhs.interval.known || !rhs.interval.known) return SzBoolState::Unknown;
+            const auto &a = lhs.interval;
+            const auto &b = rhs.interval;
+            switch (op) {
+            case ast::BinaryOp::Lt:
+                if (a.hi < b.lo) return SzBoolState::True;
+                if (a.lo >= b.hi) return SzBoolState::False;
+                return SzBoolState::Unknown;
+            case ast::BinaryOp::Le:
+                if (a.hi <= b.lo) return SzBoolState::True;
+                if (a.lo > b.hi) return SzBoolState::False;
+                return SzBoolState::Unknown;
+            case ast::BinaryOp::Gt:
+                if (a.lo > b.hi) return SzBoolState::True;
+                if (a.hi <= b.lo) return SzBoolState::False;
+                return SzBoolState::Unknown;
+            case ast::BinaryOp::Ge:
+                if (a.lo >= b.hi) return SzBoolState::True;
+                if (a.hi < b.lo) return SzBoolState::False;
+                return SzBoolState::Unknown;
+            case ast::BinaryOp::Eq:
+                if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) return SzBoolState::True;
+                if (a.hi < b.lo || b.hi < a.lo) return SzBoolState::False;
+                return SzBoolState::Unknown;
+            case ast::BinaryOp::Ne:
+                if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) return SzBoolState::False;
+                if (a.hi < b.lo || b.hi < a.lo) return SzBoolState::True;
+                return SzBoolState::Unknown;
+            default:
+                return SzBoolState::Unknown;
+            }
+        };
+
+        auto refineLocalInterval = [&](SzAbsState &st, hir::LocalId lid, int64_t newLo,
+                                       int64_t newHi) {
+            if (lid >= st.locals.size()) return;
+            auto &iv = st.locals[lid].interval;
+            const int64_t lo = iv.known ? std::max(iv.lo, newLo) : newLo;
+            const int64_t hi = iv.known ? std::min(iv.hi, newHi) : newHi;
+            if (lo > hi) {
+                st.reachable = false;
+                return;
+            }
+            iv = SzIntInterval{lo, hi, true};
+        };
+
+        auto refineCondition = [&](const hir::Expr &cond, bool assumeTrue, SzAbsState &st,
+                                   auto &&selfRef) -> void {
+            if (!st.reachable) return;
+            if (const auto *bc = std::get_if<hir::BoolConst>(&cond.node)) {
+                if (bc->value != assumeTrue) st.reachable = false;
+                return;
+            }
+            if (const auto *u = std::get_if<hir::UnaryExpr>(&cond.node)) {
+                if (u->op == ast::UnaryOp::Not && u->operand) {
+                    selfRef(*u->operand, !assumeTrue, st, selfRef);
+                }
+                return;
+            }
+            const auto *b = std::get_if<hir::BinaryExpr>(&cond.node);
+            if (!b || !b->lhs || !b->rhs) return;
+            if (b->op == ast::BinaryOp::LogAnd) {
+                if (assumeTrue) {
+                    selfRef(*b->lhs, true, st, selfRef);
+                    selfRef(*b->rhs, true, st, selfRef);
+                }
+                return;
+            }
+            if (b->op == ast::BinaryOp::LogOr) {
+                if (!assumeTrue) {
+                    selfRef(*b->lhs, false, st, selfRef);
+                    selfRef(*b->rhs, false, st, selfRef);
+                }
+                return;
+            }
+
+            // Flip operator when assumeTrue == false
+            ast::BinaryOp effOp = b->op;
+            if (!assumeTrue) {
+                switch (b->op) {
+                case ast::BinaryOp::Eq: effOp = ast::BinaryOp::Ne; break;
+                case ast::BinaryOp::Ne: effOp = ast::BinaryOp::Eq; break;
+                case ast::BinaryOp::Lt: effOp = ast::BinaryOp::Ge; break;
+                case ast::BinaryOp::Le: effOp = ast::BinaryOp::Gt; break;
+                case ast::BinaryOp::Gt: effOp = ast::BinaryOp::Le; break;
+                case ast::BinaryOp::Ge: effOp = ast::BinaryOp::Lt; break;
+                default: return;
+                }
+            }
+
+            // 1. Pointer nullability refinement (`p == null` / `p != null` / `null == p`)
+            if (effOp == ast::BinaryOp::Eq || effOp == ast::BinaryOp::Ne) {
+                auto checkPtrNull = [&](const hir::Expr &pe, const hir::Expr &ne) -> bool {
+                    if (!std::holds_alternative<hir::NullConst>(ne.node)) return false;
+                    if (const auto *lr = std::get_if<hir::LocalRef>(&pe.node)) {
+                        if (lr->local < st.locals.size()) {
+                            const SzNullState target = (effOp == ast::BinaryOp::Eq)
+                                                           ? SzNullState::Null
+                                                           : SzNullState::NonNull;
+                            if ((st.locals[lr->local].nullState == SzNullState::Null &&
+                                 target == SzNullState::NonNull) ||
+                                (st.locals[lr->local].nullState == SzNullState::NonNull &&
+                                 target == SzNullState::Null)) {
+                                st.reachable = false;
+                            } else {
+                                st.locals[lr->local].nullState = target;
+                                if (target == SzNullState::Null) {
+                                    st.locals[lr->local].nullSpan = cond.span;
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                };
+                if (checkPtrNull(*b->lhs, *b->rhs) || checkPtrNull(*b->rhs, *b->lhs)) return;
+            }
+
+            // 2. Integer interval refinement (`x < C`, `x <= C`, `x >= C`, `x == C`, etc.)
+            auto extractConstI64 = [&](const hir::Expr &ce, int64_t &out) -> bool {
+                if (const auto *ic = std::get_if<hir::IntConst>(&ce.node)) {
+                    if (tr.isUnsignedInt(ce.type) &&
+                        ic->bits > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                        return false;
+                    }
+                    out = static_cast<int64_t>(ic->bits);
+                    return true;
+                }
+                if (const auto *lr = std::get_if<hir::LocalRef>(&ce.node)) {
+                    if (lr->local < st.locals.size()) {
+                        return st.locals[lr->local].interval.isExact(out);
+                    }
+                }
+                if (const auto *sp = std::get_if<hir::SlicePropExpr>(&ce.node)) {
+                    if (!sp->isPtr && sp->base) {
+                        if (tr.isArray(sp->base->type)) {
+                            const uint64_t len = tr.get(sp->base->type).arrayInfo.length;
+                            if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                out = static_cast<int64_t>(len);
+                                return true;
+                            }
+                        }
+                        if (const auto *lr = std::get_if<hir::LocalRef>(&sp->base->node)) {
+                            if (lr->local < st.locals.size() &&
+                                st.locals[lr->local].exactElemLen.has_value()) {
+                                out = *st.locals[lr->local].exactElemLen;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            };
+
+            auto applyRel = [&](hir::LocalId lid, ast::BinaryOp rel, int64_t c) {
+                switch (rel) {
+                case ast::BinaryOp::Eq:
+                    refineLocalInterval(st, lid, c, c);
+                    break;
+                case ast::BinaryOp::Lt:
+                    if (c > std::numeric_limits<int64_t>::min()) {
+                        refineLocalInterval(st, lid, std::numeric_limits<int64_t>::min(), c - 1);
+                    } else {
+                        st.reachable = false;
+                    }
+                    break;
+                case ast::BinaryOp::Le:
+                    refineLocalInterval(st, lid, std::numeric_limits<int64_t>::min(), c);
+                    break;
+                case ast::BinaryOp::Gt:
+                    if (c < std::numeric_limits<int64_t>::max()) {
+                        refineLocalInterval(st, lid, c + 1, std::numeric_limits<int64_t>::max());
+                    } else {
+                        st.reachable = false;
+                    }
+                    break;
+                case ast::BinaryOp::Ge:
+                    refineLocalInterval(st, lid, c, std::numeric_limits<int64_t>::max());
+                    break;
+                case ast::BinaryOp::Ne:
+                    if (lid < st.locals.size()) {
+                        int64_t ev = 0;
+                        if (st.locals[lid].interval.isExact(ev) && ev == c) {
+                            st.reachable = false;
+                        }
+                    }
+                    break;
+                default:
+                    break;
+                }
+            };
+
+            int64_t cVal = 0;
+            if (const auto *lr = std::get_if<hir::LocalRef>(&b->lhs->node)) {
+                if (extractConstI64(*b->rhs, cVal)) {
+                    applyRel(lr->local, effOp, cVal);
+                    return;
+                }
+            }
+            if (const auto *rr = std::get_if<hir::LocalRef>(&b->rhs->node)) {
+                if (extractConstI64(*b->lhs, cVal)) {
+                    ast::BinaryOp flipped = effOp;
+                    if (effOp == ast::BinaryOp::Lt) flipped = ast::BinaryOp::Gt;
+                    else if (effOp == ast::BinaryOp::Le) flipped = ast::BinaryOp::Ge;
+                    else if (effOp == ast::BinaryOp::Gt) flipped = ast::BinaryOp::Lt;
+                    else if (effOp == ast::BinaryOp::Ge) flipped = ast::BinaryOp::Le;
+                    applyRel(rr->local, flipped, cVal);
+                }
+            }
+        };
+
+        auto evalExpr = [&](const hir::Expr &e, SzAbsState &st, auto &&self) -> SzAbsVal {
+            if (!st.reachable) return SzAbsVal{};
+            return std::visit(
+                [&](const auto &n) -> SzAbsVal {
+                    using T = std::decay_t<decltype(n)>;
+                    if constexpr (std::is_same_v<T, hir::IntConst>) {
+                        SzAbsVal v;
+                        if (tr.isUnsignedInt(e.type)) {
+                            if (n.bits <= static_cast<uint64_t>(INT64_MAX)) {
+                                v.interval = SzIntInterval::exact(static_cast<int64_t>(n.bits));
+                            }
+                        } else {
+                            // Sign-extend based on bit width
+                            const uint32_t bw = tr.bitWidth(e.type);
+                            int64_t sv = static_cast<int64_t>(n.bits);
+                            if (bw == 8) sv = static_cast<int8_t>(n.bits & 0xFFU);
+                            else if (bw == 16) sv = static_cast<int16_t>(n.bits & 0xFFFFU);
+                            else if (bw == 32) sv = static_cast<int32_t>(n.bits & 0xFFFFFFFFU);
+                            v.interval = SzIntInterval::exact(sv);
+                        }
+                        return v;
+                    } else if constexpr (std::is_same_v<T, hir::BoolConst>) {
+                        SzAbsVal v;
+                        v.boolState = n.value ? SzBoolState::True : SzBoolState::False;
+                        return v;
+                    } else if constexpr (std::is_same_v<T, hir::NullConst>) {
+                        SzAbsVal v;
+                        v.nullState = SzNullState::Null;
+                        v.nullSpan = e.span;
+                        return v;
+                    } else if constexpr (std::is_same_v<T, hir::StrConst>) {
+                        SzAbsVal v;
+                        v.nullState = SzNullState::NonNull;
+                        v.heapState = SzHeapState::StackOrGlobal;
+                        v.exactElemLen = static_cast<int64_t>(n.value.size());
+                        v.maxByteCap = static_cast<int64_t>(n.value.size());
+                        return v;
+                    } else if constexpr (std::is_same_v<T, hir::LocalRef>) {
+                        if (n.local < st.locals.size()) {
+                            SzAbsVal v = st.locals[n.local];
+                            if (v.aliasRoot == hir::kInvalidLocalId) v.aliasRoot = n.local;
+                            return v;
+                        }
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::GlobalRef>) {
+                        SzAbsVal v;
+                        v.interval = szIntervalForType(tr, e.type);
+                        if (tr.isArray(e.type)) {
+                            const uint64_t len = tr.get(e.type).arrayInfo.length;
+                            if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                v.exactElemLen = static_cast<int64_t>(len);
+                            }
+                            v.maxByteCap = szEstimateTypeBytes(tr, e.type);
+                        }
+                        return v;
+                    } else if constexpr (std::is_same_v<T, hir::UnaryExpr>) {
+                        SzAbsVal opv = n.operand ? self(*n.operand, st, self) : SzAbsVal{};
+                        SzAbsVal out;
+                        if (n.op == ast::UnaryOp::Not) {
+                            if (opv.boolState == SzBoolState::True) out.boolState = SzBoolState::False;
+                            else if (opv.boolState == SzBoolState::False) out.boolState = SzBoolState::True;
+                        } else if (n.op == ast::UnaryOp::Neg && tr.isConcreteInt(e.type)) {
+                            if (opv.interval.known &&
+                                opv.interval.lo > std::numeric_limits<int64_t>::min()) {
+                                out.interval = SzIntInterval::range(-opv.interval.hi, -opv.interval.lo);
+                            } else {
+                                out.interval = szIntervalForType(tr, e.type);
+                            }
+                        } else if (n.op == ast::UnaryOp::BitNot && tr.isConcreteInt(e.type)) {
+                            int64_t av = 0;
+                            if (opv.interval.isExact(av)) {
+                                out.interval = SzIntInterval::exact(~av);
+                            } else {
+                                out.interval = szIntervalForType(tr, e.type);
+                            }
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::AddrOfExpr>) {
+                        SzAbsVal out;
+                        out.nullState = SzNullState::NonNull;
+                        out.heapState = SzHeapState::StackOrGlobal;
+                        if (n.operand) {
+                            // If taking address of `&mut local`, invalidate its local abstract state
+                            // because subsequent writes through the pointer can mutate it.
+                            if (const auto *lr = std::get_if<hir::LocalRef>(&n.operand->node)) {
+                                out.maxByteCap = szEstimateTypeBytes(tr, n.operand->type);
+                                if (tr.isArray(n.operand->type)) {
+                                    const uint64_t len = tr.get(n.operand->type).arrayInfo.length;
+                                    if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                        out.exactElemLen = static_cast<int64_t>(len);
+                                    }
+                                }
+                                if (isMutablePtrOrSliceType(tr, e.type) &&
+                                    lr->local < st.locals.size()) {
+                                    st.locals[lr->local].nullState = SzNullState::Unknown;
+                                    st.locals[lr->local].heapState = SzHeapState::Unknown;
+                                    st.locals[lr->local].interval =
+                                        szIntervalForType(tr, fn.locals[lr->local].type);
+                                    st.locals[lr->local].aliasRoot = hir::kInvalidLocalId;
+                                }
+                            } else if (const auto *ix =
+                                           std::get_if<hir::IndexExpr>(&n.operand->node)) {
+                                SzAbsVal bv = ix->base ? self(*ix->base, st, self) : SzAbsVal{};
+                                SzAbsVal iv = ix->index ? self(*ix->index, st, self) : SzAbsVal{};
+                                int64_t idxVal = 0;
+                                if (iv.interval.isExact(idxVal) && idxVal == 0) {
+                                    out.maxByteCap = bv.maxByteCap;
+                                    out.exactElemLen = bv.exactElemLen;
+                                }
+                                if (bv.heapState == SzHeapState::HeapLive ||
+                                    bv.heapState == SzHeapState::HeapFreed) {
+                                    out.heapState = bv.heapState;
+                                    out.freedSpan = bv.freedSpan;
+                                }
+                            } else {
+                                (void)self(*n.operand, st, self);
+                                out.maxByteCap = szEstimateTypeBytes(tr, n.operand->type);
+                            }
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::DerefExpr>) {
+                        SzAbsVal pv = n.operand ? self(*n.operand, st, self) : SzAbsVal{};
+                        checkPtrUsable(pv, "pointer dereference '*'", e.span, true);
+                        SzAbsVal out;
+                        out.interval = szIntervalForType(tr, e.type);
+                        if (tr.isArray(e.type)) {
+                            const uint64_t len = tr.get(e.type).arrayInfo.length;
+                            if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                out.exactElemLen = static_cast<int64_t>(len);
+                            }
+                            out.maxByteCap = szEstimateTypeBytes(tr, e.type);
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::FieldAccessExpr>) {
+                        SzAbsVal bv = n.base ? self(*n.base, st, self) : SzAbsVal{};
+                        if (n.autoDeref) {
+                            checkPtrUsable(bv, "field access through pointer", e.span, true);
+                        }
+                        SzAbsVal out;
+                        out.interval = szIntervalForType(tr, e.type);
+                        if (n.recordId < tr.records().size()) {
+                            const RecordDef &rd = tr.getRecord(n.recordId);
+                            if (n.fieldIndex < rd.fields.size()) {
+                                const RecordFieldInfo &fi = rd.fields[n.fieldIndex];
+                                if (fi.isBitfield && fi.bitWidth > 0 && fi.bitWidth < 63) {
+                                    if (tr.isUnsignedInt(e.type)) {
+                                        const int64_t mx =
+                                            static_cast<int64_t>((1ULL << fi.bitWidth) - 1ULL);
+                                        out.interval = SzIntInterval::range(0, mx);
+                                    } else if (tr.isSignedInt(e.type)) {
+                                        const int64_t half =
+                                            static_cast<int64_t>(1ULL << (fi.bitWidth - 1U));
+                                        out.interval = SzIntInterval::range(-half, half - 1);
+                                    }
+                                }
+                            }
+                        }
+                        if (tr.isArray(e.type)) {
+                            const uint64_t len = tr.get(e.type).arrayInfo.length;
+                            if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                out.exactElemLen = static_cast<int64_t>(len);
+                            }
+                            out.maxByteCap = szEstimateTypeBytes(tr, e.type);
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::TupleIndexExpr>) {
+                        SzAbsVal bv = n.base ? self(*n.base, st, self) : SzAbsVal{};
+                        if (n.autoDeref) {
+                            checkPtrUsable(bv, "tuple field access through pointer", e.span, true);
+                        }
+                        SzAbsVal out;
+                        out.interval = szIntervalForType(tr, e.type);
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::SlicePropExpr>) {
+                        SzAbsVal bv = n.base ? self(*n.base, st, self) : SzAbsVal{};
+                        if (n.autoDeref) {
+                            checkPtrUsable(bv, "slice property access through pointer", e.span, true);
+                        }
+                        SzAbsVal out;
+                        if (!n.isPtr) {
+                            if (bv.exactElemLen.has_value()) {
+                                out.interval = SzIntInterval::exact(*bv.exactElemLen);
+                            } else if (n.base && tr.isArray(n.base->type)) {
+                                const uint64_t len = tr.get(n.base->type).arrayInfo.length;
+                                if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                    out.interval = SzIntInterval::exact(static_cast<int64_t>(len));
+                                }
+                            } else {
+                                out.interval = SzIntInterval::range(0, INT64_MAX);
+                            }
+                        } else {
+                            out.heapState = bv.heapState;
+                            out.freedSpan = bv.freedSpan;
+                            out.maxByteCap = bv.maxByteCap;
+                            out.exactElemLen = bv.exactElemLen;
+                            out.aliasRoot = bv.aliasRoot;
+                            if (n.base && tr.isArray(n.base->type)) {
+                                out.nullState = SzNullState::NonNull;
+                            } else if (bv.nullState == SzNullState::NonNull &&
+                                       bv.exactElemLen.has_value() && *bv.exactElemLen > 0) {
+                                out.nullState = SzNullState::NonNull;
+                            }
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::IndexExpr>) {
+                        SzAbsVal bv = n.base ? self(*n.base, st, self) : SzAbsVal{};
+                        SzAbsVal iv = n.index ? self(*n.index, st, self) : SzAbsVal{};
+                        if (n.autoDeref) {
+                            checkPtrUsable(bv, "indexing through pointer", e.span, true);
+                        } else if (bv.heapState == SzHeapState::HeapFreed) {
+                            checkPtrUsable(bv, "slice/array indexing", e.span, false);
+                        }
+                        std::optional<int64_t> knownLen = bv.exactElemLen;
+                        if (!knownLen.has_value() && tr.isArray(n.containerType)) {
+                            const uint64_t len = tr.get(n.containerType).arrayInfo.length;
+                            if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                knownLen = static_cast<int64_t>(len);
+                            }
+                        }
+                        if (iv.interval.known) {
+                            if (iv.interval.hi < 0) {
+                                emitOnce("E4009",
+                                         "index provably out of bounds: index in [" +
+                                             std::to_string(iv.interval.lo) + ", " +
+                                             std::to_string(iv.interval.hi) +
+                                             "] is always negative",
+                                         n.index ? n.index->span : e.span);
+                            } else if (knownLen.has_value() && iv.interval.lo >= *knownLen) {
+                                emitOnce("E4009",
+                                         "index provably out of bounds: index in [" +
+                                             std::to_string(iv.interval.lo) + ", " +
+                                             std::to_string(iv.interval.hi) +
+                                             "] exceeds container length " +
+                                             std::to_string(*knownLen),
+                                         n.index ? n.index->span : e.span);
+                            }
+                        }
+                        SzAbsVal out;
+                        out.interval = szIntervalForType(tr, e.type);
+                        if (tr.isArray(e.type)) {
+                            const uint64_t len = tr.get(e.type).arrayInfo.length;
+                            if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                out.exactElemLen = static_cast<int64_t>(len);
+                            }
+                            out.maxByteCap = szEstimateTypeBytes(tr, e.type);
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::SliceExpr>) {
+                        SzAbsVal bv = n.base ? self(*n.base, st, self) : SzAbsVal{};
+                        if (n.autoDeref) {
+                            checkPtrUsable(bv, "slicing through pointer", e.span, true);
+                        } else if (bv.heapState == SzHeapState::HeapFreed) {
+                            checkPtrUsable(bv, "slicing", e.span, false);
+                        }
+                        std::optional<int64_t> knownLen = bv.exactElemLen;
+                        if (!knownLen.has_value() && tr.isArray(n.baseContainerType)) {
+                            const uint64_t len = tr.get(n.baseContainerType).arrayInfo.length;
+                            if (len <= static_cast<uint64_t>(INT64_MAX)) {
+                                knownLen = static_cast<int64_t>(len);
+                            }
+                        }
+                        SzAbsVal sv = n.start ? self(*n.start, st, self) : SzAbsVal{};
+                        SzAbsVal ev = n.end ? self(*n.end, st, self) : SzAbsVal{};
+                        SzIntInterval loIv = n.start ? sv.interval : SzIntInterval::exact(0);
+                        SzIntInterval hiIv = SzIntInterval::top();
+                        if (n.end) {
+                            hiIv = ev.interval;
+                            if (n.inclusive && hiIv.known) {
+                                int64_t a = 0, b = 0;
+                                if (szCheckedAdd(hiIv.lo, 1, a) && szCheckedAdd(hiIv.hi, 1, b)) {
+                                    hiIv = SzIntInterval::range(a, b);
+                                } else {
+                                    hiIv = SzIntInterval::top();
+                                }
+                            }
+                        } else if (knownLen.has_value()) {
+                            hiIv = SzIntInterval::exact(*knownLen);
+                        }
+
+                        if (loIv.known && loIv.hi < 0) {
+                            emitOnce("E4009",
+                                     "slice start index is provably negative (in [" +
+                                         std::to_string(loIv.lo) + ", " +
+                                         std::to_string(loIv.hi) + "])",
+                                     n.start ? n.start->span : e.span);
+                        }
+                        if (hiIv.known && hiIv.hi < 0) {
+                            emitOnce("E4009",
+                                     "slice end index is provably negative",
+                                     n.end ? n.end->span : e.span);
+                        }
+                        if (loIv.known && hiIv.known && loIv.lo > hiIv.hi) {
+                            emitOnce("E4009",
+                                     "slice range is provably inverted: start >= " +
+                                         std::to_string(loIv.lo) + " exceeds end <= " +
+                                         std::to_string(hiIv.hi),
+                                     e.span);
+                        }
+                        if (knownLen.has_value()) {
+                            if (loIv.known && loIv.lo > *knownLen) {
+                                emitOnce("E4009",
+                                         "slice start exceeds container length " +
+                                             std::to_string(*knownLen),
+                                         n.start ? n.start->span : e.span);
+                            }
+                            if (hiIv.known && hiIv.lo > *knownLen) {
+                                emitOnce("E4009",
+                                         "slice end provably exceeds container length " +
+                                             std::to_string(*knownLen),
+                                         n.end ? n.end->span : e.span);
+                            }
+                        }
+
+                        SzAbsVal out;
+                        out.heapState = bv.heapState;
+                        out.freedSpan = bv.freedSpan;
+                        out.aliasRoot = bv.aliasRoot;
+                        int64_t loC = 0, hiC = 0;
+                        if (loIv.isExact(loC) && hiIv.isExact(hiC) && hiC >= loC) {
+                            out.exactElemLen = hiC - loC;
+                            if (tr.isSlice(e.type)) {
+                                if (auto esz = szEstimateTypeBytes(
+                                        tr, tr.get(e.type).sliceInfo.element)) {
+                                    int64_t cap = 0;
+                                    if (szCheckedMul(*out.exactElemLen, *esz, cap)) {
+                                        out.maxByteCap = cap;
+                                    }
+                                }
+                            } else if (tr.isStr(e.type)) {
+                                out.maxByteCap = *out.exactElemLen;
+                            }
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::ArrayLitExpr>) {
+                        for (const auto &el : n.elements) {
+                            if (el) (void)self(*el, st, self);
+                        }
+                        SzAbsVal out;
+                        out.exactElemLen = static_cast<int64_t>(n.elements.size());
+                        out.maxByteCap = szEstimateTypeBytes(tr, e.type);
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::ArrayRepeatExpr>) {
+                        if (n.value) (void)self(*n.value, st, self);
+                        SzAbsVal out;
+                        if (n.count <= static_cast<uint64_t>(INT64_MAX)) {
+                            out.exactElemLen = static_cast<int64_t>(n.count);
+                        }
+                        out.maxByteCap = szEstimateTypeBytes(tr, e.type);
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::TupleLitExpr>) {
+                        for (const auto &el : n.elements) {
+                            if (el) (void)self(*el, st, self);
+                        }
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::RecordLitExpr>) {
+                        for (const auto &[_, fe] : n.fieldInits) {
+                            if (fe) (void)self(*fe, st, self);
+                        }
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::ChoiceLitExpr>) {
+                        if (n.tuplePayload) (void)self(*n.tuplePayload, st, self);
+                        for (const auto &[_, fe] : n.fieldInits) {
+                            if (fe) (void)self(*fe, st, self);
+                        }
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::BinaryExpr>) {
+                        if (n.op == ast::BinaryOp::LogAnd) {
+                            SzAbsVal lv = n.lhs ? self(*n.lhs, st, self) : SzAbsVal{};
+                            if (lv.boolState == SzBoolState::False) {
+                                SzAbsVal out;
+                                out.boolState = SzBoolState::False;
+                                return out;
+                            }
+                            SzAbsState rhsSt = st;
+                            if (n.lhs) refineCondition(*n.lhs, true, rhsSt, refineCondition);
+                            SzAbsVal rv = (n.rhs && rhsSt.reachable) ? self(*n.rhs, rhsSt, self)
+                                                                     : SzAbsVal{};
+                            // Note: short-circuit RHS side effects only run if LHS was true
+                            if (lv.boolState == SzBoolState::True) {
+                                st = std::move(rhsSt);
+                                return rv;
+                            }
+                            st = szJoinState(st, rhsSt);
+                            SzAbsVal out;
+                            if (rv.boolState == SzBoolState::False) out.boolState = SzBoolState::False;
+                            return out;
+                        }
+                        if (n.op == ast::BinaryOp::LogOr) {
+                            SzAbsVal lv = n.lhs ? self(*n.lhs, st, self) : SzAbsVal{};
+                            if (lv.boolState == SzBoolState::True) {
+                                SzAbsVal out;
+                                out.boolState = SzBoolState::True;
+                                return out;
+                            }
+                            SzAbsState rhsSt = st;
+                            if (n.lhs) refineCondition(*n.lhs, false, rhsSt, refineCondition);
+                            SzAbsVal rv = (n.rhs && rhsSt.reachable) ? self(*n.rhs, rhsSt, self)
+                                                                     : SzAbsVal{};
+                            if (lv.boolState == SzBoolState::False) {
+                                st = std::move(rhsSt);
+                                return rv;
+                            }
+                            st = szJoinState(st, rhsSt);
+                            SzAbsVal out;
+                            if (rv.boolState == SzBoolState::True) out.boolState = SzBoolState::True;
+                            return out;
+                        }
+
+                        SzAbsVal lv = n.lhs ? self(*n.lhs, st, self) : SzAbsVal{};
+                        SzAbsVal rv = n.rhs ? self(*n.rhs, st, self) : SzAbsVal{};
+
+                        if (tr.isConcreteInt(e.type)) {
+                            if (n.op == ast::BinaryOp::Div || n.op == ast::BinaryOp::Rem) {
+                                if (rv.interval.isZero()) {
+                                    emitOnce("E4010",
+                                             std::string("definite integer ") +
+                                                 (n.op == ast::BinaryOp::Div ? "division"
+                                                                             : "remainder") +
+                                                 " by zero",
+                                             n.rhs ? n.rhs->span : e.span);
+                                } else if (tr.isSignedInt(e.type)) {
+                                    int64_t av = 0, bv = 0;
+                                    const uint32_t bw = tr.bitWidth(e.type);
+                                    const int64_t typeMin =
+                                        (bw == 8) ? -128LL
+                                        : (bw == 16) ? -32768LL
+                                        : (bw == 32) ? -2147483648LL
+                                                     : std::numeric_limits<int64_t>::min();
+                                    if (lv.interval.isExact(av) && rv.interval.isExact(bv) &&
+                                        av == typeMin && bv == -1) {
+                                        emitOnce("E4010",
+                                                 "definite signed integer overflow in "
+                                                 "division/remainder (INT_MIN / -1)",
+                                                 e.span);
+                                    }
+                                }
+                            }
+                            SzAbsVal out;
+                            out.interval = evalIntBinary(n.op, lv.interval, rv.interval, e.type);
+                            return out;
+                        }
+                        if (tr.isBool(e.type) && n.lhs) {
+                            SzAbsVal out;
+                            out.boolState = evalCmp(n.op, lv, rv, n.lhs->type);
+                            return out;
+                        }
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::AssignExpr>) {
+                        SzAbsVal vv = n.value ? self(*n.value, st, self) : SzAbsVal{};
+                        if (n.target) {
+                            if (const auto *lr = std::get_if<hir::LocalRef>(&n.target->node)) {
+                                if (lr->local < st.locals.size()) {
+                                    if (n.op == ast::AssignOp::Assign) {
+                                        st.locals[lr->local] = vv;
+                                        if (vv.aliasRoot == hir::kInvalidLocalId) {
+                                            st.locals[lr->local].aliasRoot = lr->local;
+                                        }
+                                    } else {
+                                        // Compound assignment (+=, -=, etc.)
+                                        ast::BinaryOp bop = ast::BinaryOp::Add;
+                                        switch (n.op) {
+                                        case ast::AssignOp::AddAssign: bop = ast::BinaryOp::Add; break;
+                                        case ast::AssignOp::SubAssign: bop = ast::BinaryOp::Sub; break;
+                                        case ast::AssignOp::MulAssign: bop = ast::BinaryOp::Mul; break;
+                                        case ast::AssignOp::DivAssign: bop = ast::BinaryOp::Div; break;
+                                        case ast::AssignOp::RemAssign: bop = ast::BinaryOp::Rem; break;
+                                        case ast::AssignOp::BitAndAssign: bop = ast::BinaryOp::BitAnd; break;
+                                        case ast::AssignOp::BitOrAssign: bop = ast::BinaryOp::BitOr; break;
+                                        case ast::AssignOp::BitXorAssign: bop = ast::BinaryOp::BitXor; break;
+                                        case ast::AssignOp::ShlAssign: bop = ast::BinaryOp::Shl; break;
+                                        case ast::AssignOp::ShrAssign: bop = ast::BinaryOp::Shr; break;
+                                        default: break;
+                                        }
+                                        if (tr.isConcreteInt(n.target->type)) {
+                                            if ((bop == ast::BinaryOp::Div || bop == ast::BinaryOp::Rem) &&
+                                                vv.interval.isZero()) {
+                                                emitOnce("E4010",
+                                                         "definite integer division/remainder by zero",
+                                                         n.value ? n.value->span : e.span);
+                                            }
+                                            st.locals[lr->local].interval =
+                                                evalIntBinary(bop, st.locals[lr->local].interval,
+                                                              vv.interval, n.target->type);
+                                        }
+                                    }
+                                }
+                            } else {
+                                (void)self(*n.target, st, self);
+                            }
+                        }
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::CastExpr>) {
+                        SzAbsVal iv = n.expr ? self(*n.expr, st, self) : SzAbsVal{};
+                        SzAbsVal out;
+                        if (tr.isPointer(n.targetType)) {
+                            if (n.expr && tr.isPointer(n.expr->type)) {
+                                out = iv;
+                            } else if (n.expr && tr.isConcreteInt(n.expr->type)) {
+                                int64_t cv = 0;
+                                if (iv.interval.isExact(cv)) {
+                                    out.nullState = (cv == 0) ? SzNullState::Null
+                                                              : SzNullState::NonNull;
+                                    if (cv == 0) out.nullSpan = e.span;
+                                }
+                            }
+                        } else if (tr.isConcreteInt(n.targetType)) {
+                            if (n.expr && tr.isConcreteInt(n.expr->type) && iv.interval.known) {
+                                const SzIntInterval tb = szIntervalForType(tr, n.targetType);
+                                if (!tb.known ||
+                                    (iv.interval.lo >= tb.lo && iv.interval.hi <= tb.hi)) {
+                                    out.interval = iv.interval;
+                                } else {
+                                    out.interval = tb;
+                                }
+                            } else {
+                                out.interval = szIntervalForType(tr, n.targetType);
+                            }
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
+                        SzAbsVal bv = n.base ? self(*n.base, st, self) : SzAbsVal{};
+                        SzAbsVal ov = n.offset ? self(*n.offset, st, self) : SzAbsVal{};
+                        if (bv.heapState == SzHeapState::HeapFreed) {
+                            checkPtrUsable(bv, "'ptr_offset'", e.span, false);
+                        }
+                        SzAbsVal out = bv;
+                        out.maxByteCap = std::nullopt;
+                        out.exactElemLen = std::nullopt;
+                        int64_t offVal = 0;
+                        if (ov.interval.isExact(offVal)) {
+                            if (offVal == 0) {
+                                out.maxByteCap = bv.maxByteCap;
+                                out.exactElemLen = bv.exactElemLen;
+                            } else if (offVal > 0 && bv.maxByteCap.has_value()) {
+                                if (auto esz = szEstimateTypeBytes(tr, n.pointeeType)) {
+                                    int64_t delta = 0;
+                                    if (szCheckedMul(offVal, *esz, delta) && delta <= *bv.maxByteCap) {
+                                        out.maxByteCap = *bv.maxByteCap - delta;
+                                    }
+                                }
+                            }
+                            if (bv.nullState == SzNullState::Null && offVal != 0) {
+                                emitOnce("E4007",
+                                         "definite pointer arithmetic on null pointer ('ptr_offset')",
+                                         e.span);
+                            }
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                        std::vector<SzAbsVal> avs;
+                        avs.reserve(n.args.size());
+                        for (const auto &a : n.args) {
+                            avs.push_back(a ? self(*a, st, self) : SzAbsVal{});
+                        }
+                        auto checkByteTransfer = [&](const SzAbsVal &buf, const SzIntInterval &bytes,
+                                                     const char *role, const char *opName,
+                                                     Span sp) {
+                            if (trustedDepth > 0) return;
+                            if (bytes.known && bytes.hi < 0) {
+                                emitOnce("E4009",
+                                         std::string("negative transfer length in '") + opName + "'",
+                                         sp);
+                                return;
+                            }
+                            if (buf.maxByteCap.has_value() && bytes.known &&
+                                bytes.lo > *buf.maxByteCap) {
+                                emitOnce("E4009",
+                                         std::string("buffer overflow in '") + opName + "': " +
+                                             role + " transfer of at least " +
+                                             std::to_string(bytes.lo) +
+                                             " bytes exceeds buffer capacity of " +
+                                             std::to_string(*buf.maxByteCap) + " bytes",
+                                         sp);
+                            }
+                        };
+
+                        switch (n.kind) {
+                        case hir::IntrinsicKind::Trap:
+                        case hir::IntrinsicKind::UnreachableUnchecked:
+                            st.reachable = false;
+                            return SzAbsVal{};
+                        case hir::IntrinsicKind::PtrRead:
+                        case hir::IntrinsicKind::PtrReadUnaligned:
+                        case hir::IntrinsicKind::PtrReadVolatile:
+                        case hir::IntrinsicKind::PtrReadNonTemporal:
+                        case hir::IntrinsicKind::SimdLoad:
+                        case hir::IntrinsicKind::SimdLoadUnaligned:
+                        case hir::IntrinsicKind::AtomicLoadSeqCst:
+                        case hir::IntrinsicKind::AtomicLoadAcquire:
+                        case hir::IntrinsicKind::AtomicLoadRelaxed:
+                            if (!avs.empty()) checkPtrUsable(avs[0], "raw/SIMD/atomic load", e.span, true);
+                            return SzAbsVal{};
+                        case hir::IntrinsicKind::PtrWrite:
+                        case hir::IntrinsicKind::PtrWriteUnaligned:
+                        case hir::IntrinsicKind::PtrWriteVolatile:
+                        case hir::IntrinsicKind::PtrWriteNonTemporal:
+                        case hir::IntrinsicKind::SimdStore:
+                        case hir::IntrinsicKind::SimdStoreUnaligned:
+                        case hir::IntrinsicKind::SimdStoreNonTemporal:
+                        case hir::IntrinsicKind::AtomicStoreSeqCst:
+                        case hir::IntrinsicKind::AtomicStoreRelease:
+                        case hir::IntrinsicKind::AtomicStoreRelaxed:
+                        case hir::IntrinsicKind::AtomicCasSeqCst:
+                        case hir::IntrinsicKind::AtomicXchgSeqCst:
+                        case hir::IntrinsicKind::AtomicFetchAdd:
+                        case hir::IntrinsicKind::AtomicFetchSub:
+                        case hir::IntrinsicKind::AtomicFetchAnd:
+                        case hir::IntrinsicKind::AtomicFetchOr:
+                        case hir::IntrinsicKind::AtomicFetchXor:
+                        case hir::IntrinsicKind::DropInPlace:
+                            if (!avs.empty()) checkPtrUsable(avs[0], "raw/SIMD/atomic store", e.span, true);
+                            return SzAbsVal{};
+                        case hir::IntrinsicKind::ErrorTracePush:
+                        case hir::IntrinsicKind::ErrorTraceDepth:
+                        case hir::IntrinsicKind::ErrorTraceClear:
+                        case hir::IntrinsicKind::ErrorTraceFile:
+                        case hir::IntrinsicKind::ErrorTraceLine:
+                        case hir::IntrinsicKind::ErrorTraceFunc:
+                            return SzAbsVal{};
+                        case hir::IntrinsicKind::MemCopy:
+                        case hir::IntrinsicKind::MemMove: {
+                            const char *opName =
+                                (n.kind == hir::IntrinsicKind::MemCopy) ? "mem_copy" : "mem_move";
+                            if (avs.size() >= 3) {
+                                const bool checkNull = !avs[2].interval.isZero();
+                                checkPtrUsable(avs[0], opName, n.args[0]->span, checkNull);
+                                checkPtrUsable(avs[1], opName, n.args[1]->span, checkNull);
+                                if (auto esz = szEstimateTypeBytes(tr, n.elemType)) {
+                                    SzIntInterval bytes =
+                                        evalIntBinary(ast::BinaryOp::Mul, avs[2].interval,
+                                                      SzIntInterval::exact(*esz), TypeRegistry::kI64);
+                                    checkByteTransfer(avs[0], bytes, "destination", opName, e.span);
+                                    checkByteTransfer(avs[1], bytes, "source", opName, e.span);
+                                }
+                            }
+                            return SzAbsVal{};
+                        }
+                        case hir::IntrinsicKind::MemSet:
+                        case hir::IntrinsicKind::MemZeroSecure: {
+                            const char *opName =
+                                (n.kind == hir::IntrinsicKind::MemSet) ? "mem_set" : "mem_zero_secure";
+                            const size_t cntIdx =
+                                (n.kind == hir::IntrinsicKind::MemSet) ? 2U : 1U;
+                            if (avs.size() > cntIdx) {
+                                const bool checkNull = !avs[cntIdx].interval.isZero();
+                                checkPtrUsable(avs[0], opName, n.args[0]->span, checkNull);
+                                checkByteTransfer(avs[0], avs[cntIdx].interval, "destination",
+                                                  opName, e.span);
+                            }
+                            return SzAbsVal{};
+                        }
+                        case hir::IntrinsicKind::SliceFromRaw:
+                        case hir::IntrinsicKind::StrFromRaw: {
+                            SzAbsVal out;
+                            if (avs.size() >= 2) {
+                                if (avs[0].heapState == SzHeapState::HeapFreed) {
+                                    checkPtrUsable(avs[0], "slice_from_raw", e.span, false);
+                                }
+                                if (avs[0].nullState == SzNullState::Null &&
+                                    avs[1].interval.known && avs[1].interval.lo > 0) {
+                                    emitOnce("E4007",
+                                             "non-empty slice constructed from definite null pointer",
+                                             e.span);
+                                }
+                                if (avs[1].interval.known && avs[1].interval.hi < 0) {
+                                    emitOnce("E4009", "negative length passed to 'slice_from_raw'",
+                                             n.args[1]->span);
+                                }
+                                out.heapState = avs[0].heapState;
+                                out.freedSpan = avs[0].freedSpan;
+                                out.aliasRoot = avs[0].aliasRoot;
+                                out.maxByteCap = avs[0].maxByteCap;
+                                int64_t lenC = 0;
+                                if (avs[1].interval.isExact(lenC) && lenC >= 0) {
+                                    out.exactElemLen = lenC;
+                                }
+                            }
+                            return out;
+                        }
+                        case hir::IntrinsicKind::AssumeAligned:
+                            return avs.empty() ? SzAbsVal{} : avs[0];
+                        case hir::IntrinsicKind::Assume:
+                            if (!n.args.empty() && n.args[0]) {
+                                refineCondition(*n.args[0], true, st, refineCondition);
+                            }
+                            return SzAbsVal{};
+                        case hir::IntrinsicKind::AssumeRange:
+                            if (n.args.size() >= 3 && n.args[0]) {
+                                int64_t loC = 0, hiC = 0;
+                                if (avs[1].interval.isExact(loC) && avs[2].interval.isExact(hiC)) {
+                                    if (const auto *lr =
+                                            std::get_if<hir::LocalRef>(&n.args[0]->node)) {
+                                        refineLocalInterval(st, lr->local, loC, hiC);
+                                    }
+                                }
+                            }
+                            return SzAbsVal{};
+                        case hir::IntrinsicKind::ExpectLikely:
+                        case hir::IntrinsicKind::ExpectUnlikely:
+                            return avs.empty() ? SzAbsVal{} : avs[0];
+                        default:
+                            return SzAbsVal{};
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                        std::vector<SzAbsVal> avs;
+                        avs.reserve(n.args.size());
+                        for (const auto &a : n.args) {
+                            avs.push_back(a ? self(*a, st, self) : SzAbsVal{});
+                        }
+                        if (n.callee >= program.functions.size()) return SzAbsVal{};
+                        const auto &callee = program.functions[n.callee];
+
+                        // 1. Check freed pointers passed to any function call (UAF / double-free)
+                        const bool isFreeCall =
+                            callee.isExtern &&
+                            (callee.irName == "free" || callee.irName == "cfree");
+                        const bool isReallocCall = callee.isExtern && callee.irName == "realloc";
+
+                        for (size_t k = 0; k < avs.size(); ++k) {
+                            if (avs[k].heapState == SzHeapState::HeapFreed) {
+                                if (isFreeCall && k == 0) {
+                                    std::vector<DiagnosticNote> notes;
+                                    if (avs[0].freedSpan.isValid()) {
+                                        notes.push_back(DiagnosticNote{"first 'free' occurred here",
+                                                                       avs[0].freedSpan});
+                                    }
+                                    emitOnce("E4008",
+                                             "double free: heap pointer was already freed",
+                                             n.args[0]->span, std::move(notes),
+                                             {"set pointer to 'null' after freeing or free each "
+                                              "allocation exactly once"});
+                                } else {
+                                    checkPtrUsable(avs[k], "call to '" + callee.name + "'",
+                                                   n.args[k]->span, false);
+                                }
+                            }
+                        }
+
+                        // 2. Check invalid free/realloc on stack/global/zone pointers
+                        if ((isFreeCall || isReallocCall) && !avs.empty()) {
+                            if (avs[0].heapState == SzHeapState::StackOrGlobal ||
+                                avs[0].heapState == SzHeapState::ZoneAlloc) {
+                                emitOnce("E4008",
+                                         std::string("invalid pointer passed to '") +
+                                             callee.irName +
+                                             "': pointer does not refer to a heap allocation",
+                                         n.args[0]->span, {},
+                                         {"only pointers returned by heap allocators ('malloc', "
+                                          "'calloc', 'realloc') may be passed to '" +
+                                          callee.irName + "'"});
+                            }
+                        }
+
+                        // 3. Check CImport `__attribute__((nonnull))` and C stdlib non-null params
+                        if (callee.isExtern) {
+                            for (size_t k = 0; k < avs.size(); ++k) {
+                                const bool reqNonNull =
+                                    (k < callee.cParamNonNull.size() && callee.cParamNonNull[k]) ||
+                                    isCStdlibNonNullArg(callee.irName, k);
+                                if (reqNonNull && avs[k].nullState == SzNullState::Null) {
+                                    std::string pLabel =
+                                        (k < callee.cParamNames.size() &&
+                                         !callee.cParamNames[k].empty())
+                                            ? ("'" + callee.cParamNames[k] + "'")
+                                            : ("#" + std::to_string(k + 1));
+                                    std::vector<DiagnosticNote> notes;
+                                    if (avs[k].nullSpan.isValid()) {
+                                        notes.push_back(DiagnosticNote{"pointer became null here",
+                                                                       avs[k].nullSpan});
+                                    }
+                                    emitOnce("E4007",
+                                             "null pointer passed to non-null C parameter " +
+                                                 pLabel + " of '" + callee.name + "'",
+                                             n.args[k]->span, std::move(notes),
+                                             {"check that the pointer is non-null before calling '" +
+                                              callee.name + "'"});
+                                }
+                            }
+
+                            // 4. C stdlib buffer bounds checks (`memcpy`, `memmove`, `memset`, `memcmp`, `strncpy`)
+                            if ((callee.irName == "memcpy" || callee.irName == "memmove" ||
+                                 callee.irName == "memcmp" || callee.irName == "strncpy") &&
+                                avs.size() >= 3 && avs[2].interval.known) {
+                                if (avs[2].interval.hi < 0) {
+                                    emitOnce("E4009",
+                                             "negative byte count passed to C function '" +
+                                                 callee.irName + "'",
+                                             n.args[2]->span);
+                                } else {
+                                    if (avs[0].maxByteCap.has_value() &&
+                                        avs[2].interval.lo > *avs[0].maxByteCap) {
+                                        emitOnce("E4009",
+                                                 "buffer overflow in C call to '" + callee.irName +
+                                                     "': write of at least " +
+                                                     std::to_string(avs[2].interval.lo) +
+                                                     " bytes exceeds destination capacity of " +
+                                                     std::to_string(*avs[0].maxByteCap) + " bytes",
+                                                 e.span);
+                                    }
+                                    if (avs[1].maxByteCap.has_value() &&
+                                        avs[2].interval.lo > *avs[1].maxByteCap) {
+                                        emitOnce("E4009",
+                                                 "buffer over-read in C call to '" + callee.irName +
+                                                     "': read of at least " +
+                                                     std::to_string(avs[2].interval.lo) +
+                                                     " bytes exceeds source capacity of " +
+                                                     std::to_string(*avs[1].maxByteCap) + " bytes",
+                                                 e.span);
+                                    }
+                                }
+                            } else if (callee.irName == "memset" && avs.size() >= 3 &&
+                                       avs[2].interval.known) {
+                                if (avs[2].interval.hi < 0) {
+                                    emitOnce("E4009", "negative byte count passed to 'memset'",
+                                             n.args[2]->span);
+                                } else if (avs[0].maxByteCap.has_value() &&
+                                           avs[2].interval.lo > *avs[0].maxByteCap) {
+                                    emitOnce("E4009",
+                                             "buffer overflow in C call to 'memset': write of at "
+                                             "least " +
+                                                 std::to_string(avs[2].interval.lo) +
+                                                 " bytes exceeds destination capacity of " +
+                                                 std::to_string(*avs[0].maxByteCap) + " bytes",
+                                             e.span);
+                                }
+                            }
+
+                            // 5. Update heap lifetime state on `free` / `realloc` / `malloc` / `calloc`
+                            if (isFreeCall && !avs.empty() &&
+                                avs[0].nullState != SzNullState::Null) {
+                                const hir::LocalId root = avs[0].aliasRoot;
+                                if (root != hir::kInvalidLocalId) {
+                                    for (size_t i = 0; i < st.locals.size(); ++i) {
+                                        if (i == root || st.locals[i].aliasRoot == root) {
+                                            st.locals[i].heapState = SzHeapState::HeapFreed;
+                                            st.locals[i].freedSpan = e.span;
+                                        }
+                                    }
+                                }
+                            } else if (isReallocCall && !avs.empty()) {
+                                const hir::LocalId root = avs[0].aliasRoot;
+                                if (root != hir::kInvalidLocalId) {
+                                    for (size_t i = 0; i < st.locals.size(); ++i) {
+                                        if (i == root || st.locals[i].aliasRoot == root) {
+                                            st.locals[i].heapState = SzHeapState::Unknown;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (callee.cAttrNoReturn || callee.irName == "exit" ||
+                                callee.irName == "_exit" || callee.irName == "abort") {
+                                st.reachable = false;
+                                return SzAbsVal{};
+                            }
+
+                            if (callee.irName == "malloc" || callee.irName == "aligned_alloc") {
+                                SzAbsVal out;
+                                out.heapState = SzHeapState::HeapLive;
+                                out.nullState = SzNullState::Unknown;
+                                const size_t szIdx = (callee.irName == "malloc") ? 0U : 1U;
+                                if (avs.size() > szIdx && avs[szIdx].interval.known &&
+                                    avs[szIdx].interval.lo >= 0 && avs[szIdx].interval.hi >= 0) {
+                                    out.maxByteCap = avs[szIdx].interval.hi;
+                                }
+                                return out;
+                            }
+                            if (callee.irName == "calloc" && avs.size() >= 2) {
+                                SzAbsVal out;
+                                out.heapState = SzHeapState::HeapLive;
+                                out.nullState = SzNullState::Unknown;
+                                if (avs[0].interval.known && avs[1].interval.known &&
+                                    avs[0].interval.lo >= 0 && avs[1].interval.lo >= 0) {
+                                    int64_t cap = 0;
+                                    if (szCheckedMul(avs[0].interval.hi, avs[1].interval.hi, cap)) {
+                                        out.maxByteCap = cap;
+                                    }
+                                }
+                                return out;
+                            }
+                            if (isReallocCall && avs.size() >= 2) {
+                                SzAbsVal out;
+                                out.heapState = SzHeapState::HeapLive;
+                                out.nullState = SzNullState::Unknown;
+                                if (avs[1].interval.known && avs[1].interval.lo >= 0 &&
+                                    avs[1].interval.hi >= 0) {
+                                    out.maxByteCap = avs[1].interval.hi;
+                                }
+                                return out;
+                            }
+                            if (callee.irName == "strdup" || callee.irName == "strndup") {
+                                SzAbsVal out;
+                                out.heapState = SzHeapState::HeapLive;
+                                out.nullState = SzNullState::Unknown;
+                                return out;
+                            }
+                        }
+
+                        SzAbsVal out;
+                        out.interval = szIntervalForType(tr, e.type);
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::IndirectCallExpr>) {
+                        SzAbsVal cv = n.callee ? self(*n.callee, st, self) : SzAbsVal{};
+                        if (cv.nullState == SzNullState::Null) {
+                            emitOnce("E4007", "definite call through null function pointer", e.span);
+                        }
+                        for (const auto &a : n.args) {
+                            if (a) {
+                                SzAbsVal av = self(*a, st, self);
+                                if (av.heapState == SzHeapState::HeapFreed) {
+                                    checkPtrUsable(av, "indirect function call", a->span, false);
+                                }
+                            }
+                        }
+                        SzAbsVal out;
+                        out.interval = szIntervalForType(tr, e.type);
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                        if (n.isTrusted) ++trustedDepth;
+                        SzAbsVal tailVal;
+                        for (const auto &stmt : n.stmts) {
+                            if (!st.reachable) break;
+                            if (const auto *b = std::get_if<hir::BindingStmt>(&stmt.node)) {
+                                SzAbsVal iv = b->init ? self(*b->init, st, self) : SzAbsVal{};
+                                if (b->local < st.locals.size()) {
+                                    st.locals[b->local] = iv;
+                                    if (iv.aliasRoot == hir::kInvalidLocalId) {
+                                        st.locals[b->local].aliasRoot = b->local;
+                                    }
+                                }
+                            } else if (const auto *es = std::get_if<hir::ExprStmt>(&stmt.node)) {
+                                if (es->expr) (void)self(*es->expr, st, self);
+                            } else if (const auto *df = std::get_if<hir::DeferStmt>(&stmt.node)) {
+                                if (df->action) {
+                                    SzAbsState dfSt = st;
+                                    (void)self(*df->action, dfSt, self);
+                                }
+                            }
+                        }
+                        if (st.reachable && n.tail) {
+                            tailVal = self(*n.tail, st, self);
+                        }
+                        if (n.isTrusted) {
+                            --trustedDepth;
+                            // Inside `@trusted`, code may mutate/free raw pointers invisibly;
+                            // reset heap/null assumptions conservatively on exit.
+                            for (auto &lv : st.locals) {
+                                lv.nullState = SzNullState::Unknown;
+                                lv.heapState = SzHeapState::Unknown;
+                                lv.aliasRoot = hir::kInvalidLocalId;
+                            }
+                        }
+                        return tailVal;
+                    } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                        SzAbsVal cv = n.condition ? self(*n.condition, st, self) : SzAbsVal{};
+                        SzAbsState thenSt = st;
+                        SzAbsState elseSt = st;
+                        if (cv.boolState == SzBoolState::True) {
+                            elseSt.reachable = false;
+                        } else if (cv.boolState == SzBoolState::False) {
+                            thenSt.reachable = false;
+                        } else if (n.condition) {
+                            refineCondition(*n.condition, true, thenSt, refineCondition);
+                            refineCondition(*n.condition, false, elseSt, refineCondition);
+                        }
+                        SzAbsVal tv = (n.thenBranch && thenSt.reachable)
+                                          ? self(*n.thenBranch, thenSt, self)
+                                          : SzAbsVal{};
+                        SzAbsVal ev = (n.elseBranch && elseSt.reachable)
+                                          ? self(*n.elseBranch, elseSt, self)
+                                          : SzAbsVal{};
+                        st = szJoinState(thenSt, elseSt);
+                        if (!thenSt.reachable) return ev;
+                        if (!elseSt.reachable) return tv;
+                        return szJoinVal(tv, ev);
+                    } else if constexpr (std::is_same_v<T, hir::WhenExpr>) {
+                        SzAbsState remSt = st;
+                        SzAbsState mergedOut;
+                        mergedOut.reachable = false;
+                        SzAbsVal mergedVal;
+                        bool hasVal = false;
+                        for (const auto &arm : n.arms) {
+                            if (!remSt.reachable) break;
+                            SzAbsState armSt = remSt;
+                            if (!arm.isElse && arm.condition) {
+                                SzAbsVal cv = self(*arm.condition, remSt, self);
+                                armSt = remSt;
+                                if (cv.boolState == SzBoolState::False) {
+                                    armSt.reachable = false;
+                                } else if (cv.boolState == SzBoolState::True) {
+                                    remSt.reachable = false;
+                                } else {
+                                    refineCondition(*arm.condition, true, armSt, refineCondition);
+                                    refineCondition(*arm.condition, false, remSt, refineCondition);
+                                }
+                            } else if (arm.isElse) {
+                                remSt.reachable = false;
+                            }
+                            if (arm.body && armSt.reachable) {
+                                SzAbsVal av = self(*arm.body, armSt, self);
+                                if (armSt.reachable) {
+                                    mergedVal = hasVal ? szJoinVal(mergedVal, av) : av;
+                                    hasVal = true;
+                                }
+                                mergedOut = szJoinState(mergedOut, armSt);
+                            }
+                        }
+                        st = szJoinState(mergedOut, remSt);
+                        return mergedVal;
+                    } else if constexpr (std::is_same_v<T, hir::WhenMatchExpr>) {
+                        if (n.subject) (void)self(*n.subject, st, self);
+                        SzAbsState mergedOut;
+                        mergedOut.reachable = false;
+                        SzAbsVal mergedVal;
+                        bool hasVal = false;
+                        for (const auto &arm : n.arms) {
+                            SzAbsState armSt = st;
+                            if (arm.body) {
+                                SzAbsVal av = self(*arm.body, armSt, self);
+                                if (armSt.reachable) {
+                                    mergedVal = hasVal ? szJoinVal(mergedVal, av) : av;
+                                    hasVal = true;
+                                }
+                                mergedOut = szJoinState(mergedOut, armSt);
+                            }
+                        }
+                        if (mergedOut.reachable) st = std::move(mergedOut);
+                        return mergedVal;
+                    } else if constexpr (std::is_same_v<T, hir::LoopExpr>) {
+                        // Linear O(N) loop widening: widen ONLY locals modified in loop body
+                        // so unmodified pointers/bounds stay exact across the loop!
+                        std::unordered_set<hir::LocalId> modLocals;
+                        bool mayFreeAny = false;
+                        collectLoopModifiedLocalsSz(n.condition.get(), modLocals, mayFreeAny);
+                        collectLoopModifiedLocalsSz(n.body.get(), modLocals, mayFreeAny);
+                        for (hir::LocalId lid : modLocals) {
+                            if (lid < st.locals.size()) {
+                                st.locals[lid].nullState = SzNullState::Unknown;
+                                st.locals[lid].heapState = SzHeapState::Unknown;
+                                st.locals[lid].boolState = SzBoolState::Unknown;
+                                st.locals[lid].interval =
+                                    szIntervalForType(tr, fn.locals[lid].type);
+                                st.locals[lid].maxByteCap = std::nullopt;
+                                st.locals[lid].exactElemLen = std::nullopt;
+                                st.locals[lid].aliasRoot = hir::kInvalidLocalId;
+                            }
+                        }
+                        if (mayFreeAny) {
+                            for (auto &lv : st.locals) {
+                                if (lv.heapState == SzHeapState::HeapLive) {
+                                    lv.heapState = SzHeapState::Unknown;
+                                }
+                            }
+                        }
+                        SzAbsState bodySt = st;
+                        if (n.condition) {
+                            SzAbsVal cv = self(*n.condition, bodySt, self);
+                            if (cv.boolState == SzBoolState::False) {
+                                bodySt.reachable = false;
+                            } else {
+                                refineCondition(*n.condition, true, bodySt, refineCondition);
+                            }
+                        }
+                        if (n.body && bodySt.reachable) {
+                            (void)self(*n.body, bodySt, self);
+                        }
+                        // Post-loop state: widened state (may exit via condition false or break)
+                        if (n.condition) {
+                            // Keep post-loop reachable even if body broke/returned
+                            st.reachable = true;
+                        }
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::ReturnExpr> ||
+                                         std::is_same_v<T, hir::BreakExpr>) {
+                        if (n.value) (void)self(*n.value, st, self);
+                        st.reachable = false;
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::ContinueExpr>) {
+                        st.reachable = false;
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                        if (n.indexExpr) (void)self(*n.indexExpr, st, self);
+                        SzAbsState merged;
+                        merged.reachable = false;
+                        for (const auto &arm : n.arms) {
+                            if (arm.body) {
+                                SzAbsState armSt = st;
+                                (void)self(*arm.body, armSt, self);
+                                merged = szJoinState(merged, armSt);
+                            }
+                        }
+                        if (merged.reachable) st = std::move(merged);
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                        if (n.target) (void)self(*n.target, st, self);
+                        st.reachable = false;
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
+                        for (const auto &in : n.inputs) {
+                            if (in) (void)self(*in, st, self);
+                        }
+                        return SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
+                        return n.body ? self(*n.body, st, self) : SzAbsVal{};
+                    } else if constexpr (std::is_same_v<T, hir::ZoneOpExpr>) {
+                        SzAbsVal a0 = n.arg0 ? self(*n.arg0, st, self) : SzAbsVal{};
+                        if (n.arg1) (void)self(*n.arg1, st, self);
+                        SzAbsVal out;
+                        if (n.kind == hir::ZoneOpKind::Used) {
+                            out.interval = SzIntInterval::range(0, INT64_MAX);
+                            return out;
+                        }
+                        out.nullState = SzNullState::NonNull;
+                        out.heapState = SzHeapState::ZoneAlloc;
+                        if (n.kind == hir::ZoneOpKind::New) {
+                            out.maxByteCap = szEstimateTypeBytes(tr, n.elemType);
+                        } else if (n.kind == hir::ZoneOpKind::AllocZeroed ||
+                                   n.kind == hir::ZoneOpKind::Fill) {
+                            if (a0.interval.known && a0.interval.hi < 0) {
+                                emitOnce("E4009", "negative element count passed to 'zone.alloc'",
+                                         n.arg0 ? n.arg0->span : e.span);
+                            } else if (a0.interval.known && a0.interval.lo >= 0) {
+                                int64_t exactN = 0;
+                                if (a0.interval.isExact(exactN)) out.exactElemLen = exactN;
+                                if (auto esz = szEstimateTypeBytes(tr, n.elemType)) {
+                                    int64_t cap = 0;
+                                    if (szCheckedMul(a0.interval.hi, *esz, cap)) {
+                                        out.maxByteCap = cap;
+                                    }
+                                }
+                            }
+                        } else if (n.kind == hir::ZoneOpKind::CopySlice) {
+                            out.exactElemLen = a0.exactElemLen;
+                            out.maxByteCap = a0.maxByteCap;
+                        }
+                        return out;
+                    } else if constexpr (std::is_same_v<T, hir::ProofAssertExpr>) {
+                        if (n.condition) {
+                            SzAbsVal cv = self(*n.condition, st, self);
+                            if (cv.boolState == SzBoolState::False) {
+                                emitOnce("E4010",
+                                         "'@assert' condition is provably false on this path",
+                                         e.span);
+                            } else {
+                                refineCondition(*n.condition, true, st, refineCondition);
+                            }
+                        }
+                        return SzAbsVal{};
+                    } else {
+                        return SzAbsVal{};
+                    }
+                },
+                e.node);
+        };
+
+        (void)evalExpr(*fn.body, initState, evalExpr);
     }
 }
 
@@ -4662,6 +6677,9 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
             if (loop.hints.parHint == hir::ParHintKind::NoParallel) {
                 return finalizeSeq("forced sequential by '@noparallel' hint");
             }
+            if (fn.hints.trustedHint) {
+                return finalizeSeq("enclosing function is '@trusted' (auto-parallelization disabled)");
+            }
 
             std::unordered_set<hir::LocalId> mutatedInBody;
             if (loop.body) collectMutatedLocals(*loop.body, mutatedInBody);
@@ -5689,14 +7707,61 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                             }
                             if (n.value) self(*n.value, false, self);
                         } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
-                            if (n.callee >= program.fnMemorySummaries.size()) {
+                            if (n.callee >= program.fnMemorySummaries.size() ||
+                                n.callee >= program.functions.size()) {
                                 seqReason = "calls unknown function";
                                 return;
                             }
+                            const auto &calleeFn = program.functions[n.callee];
+                            if (calleeFn.hints.trustedHint) {
+                                seqReason = "calls '@trusted' function '" + calleeFn.name +
+                                            "' (not auto-parallelized)";
+                                return;
+                            }
+                            // Strict FFI / CImport boundary guard: never auto-parallelize loops
+                            // calling extern or C-imported functions (including `__attribute__((pure))`,
+                            // C stdlib `strlen`/`memcmp`/`memcpy`, or `static inline` C bitcode),
+                            // EXCEPT pure scalar-only `libm` math functions or `cAttrConst` taking
+                            // zero pointer/slice/aggregate arguments.
+                            if (calleeFn.isExtern || calleeFn.isCImport) {
+                                static const std::unordered_set<std::string_view> kPureScalarLibm = {
+                                    "sqrt", "sqrtf", "fabs", "fabsf", "sin", "sinf", "cos", "cosf",
+                                    "tan", "tanf", "asin", "asinf", "acos", "acosf", "atan", "atanf",
+                                    "atan2", "atan2f", "exp", "expf", "exp2", "exp2f", "log", "logf",
+                                    "log2", "log2f", "log10", "log10f", "pow", "powf", "fma", "fmaf",
+                                    "floor", "floorf", "ceil", "ceilf", "round", "roundf", "trunc",
+                                    "truncf", "cbrt", "cbrtf", "hypot", "hypotf", "copysign",
+                                    "copysignf", "fmin", "fminf", "fmax", "fmaxf",
+                                };
+                                auto isPureScalarTy = [&](TypeId tid) noexcept -> bool {
+                                    return tr.isConcreteInt(tid) || tr.isConcreteFloat(tid) ||
+                                           tr.isBool(tid);
+                                };
+                                bool allScalarArgs = isPureScalarTy(calleeFn.returnType);
+                                if (allScalarArgs) {
+                                    for (TypeId pt : calleeFn.paramTypes) {
+                                        if (!isPureScalarTy(pt)) {
+                                            allScalarArgs = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                const bool isSafeScalarC =
+                                    allScalarArgs &&
+                                    (calleeFn.cAttrConst ||
+                                     kPureScalarLibm.count(calleeFn.irName) > 0);
+                                if (!isSafeScalarC) {
+                                    seqReason = calleeFn.isCImport
+                                                    ? ("calls C-imported function '" + calleeFn.name +
+                                                       "' (unsafe to auto-parallelize across C boundary)")
+                                                    : ("calls extern function '" + calleeFn.name +
+                                                       "' (not a pure scalar math function)");
+                                    return;
+                                }
+                            }
                             const auto &cs = program.fnMemorySummaries[n.callee];
                             if (cs.effect == hir::MemoryEffectKind::GlobalEffect) {
-                                seqReason = "calls impure function '" +
-                                            program.functions[n.callee].name + "'";
+                                seqReason = "calls impure function '" + calleeFn.name + "'";
                                 return;
                             }
                             if (cs.hasLoop) {
@@ -5992,7 +8057,8 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                         } else if constexpr (std::is_same_v<T, hir::IndirectCallExpr>) {
                             seqReason = "contains indirect function-pointer call";
                         } else if constexpr (std::is_same_v<T, hir::DispatchExpr> ||
-                                             std::is_same_v<T, hir::JumpExpr>) {
+                                             std::is_same_v<T, hir::JumpExpr> ||
+                                             std::is_same_v<T, hir::DispatchAddrExpr>) {
                             seqReason = "contains computed-goto dispatch";
                         } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
                             seqReason = "contains inline assembly";
@@ -6018,6 +8084,10 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                                 seqReason = "contains labeled 'continue' targeting outer loop";
                             }
                         } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                            if (n.isTrusted) {
+                                seqReason = "contains '@trusted' block (auto-parallelization disabled)";
+                                return;
+                            }
                             for (const auto &st : n.stmts) {
                                 if (const auto *b = std::get_if<hir::BindingStmt>(&st.node)) {
                                     loopLocals.insert(b->local);
@@ -6417,12 +8487,20 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                                 n.kind == hir::IntrinsicKind::PtrWriteUnaligned ||
                                 n.kind == hir::IntrinsicKind::PtrWriteVolatile ||
                                 n.kind == hir::IntrinsicKind::PtrWriteNonTemporal ||
+                                n.kind == hir::IntrinsicKind::PtrReadUnaligned ||
                                 n.kind == hir::IntrinsicKind::PtrReadVolatile ||
+                                n.kind == hir::IntrinsicKind::PtrReadNonTemporal ||
                                 n.kind == hir::IntrinsicKind::MemZeroSecure ||
+                                n.kind == hir::IntrinsicKind::SimdLoad ||
+                                n.kind == hir::IntrinsicKind::SimdLoadUnaligned ||
                                 n.kind == hir::IntrinsicKind::SimdStore ||
                                 n.kind == hir::IntrinsicKind::SimdStoreUnaligned ||
                                 n.kind == hir::IntrinsicKind::SimdStoreNonTemporal ||
+                                n.kind == hir::IntrinsicKind::SimdGather ||
                                 n.kind == hir::IntrinsicKind::SimdScatter ||
+                                n.kind == hir::IntrinsicKind::PrefetchRead ||
+                                n.kind == hir::IntrinsicKind::PrefetchWrite ||
+                                n.kind == hir::IntrinsicKind::Forget ||
                                 n.kind == hir::IntrinsicKind::UnreachableUnchecked ||
                                 n.kind == hir::IntrinsicKind::CpuPause ||
                                 n.kind == hir::IntrinsicKind::CompilerFence ||
@@ -6441,11 +8519,23 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                                 n.kind == hir::IntrinsicKind::AtomicFetchAnd ||
                                 n.kind == hir::IntrinsicKind::AtomicFetchOr ||
                                 n.kind == hir::IntrinsicKind::AtomicFetchXor ||
+                                n.kind == hir::IntrinsicKind::ErrorTracePush ||
+                                n.kind == hir::IntrinsicKind::ErrorTraceDepth ||
+                                n.kind == hir::IntrinsicKind::ErrorTraceClear ||
+                                n.kind == hir::IntrinsicKind::ErrorTraceFile ||
+                                n.kind == hir::IntrinsicKind::ErrorTraceLine ||
+                                n.kind == hir::IntrinsicKind::ErrorTraceFunc ||
                                 n.kind == hir::IntrinsicKind::DropInPlace ||
                                 n.kind == hir::IntrinsicKind::MemCopy ||
                                 n.kind == hir::IntrinsicKind::MemMove ||
                                 n.kind == hir::IntrinsicKind::MemSet) {
-                                seqReason = "contains raw memory write/drop/trap/atomic intrinsic";
+                                seqReason = "contains raw memory/SIMD-mem/atomic/unsafe intrinsic";
+                                return;
+                            }
+                            if (n.kind == hir::IntrinsicKind::BitCast &&
+                                (tr.isPointer(e.type) ||
+                                 (!n.args.empty() && n.args[0] && tr.isPointer(n.args[0]->type)))) {
+                                seqReason = "contains pointer bit_cast (breaks separation provenance)";
                                 return;
                             }
                             for (const auto &a : n.args) {
@@ -7404,6 +9494,7 @@ void MemoryAnalyzer::analyze(hir::Program &program, hir::ParMode parMode,
             runEffectAndCaptureInference(program);
             runEscapeProver(program, szsmDiags);
             runSeparationAndBorrowProver(program, szsmDiags);
+            runPathSensitiveSafetyProver(program, szsmDiags);
             runStaticDropFlagElision(program);
 
             auto spanInFallbackFn = [&](Span sp) -> bool {
@@ -7456,6 +9547,9 @@ void MemoryAnalyzer::analyze(hir::Program &program, hir::ParMode parMode,
 
     // 3. Three-Valued Place Separation & Non-Lexical Live-Borrow Prover (E4004).
     runSeparationAndBorrowProver(program, diags_);
+
+    // 3.5. Path-Sensitive Nullability, Heap-Lifetime, CImport & Bounds Prover (E4007-E4010).
+    runPathSensitiveSafetyProver(program, diags_);
 
     // 4. Static Drop-Flag Elision (AlwaysLive / AlwaysMoved / Dynamic).
     runStaticDropFlagElision(program);

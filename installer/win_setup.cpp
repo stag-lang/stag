@@ -86,7 +86,7 @@ constexpr COLORREF kColDisabledTxt = RGB(100, 116, 139); // #64748B
 
 struct AppState {
     std::wstring selfPath;
-    std::wstring version = L"0.2.0";
+    std::wstring version = L"0.2.1";
     std::wstring existingVersion;
     bool isUpgrade = false;
     bool installing = false;
@@ -192,14 +192,6 @@ std::wstring readInstalledVersionAt(const fs::path &dir) {
     return utf8ToWide(line);
 }
 
-std::wstring defaultInstallDir() {
-    std::wstring existing = readRegString(HKEY_CURRENT_USER, L"Software\\StagLang", L"InstallDir");
-    if (!existing.empty()) return existing;
-    std::wstring localApp = getEnvWide(L"LOCALAPPDATA");
-    if (!localApp.empty()) return localApp + L"\\Stag";
-    return L"C:\\Stag";
-}
-
 std::wstring toLowerW(std::wstring s) {
     for (wchar_t &c : s) c = static_cast<wchar_t>(std::towlower(c));
     return s;
@@ -208,6 +200,86 @@ std::wstring toLowerW(std::wstring s) {
 std::wstring trimTrailingSlashes(std::wstring s) {
     while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
     return s;
+}
+
+// Search live PATH (and User PATH in registry) for an existing stagc.exe installation prefix.
+std::wstring detectExistingPrefixFromPath() {
+    auto prefixFromExe = [](const fs::path &exeP) -> std::wstring {
+        std::error_code ec;
+        if (!fs::is_regular_file(exeP, ec)) return {};
+        const fs::path binDir = exeP.parent_path();
+        if (toLowerW(binDir.filename().wstring()) == L"bin") {
+            return trimTrailingSlashes(binDir.parent_path().wstring());
+        }
+        return {};
+    };
+
+    // 1. Check User PATH directly from registry first (reflects latest saved PATH even without restart).
+    const std::wstring userPath = readRegString(HKEY_CURRENT_USER, L"Environment", L"Path");
+    size_t pos = 0;
+    while (pos <= userPath.size()) {
+        size_t semi = userPath.find(L';', pos);
+        if (semi == std::wstring::npos) semi = userPath.size();
+        const std::wstring seg = userPath.substr(pos, semi - pos);
+        if (!seg.empty()) {
+            std::wstring pfx = prefixFromExe(fs::path(seg) / L"stagc.exe");
+            if (!pfx.empty()) return pfx;
+        }
+        if (semi == userPath.size()) break;
+        pos = semi + 1;
+    }
+
+    // 2. Fall back to SearchPathW across the process's active PATH.
+    wchar_t found[MAX_PATH] = {};
+    if (SearchPathW(nullptr, L"stagc.exe", nullptr, MAX_PATH, found, nullptr) > 0) {
+        std::wstring pfx = prefixFromExe(fs::path(found));
+        if (!pfx.empty()) return pfx;
+    }
+    return {};
+}
+
+std::wstring findShadowingSystemStagc(const std::wstring &newBinDir) {
+    const std::wstring sysPath = readRegString(
+        HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", L"Path");
+    const std::wstring normNew = toLowerW(trimTrailingSlashes(newBinDir));
+    size_t pos = 0;
+    while (pos <= sysPath.size()) {
+        size_t semi = sysPath.find(L';', pos);
+        if (semi == std::wstring::npos) semi = sysPath.size();
+        const std::wstring seg = sysPath.substr(pos, semi - pos);
+        if (!seg.empty()) {
+            std::error_code ec;
+            const fs::path exeP = fs::path(seg) / L"stagc.exe";
+            if (fs::is_regular_file(exeP, ec) &&
+                toLowerW(trimTrailingSlashes(seg)) != normNew) {
+                return exeP.wstring();
+            }
+        }
+        if (semi == sysPath.size()) break;
+        pos = semi + 1;
+    }
+    return {};
+}
+
+std::wstring defaultInstallDir() {
+    // 1. Prefer the actual existing installation found on PATH so upgrades always overwrite it.
+    const std::wstring pathPrefix = detectExistingPrefixFromPath();
+    if (!pathPrefix.empty()) return pathPrefix;
+
+    // 2. Otherwise use the recorded registry InstallDir ONLY if stagc.exe actually exists there.
+    const std::wstring existing = readRegString(HKEY_CURRENT_USER, L"Software\\StagLang", L"InstallDir");
+    if (!existing.empty()) {
+        std::error_code ec;
+        if (fs::is_regular_file(fs::path(existing) / L"bin" / L"stagc.exe", ec)) {
+            return trimTrailingSlashes(existing);
+        }
+    }
+
+    // 3. Default per-user installation prefix.
+    std::wstring localApp = getEnvWide(L"LOCALAPPDATA");
+    if (!localApp.empty()) return localApp + L"\\Stag";
+    return L"C:\\Stag";
 }
 
 bool addDirToUserPath(const std::wstring &binDir, const std::wstring &oldBinDir) {
@@ -227,19 +299,29 @@ bool addDirToUserPath(const std::wstring &binDir, const std::wstring &oldBinDir)
     const std::wstring normOld =
         oldBinDir.empty() ? L"" : toLowerW(trimTrailingSlashes(oldBinDir));
     std::vector<std::wstring> cleaned;
-    bool alreadyPresent = false;
+    // Place the newly installed Stag bin directory first in User PATH so it always takes precedence
+    // over any older user-level toolchain entries.
+    cleaned.push_back(binDir);
     for (const auto &p : parts) {
         const std::wstring np = toLowerW(trimTrailingSlashes(p));
-        if (!normOld.empty() && np == normOld && normOld != normNew) {
+        if (np == normNew) {
+            continue; // already placed at front
+        }
+        if (!normOld.empty() && np == normOld) {
             continue; // remove stale old Stag bin path on prefix move
         }
-        if (np == normNew) {
-            alreadyPresent = true;
+        // Remove any other User PATH entry that points to a different (stale) Stag installation
+        // or a deleted temporary Stag directory.
+        std::error_code ec;
+        if (fs::is_regular_file(fs::path(p) / L"stagc.exe", ec)) {
+            continue;
+        }
+        if (!fs::exists(fs::path(p), ec) &&
+            (np.find(L"\\stag\\bin") != std::wstring::npos ||
+             np.find(L"stag_inst_") != std::wstring::npos)) {
+            continue;
         }
         cleaned.push_back(p);
-    }
-    if (!alreadyPresent) {
-        cleaned.push_back(binDir);
     }
 
     std::wstring joined;
@@ -259,7 +341,8 @@ bool addDirToUserPath(const std::wstring &binDir, const std::wstring &oldBinDir)
 
 bool performInstall(const std::wstring &installDirW, bool updatePath, bool installLsp,
                     std::wstring &statusOut,
-                    std::function<void(int, const std::wstring &)> onProgress) {
+                    std::function<void(int, const std::wstring &)> onProgress,
+                    bool updateRegistry = true) {
     std::ifstream ifs(fs::path(g.selfPath), std::ios::binary);
     if (!ifs) {
         statusOut = L"Cannot open installer executable.";
@@ -304,8 +387,11 @@ bool performInstall(const std::wstring &installDirW, bool updatePath, bool insta
         std::ofstream vofs(targetDir / "VERSION", std::ios::binary | std::ios::trunc);
         vofs << index.version << "\n";
     }
-    writeRegString(HKEY_CURRENT_USER, L"Software\\StagLang", L"InstallDir", installDirW);
-    writeRegString(HKEY_CURRENT_USER, L"Software\\StagLang", L"Version", utf8ToWide(index.version));
+    if (updateRegistry) {
+        writeRegString(HKEY_CURRENT_USER, L"Software\\StagLang", L"InstallDir", installDirW);
+        writeRegString(HKEY_CURRENT_USER, L"Software\\StagLang", L"Version",
+                       utf8ToWide(index.version));
+    }
 
     if (updatePath) {
         if (onProgress) onProgress(95, L"Updating user PATH environment variable...");
@@ -318,6 +404,10 @@ bool performInstall(const std::wstring &installDirW, bool updatePath, bool insta
                 utf8ToWide(index.version) + L" in " + installDirW +
                 (installLsp ? L" (stagc + stag-lsp)." : L" (stagc).") +
                 L" Open a new terminal and run `stagc --version`.";
+    const std::wstring shadow = findShadowingSystemStagc(installDirW + L"\\bin");
+    if (!shadow.empty()) {
+        statusOut += L" Note: System PATH also contains " + shadow + L".";
+    }
     return true;
 }
 
@@ -925,12 +1015,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int nCmdShow) {
         }
     }
 
-    // Parse optional silent CLI flags: --silent --prefix=<dir> --no-path --no-lsp --with-lsp
+    // Parse optional silent CLI flags: --silent --prefix=<dir> --no-path --no-lsp --with-lsp --no-registry
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(cmdLine, &argc);
     bool silent = false;
     bool optPath = true;
     bool optLsp = true;
+    bool optRegistry = true;
     std::wstring optPrefix = defaultInstallDir();
     if (argv) {
         for (int i = 0; i < argc; ++i) {
@@ -943,6 +1034,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int nCmdShow) {
                 optLsp = false;
             } else if (arg == L"--with-lsp") {
                 optLsp = true;
+            } else if (arg == L"--no-registry") {
+                optRegistry = false;
             } else if (arg.rfind(L"--prefix=", 0) == 0) {
                 optPrefix = arg.substr(9);
             }
@@ -954,7 +1047,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int nCmdShow) {
         g.existingVersion = readInstalledVersionAt(fs::path(optPrefix));
         g.isUpgrade = !g.existingVersion.empty();
         std::wstring status;
-        const bool ok = performInstall(optPrefix, optPath, optLsp, status, nullptr);
+        const bool ok = performInstall(optPrefix, optPath, optLsp, status, nullptr, optRegistry);
         return ok ? 0 : 1;
     }
 

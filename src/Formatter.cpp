@@ -116,6 +116,8 @@ int exprPrecedence(const ast::Expr &expr) noexcept {
         case ast::BinaryOp::Rem: return 12;
         }
     }
+    if (std::holds_alternative<ast::OrElseExpr>(expr.node)) return 1;
+    if (std::holds_alternative<ast::CoalesceExpr>(expr.node)) return 2;
     if (std::holds_alternative<ast::CastExpr>(expr.node)) return 13;
     if (std::holds_alternative<ast::UnaryExpr>(expr.node) ||
         std::holds_alternative<ast::AddrOfExpr>(expr.node) ||
@@ -123,6 +125,7 @@ int exprPrecedence(const ast::Expr &expr) noexcept {
         return 14;
     }
     if (std::holds_alternative<ast::FieldAccessExpr>(expr.node) ||
+        std::holds_alternative<ast::ReflectFieldExpr>(expr.node) ||
         std::holds_alternative<ast::TupleIndexExpr>(expr.node) ||
         std::holds_alternative<ast::MethodCallExpr>(expr.node) ||
         std::holds_alternative<ast::IndexExpr>(expr.node) ||
@@ -136,6 +139,7 @@ int exprPrecedence(const ast::Expr &expr) noexcept {
         std::holds_alternative<ast::WhenMatchExpr>(expr.node) ||
         std::holds_alternative<ast::LoopExpr>(expr.node) ||
         std::holds_alternative<ast::ForExpr>(expr.node) ||
+        std::holds_alternative<ast::ConstForExpr>(expr.node) ||
         std::holds_alternative<ast::ZoneExpr>(expr.node) ||
         std::holds_alternative<ast::DispatchExpr>(expr.node) ||
         std::holds_alternative<ast::JumpExpr>(expr.node) ||
@@ -155,6 +159,7 @@ bool isSimpleSingleExprBlock(const ast::BlockExpr &blk) noexcept {
            !std::holds_alternative<ast::WhenMatchExpr>(blk.tail->node) &&
            !std::holds_alternative<ast::LoopExpr>(blk.tail->node) &&
            !std::holds_alternative<ast::ForExpr>(blk.tail->node) &&
+           !std::holds_alternative<ast::ConstForExpr>(blk.tail->node) &&
            !std::holds_alternative<ast::ZoneExpr>(blk.tail->node) &&
            !std::holds_alternative<ast::DispatchExpr>(blk.tail->node) &&
            !std::holds_alternative<std::unique_ptr<ast::BlockExpr>>(blk.tail->node);
@@ -165,6 +170,7 @@ bool exprNeedsMultiLine(const ast::Expr &expr) noexcept {
         std::holds_alternative<ast::WhenMatchExpr>(expr.node) ||
         std::holds_alternative<ast::LoopExpr>(expr.node) ||
         std::holds_alternative<ast::ForExpr>(expr.node) ||
+        std::holds_alternative<ast::ConstForExpr>(expr.node) ||
         std::holds_alternative<ast::ZoneExpr>(expr.node) ||
         std::holds_alternative<ast::DispatchExpr>(expr.node)) {
         return true;
@@ -191,8 +197,8 @@ bool exprNeedsMultiLine(const ast::Expr &expr) noexcept {
 class PrettyPrinter {
 public:
     PrettyPrinter(const ast::Program &program, const std::vector<Comment> &comments,
-                  const FormatOptions &options)
-        : program_(program), comments_(comments), options_(options) {}
+                  const FormatOptions & /*options*/)
+        : program_(program), comments_(comments) {}
 
     std::string run() {
         // Identify inline OnDecls that belong inside their owning RecordDecl / ChoiceDecl.
@@ -214,6 +220,7 @@ public:
             On,
             Fn,
             Test,
+            StaticAssert,
         };
         struct TopItem {
             uint32_t offset;
@@ -244,6 +251,8 @@ public:
             items.push_back({program_.functions[i].span.begin, TopKind::Fn, i});
         for (size_t i = 0; i < program_.tests.size(); ++i)
             items.push_back({program_.tests[i].span.begin, TopKind::Test, i});
+        for (size_t i = 0; i < program_.staticAsserts.size(); ++i)
+            items.push_back({program_.staticAsserts[i].span.begin, TopKind::StaticAssert, i});
 
         std::stable_sort(items.begin(), items.end(),
                          [](const TopItem &a, const TopItem &b) { return a.offset < b.offset; });
@@ -300,6 +309,16 @@ public:
             case TopKind::Test:
                 emitTest(program_.tests[it.index]);
                 break;
+            case TopKind::StaticAssert: {
+                const auto &sa = program_.staticAsserts[it.index];
+                out_ += "static_assert(" + (sa.condition ? fmtExprInline(*sa.condition, 0) : "false");
+                if (!sa.message.empty()) {
+                    out_ += ", \"" + escapeString(sa.message, false) + "\"";
+                }
+                out_ += ")";
+                emitStmtEnd();
+                break;
+            }
             }
 
             prevKind = it.kind;
@@ -324,47 +343,31 @@ public:
 private:
     static constexpr int kMaxFormatDepth = 256;
 
-    // Legacy indent/end emission branches are retained intact in PrettyPrinter, but disabled
-    // in Stag 0.2.0+: the formatter always emits official brace-delimited `{ ... }` blocks
-    // (automatically migrating legacy indentation and `end` input to braces).
+    // Canonical formatter style: always brace-delimited `{ ... }` blocks, 4-space indentation,
+    // and no redundant trailing semicolons.
     bool useBraces() const noexcept { return true; }
     bool useEnd() const noexcept { return false; }
-    bool requireSemi() const noexcept { return options_.semicolons == SemicolonPolicy::Required; }
-    bool forbidSemi() const noexcept { return options_.semicolons == SemicolonPolicy::Forbidden; }
 
     void emitStmtEnd(bool forceSemi = false) {
-        if (requireSemi() || (forceSemi && !forbidSemi())) {
+        if (forceSemi) {
             out_.push_back(';');
         }
         out_.push_back('\n');
     }
 
     void emitBlockOpen() {
-        if (useBraces()) {
-            out_ += " {\n";
-        } else {
-            out_ += ":\n";
-        }
+        out_ += " {\n";
     }
 
     void emitBlockClose(int indent) {
-        if (useBraces()) {
-            emitIndent(indent);
-            out_ += "}\n";
-        } else if (useEnd()) {
-            emitIndent(indent);
-            out_ += "end\n";
-        }
+        emitIndent(indent);
+        out_ += "}\n";
     }
 
     void emitIndent(int level) {
         if (level <= 0) return;
-        if (options_.indentStyle == IndentStylePolicy::Tabs) {
-            out_.append(static_cast<size_t>(level), '\t');
-        } else {
-            const int spaces = level * options_.indentWidth;
-            out_.append(static_cast<size_t>(spaces), ' ');
-        }
+        const int spaces = level * 4;
+        out_.append(static_cast<size_t>(spaces), ' ');
     }
 
     void emitBlankLine() {
@@ -434,14 +437,27 @@ private:
                     s += fmtTypeArgs(n.typeArgs);
                     return s;
                 } else if constexpr (std::is_same_v<T, ast::PtrTypeExpr>) {
-                    return std::string(n.isMutable ? "*mut " : "*") +
-                           (n.pointee ? fmtType(*n.pointee, depth + 1) : "?");
+                    std::string inner = n.pointee ? fmtType(*n.pointee, depth + 1) : "?";
+                    if (n.pointee &&
+                        std::holds_alternative<ast::ErrorUnionTypeExpr>(n.pointee->node)) {
+                        inner = "(" + inner + ")";
+                    }
+                    return std::string(n.isMutable ? "*mut " : "*") + inner;
                 } else if constexpr (std::is_same_v<T, ast::SliceTypeExpr>) {
-                    return std::string(n.isMutable ? "[]mut " : "[]") +
-                           (n.element ? fmtType(*n.element, depth + 1) : "?");
+                    std::string inner = n.element ? fmtType(*n.element, depth + 1) : "?";
+                    if (n.element &&
+                        std::holds_alternative<ast::ErrorUnionTypeExpr>(n.element->node)) {
+                        inner = "(" + inner + ")";
+                    }
+                    return std::string(n.isMutable ? "[]mut " : "[]") + inner;
                 } else if constexpr (std::is_same_v<T, ast::ArrayTypeExpr>) {
                     std::string lenStr = n.lengthExpr ? fmtExprInline(*n.lengthExpr, 0) : "0";
-                    return "[" + lenStr + "]" + (n.element ? fmtType(*n.element, depth + 1) : "?");
+                    std::string inner = n.element ? fmtType(*n.element, depth + 1) : "?";
+                    if (n.element &&
+                        std::holds_alternative<ast::ErrorUnionTypeExpr>(n.element->node)) {
+                        inner = "(" + inner + ")";
+                    }
+                    return "[" + lenStr + "]" + inner;
                 } else if constexpr (std::is_same_v<T, ast::VectorTypeExpr>) {
                     std::string lanesStr = n.lengthExpr ? fmtExprInline(*n.lengthExpr, 0) : "0";
                     return "vec[" + lanesStr + "]" +
@@ -453,6 +469,13 @@ private:
                         s += n.elements[i] ? fmtType(*n.elements[i], depth + 1) : "?";
                     }
                     s += ")";
+                    return s;
+                } else if constexpr (std::is_same_v<T, ast::ErrorUnionTypeExpr>) {
+                    std::string s;
+                    for (size_t i = 0; i < n.members.size(); ++i) {
+                        if (i > 0) s += " | ";
+                        s += n.members[i] ? fmtType(*n.members[i], depth + 1) : "?";
+                    }
                     return s;
                 } else if constexpr (std::is_same_v<T, ast::FnPtrTypeExpr>) {
                     std::string s;
@@ -935,6 +958,30 @@ private:
                 out_ += "defer " + fmtExprInline(*d->body, 0);
                 emitStmtEnd();
             }
+        } else if (const auto *ed = std::get_if<ast::ErrDeferStmt>(&stmt.node)) {
+            emitIndent(indent);
+            out_ += "errdefer";
+            if (ed->errBindName.has_value()) {
+                out_ += " |" + *ed->errBindName + "|";
+            }
+            if (ed->body) {
+                if (const auto *bp = std::get_if<std::unique_ptr<ast::BlockExpr>>(&ed->body->node)) {
+                    emitBlockOpen();
+                    if (*bp) emitBlockBody(**bp, indent + 1);
+                    emitBlockClose(indent);
+                    return;
+                }
+                out_ += " " + fmtExprInline(*ed->body, 0);
+            }
+            emitStmtEnd();
+        } else if (const auto *sa = std::get_if<ast::StaticAssertStmt>(&stmt.node)) {
+            emitIndent(indent);
+            out_ += "static_assert(" + (sa->condition ? fmtExprInline(*sa->condition, 0) : "false");
+            if (!sa->message.empty()) {
+                out_ += ", \"" + escapeString(sa->message, false) + "\"";
+            }
+            out_ += ")";
+            emitStmtEnd();
         } else if (const auto *es = std::get_if<ast::ExprStmt>(&stmt.node)) {
             if (!es->expr) return;
             emitExprStmtOrTail(*es->expr, indent, isFinalWithoutTail && es->hasSemicolon, true);
@@ -971,6 +1018,17 @@ private:
             emitIndent(indent);
             emitForMultiLine(*fe, indent);
             out_.push_back('\n');
+            return;
+        }
+        if (const auto *cfe = std::get_if<ast::ConstForExpr>(&expr.node)) {
+            emitIndent(indent);
+            out_ += "const for " + cfe->varName + " in " +
+                    (cfe->kind == ast::ReflectKind::FieldsOf ? "fields_of[" : "variants_of[") +
+                    (cfe->targetType ? fmtType(*cfe->targetType) : "?") + "]";
+            emitBlockOpen();
+            if (cfe->body) emitBlockBody(*cfe->body, indent + 1);
+            emitIndent(indent);
+            out_ += "}\n";
             return;
         }
         if (const auto *ze = std::get_if<ast::ZoneExpr>(&expr.node)) {
@@ -1037,20 +1095,12 @@ private:
         }
 
         emitIndent(indent);
-        // Protect bare identifier `end` in statement/tail position so it is never
-        // re-parsed as a contextual block-closing `end` terminator on subsequent passes.
-        if (const auto *id = std::get_if<ast::IdentExpr>(&expr.node); id && id->name == "end") {
-            out_ += "(end)";
-        } else {
-            out_ += fmtExprInline(expr, 0);
-        }
-        if (isStmt && requireSemi()) {
-            out_.push_back(';');
-        } else if (forceSemicolon && !forbidSemi() && !expr.isBlockLike() &&
-                   !std::holds_alternative<ast::ReturnExpr>(expr.node) &&
-                   !std::holds_alternative<ast::BreakExpr>(expr.node) &&
-                   !std::holds_alternative<ast::ContinueExpr>(expr.node) &&
-                   !std::holds_alternative<ast::AssignExpr>(expr.node)) {
+        out_ += fmtExprInline(expr, 0);
+        if (forceSemicolon && !expr.isBlockLike() &&
+            !std::holds_alternative<ast::ReturnExpr>(expr.node) &&
+            !std::holds_alternative<ast::BreakExpr>(expr.node) &&
+            !std::holds_alternative<ast::ContinueExpr>(expr.node) &&
+            !std::holds_alternative<ast::AssignExpr>(expr.node)) {
             out_.push_back(';');
         }
         out_.push_back('\n');
@@ -1137,7 +1187,8 @@ private:
 
     void emitIfMultiLine(const ast::IfExpr &ifE, int indent) {
         emitHintsInlinePrefix(ifE.hints);
-        out_ += "if " + (ifE.condition ? fmtHeaderExpr(*ifE.condition, useBraces()) : "false");
+        out_ += (ifE.isConst ? "if const " : "if ") +
+                (ifE.condition ? fmtHeaderExpr(*ifE.condition, useBraces()) : "false");
         emitBlockOpen();
         if (ifE.thenBranch) {
             emitBlockBody(*ifE.thenBranch, indent + 1);
@@ -1150,7 +1201,8 @@ private:
             if (const auto *elifE = std::get_if<ast::IfExpr>(&curElse->node)) {
                 emitIndent(indent);
                 if (useBraces()) out_ += "} ";
-                out_ += "elif " + (elifE->condition ? fmtHeaderExpr(*elifE->condition, useBraces()) : "false");
+                out_ += (elifE->isConst ? "elif const " : "elif ") +
+                        (elifE->condition ? fmtHeaderExpr(*elifE->condition, useBraces()) : "false");
                 emitBlockOpen();
                 if (elifE->thenBranch) {
                     emitBlockBody(*elifE->thenBranch, indent + 1);
@@ -1274,10 +1326,15 @@ private:
                     return p.name;
                 } else if constexpr (std::is_same_v<T, ast::ChoicePattern>) {
                     std::string s;
-                    if (p.moduleAlias.has_value()) s += *p.moduleAlias + ".";
-                    s += p.choiceName;
-                    s += fmtTypeArgs(p.typeArgs);
-                    s += "." + p.variantName;
+                    if (p.isErrorUnionPattern) {
+                        if (p.moduleAlias.has_value()) s += *p.moduleAlias + ".";
+                        s += p.variantName + fmtTypeArgs(p.typeArgs);
+                    } else {
+                        if (p.moduleAlias.has_value()) s += *p.moduleAlias + ".";
+                        s += p.choiceName;
+                        s += fmtTypeArgs(p.typeArgs);
+                        s += "." + p.variantName;
+                    }
                     if (p.hasTupleBind) {
                         s += "(";
                         if (p.tupleBindMutable) s += "var ";
@@ -1500,6 +1557,28 @@ private:
             if (d->body) s += fmtExprInline(*d->body, 0, depth + 1);
             return s;
         }
+        if (const auto *ed = std::get_if<ast::ErrDeferStmt>(&stmt.node)) {
+            std::string s = "errdefer";
+            if (ed->errBindName.has_value()) s += " |" + *ed->errBindName + "|";
+            if (ed->body) {
+                if (const auto *bp =
+                        std::get_if<std::unique_ptr<ast::BlockExpr>>(&ed->body->node)) {
+                    s += " " + (*bp ? fmtBraceBlockInline(**bp, depth + 1) : "{}");
+                } else {
+                    s += " " + fmtExprInline(*ed->body, 0, depth + 1);
+                }
+            }
+            return s;
+        }
+        if (const auto *sa = std::get_if<ast::StaticAssertStmt>(&stmt.node)) {
+            std::string s = "static_assert(" +
+                            (sa->condition ? fmtExprInline(*sa->condition, 0, depth + 1) : "false");
+            if (!sa->message.empty()) {
+                s += ", \"" + escapeString(sa->message, false) + "\"";
+            }
+            s += ")";
+            return s;
+        }
         if (const auto *es = std::get_if<ast::ExprStmt>(&stmt.node)) {
             if (!es->expr) return "pass";
             if (const auto *id = std::get_if<ast::IdentExpr>(&es->expr->node);
@@ -1578,6 +1657,31 @@ private:
                     return "*" + (n.operand ? fmtExprInline(*n.operand, 14, depth + 1) : "?");
                 } else if constexpr (std::is_same_v<T, ast::TryExpr>) {
                     return (n.operand ? fmtExprInline(*n.operand, 15, depth + 1) : "?") + "?";
+                } else if constexpr (std::is_same_v<T, ast::CoalesceExpr>) {
+                    return (n.lhs ? fmtExprInline(*n.lhs, 3, depth + 1) : "?") + " ?? " +
+                           (n.rhs ? fmtExprInline(*n.rhs, 2, depth + 1) : "?");
+                } else if constexpr (std::is_same_v<T, ast::OrElseExpr>) {
+                    std::string s = (n.lhs ? fmtExprInline(*n.lhs, 2, depth + 1) : "?") + " or ";
+                    if (n.errBindName.has_value()) {
+                        s += "|" + *n.errBindName + "| ";
+                    }
+                    if (!n.handler) {
+                        s += "{}";
+                    } else if (const auto *bp =
+                                   std::get_if<std::unique_ptr<ast::BlockExpr>>(&n.handler->node)) {
+                        s += *bp ? fmtBraceBlockInline(**bp, depth + 1) : "{}";
+                    } else {
+                        s += fmtExprInline(*n.handler, 0, depth + 1);
+                    }
+                    return s;
+                } else if constexpr (std::is_same_v<T, ast::ReflectFieldExpr>) {
+                    return (n.base ? fmtExprInline(*n.base, 15, depth + 1) : "?") + ".(" +
+                           n.fieldVarName + ")";
+                } else if constexpr (std::is_same_v<T, ast::ConstForExpr>) {
+                    return "const for " + n.varName + " in " +
+                           (n.kind == ast::ReflectKind::FieldsOf ? "fields_of[" : "variants_of[") +
+                           (n.targetType ? fmtType(*n.targetType) : "?") + "] " +
+                           (n.body ? fmtBraceBlockInline(*n.body, depth + 1) : "{}");
                 } else if constexpr (std::is_same_v<T, ast::FieldAccessExpr>) {
                     return (n.base ? fmtExprInline(*n.base, 15, depth + 1) : "?") + "." + n.field;
                 } else if constexpr (std::is_same_v<T, ast::TupleIndexExpr>) {
@@ -1655,7 +1759,14 @@ private:
                            (n.countExpr ? fmtExprInline(*n.countExpr, 0, depth + 1) : "?") + "]";
                 } else if constexpr (std::is_same_v<T, ast::BinaryExpr>) {
                     const int myPrec = exprPrecedence(expr);
-                    const std::string lhs = n.lhs ? fmtExprInline(*n.lhs, myPrec, depth + 1) : "?";
+                    const bool isCmp = (n.op == ast::BinaryOp::Eq || n.op == ast::BinaryOp::Ne ||
+                                        n.op == ast::BinaryOp::Lt || n.op == ast::BinaryOp::Le ||
+                                        n.op == ast::BinaryOp::Gt || n.op == ast::BinaryOp::Ge);
+                    // Comparisons are non-associative in Stag (chained comparisons are E1033);
+                    // preserve parentheses on both LHS and RHS for nested comparison operands.
+                    const std::string lhs =
+                        n.lhs ? fmtExprInline(*n.lhs, isCmp ? (myPrec + 1) : myPrec, depth + 1)
+                              : "?";
                     // For non-associative / left-associative ops, parenthesize equal-prec RHS.
                     const std::string rhs =
                         n.rhs ? fmtExprInline(*n.rhs, myPrec + 1, depth + 1) : "?";
@@ -1689,7 +1800,9 @@ private:
                 } else if constexpr (std::is_same_v<T, ast::IfExpr>) {
                     const int condPrec =
                         (n.condition && std::holds_alternative<ast::IfExpr>(n.condition->node)) ? 1 : 0;
-                    std::string out = "if " + (n.condition ? fmtExprInline(*n.condition, condPrec, depth + 1) : "false");
+                    std::string out = (n.isConst ? "if const " : "if ") +
+                                      (n.condition ? fmtExprInline(*n.condition, condPrec, depth + 1)
+                                                   : "false");
                     if (n.thenBranch) {
                         out += " then " + fmtBranchBlockInline(*n.thenBranch, depth);
                     }
@@ -1701,8 +1814,10 @@ private:
                                  std::holds_alternative<ast::IfExpr>(elifE->condition->node))
                                     ? 1
                                     : 0;
-                            out += " elif " +
-                                   (elifE->condition ? fmtExprInline(*elifE->condition, eCondPrec, depth + 1) : "false");
+                            out += (elifE->isConst ? " elif const " : " elif ") +
+                                   (elifE->condition
+                                        ? fmtExprInline(*elifE->condition, eCondPrec, depth + 1)
+                                        : "false");
                             if (elifE->thenBranch) {
                                 out += " then " + fmtBranchBlockInline(*elifE->thenBranch, depth);
                             }
@@ -1933,12 +2048,845 @@ private:
 
     const ast::Program &program_;
     const std::vector<Comment> &comments_;
-    const FormatOptions &options_;
     size_t commentIdx_ = 0;
     std::string out_;
 };
 
 } // namespace
+
+// ============================================================================
+// One-way legacy indentation / `end` block migration -> `{ ... }` braces
+// ============================================================================
+
+namespace {
+
+bool isIdentCharMigr(char c) noexcept {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    return (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+           (uc >= '0' && uc <= '9') || uc == '_';
+}
+
+bool startsWithKeywordMigr(std::string_view s, std::string_view kw) noexcept {
+    if (s.size() < kw.size() || s.substr(0, kw.size()) != kw) {
+        return false;
+    }
+    if (s.size() == kw.size()) {
+        return true;
+    }
+    return !isIdentCharMigr(s[kw.size()]);
+}
+
+bool isStandaloneWordMigr(std::string_view s, std::string_view word) noexcept {
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == ';')) {
+        s.remove_suffix(1);
+    }
+    return s == word;
+}
+
+std::string_view trimSpacesMigr(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+    return s;
+}
+
+// Split a single line (without trailing \r/\n) into its code prefix and trailing comment suffix,
+// tracking nested `/* ... */` block comment state and string literals across lines.
+struct SplitLineInfo {
+    std::string code;
+    std::string trailingComment;
+    int openParens = 0;
+    int openBrackets = 0;
+    int openBraces = 0;
+    int closeBraces = 0;
+    bool leadingCloseBrace = false;
+    size_t lastTopLevelColon = std::string::npos; // index in `code` if trailing top-level ':'
+};
+
+// Advance past a full f-string literal starting at `s[i] == 'f'` and `s[i + 1] == '"'`,
+// properly handling `{{`/`}}` escapes, nested `{ ... }` interpolations, and nested `"..."`/`'...'`
+// inside interpolations. Returns the index of the closing `"` (or `s.size() - 1` if unterminated).
+size_t skipFStringMigr(std::string_view s, size_t startF) {
+    const size_t n = s.size();
+    size_t i = startF + 2; // skip f"
+    int interpDepth = 0;
+    bool nestedStr = false;
+    bool nestedChr = false;
+    while (i < n) {
+        const char c = s[i];
+        const char next = (i + 1 < n) ? s[i + 1] : '\0';
+        if (interpDepth == 0) {
+            if (c == '\\' && i + 1 < n) {
+                i += 2;
+                continue;
+            }
+            if (c == '{' && next == '{') {
+                i += 2;
+                continue;
+            }
+            if (c == '}' && next == '}') {
+                i += 2;
+                continue;
+            }
+            if (c == '{') {
+                interpDepth = 1;
+                ++i;
+                continue;
+            }
+            if (c == '"') {
+                return i;
+            }
+            ++i;
+            continue;
+        }
+        // Inside `{ ... }` interpolation expression:
+        if (nestedStr) {
+            if (c == '\\' && i + 1 < n) {
+                i += 2;
+                continue;
+            }
+            if (c == '"') nestedStr = false;
+            ++i;
+            continue;
+        }
+        if (nestedChr) {
+            if (c == '\\' && i + 1 < n) {
+                i += 2;
+                continue;
+            }
+            if (c == '\'') nestedChr = false;
+            ++i;
+            continue;
+        }
+        if (c == 'f' && next == '"' && (i == 0 || !isIdentCharMigr(s[i - 1]))) {
+            i = skipFStringMigr(s, i);
+            if (i < n) ++i;
+            continue;
+        }
+        if (c == '"') {
+            nestedStr = true;
+            ++i;
+            continue;
+        }
+        if (c == '\'') {
+            nestedChr = true;
+            ++i;
+            continue;
+        }
+        if (c == '{') {
+            ++interpDepth;
+        } else if (c == '}') {
+            --interpDepth;
+        }
+        ++i;
+    }
+    return n > 0 ? (n - 1) : 0;
+}
+
+// Return true iff keyword `then` occurs at paren/bracket/brace depth 0 (outside strings/chars) in `s`.
+bool hasTopLevelThenMigr(std::string_view s) {
+    int pDepth = 0;
+    int bDepth = 0;
+    int brDepth = 0;
+    bool inStr = false;
+    bool inChr = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        const char next = (i + 1 < s.size()) ? s[i + 1] : '\0';
+        if (inStr) {
+            if (c == '\\' && i + 1 < s.size()) {
+                ++i;
+                continue;
+            }
+            if (c == '"') inStr = false;
+            continue;
+        }
+        if (inChr) {
+            if (c == '\\' && i + 1 < s.size()) {
+                ++i;
+                continue;
+            }
+            if (c == '\'') inChr = false;
+            continue;
+        }
+        if (c == 'f' && next == '"' && (i == 0 || !isIdentCharMigr(s[i - 1]))) {
+            i = skipFStringMigr(s, i);
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+            continue;
+        }
+        if (c == '\'') {
+            inChr = true;
+            continue;
+        }
+        if (c == '(') ++pDepth;
+        else if (c == ')' && pDepth > 0) --pDepth;
+        else if (c == '[') ++bDepth;
+        else if (c == ']' && bDepth > 0) --bDepth;
+        else if (c == '{') ++brDepth;
+        else if (c == '}' && brDepth > 0) --brDepth;
+        else if (pDepth == 0 && bDepth == 0 && brDepth == 0 &&
+                 i + 4 <= s.size() && s.substr(i, 4) == "then" &&
+                 (i == 0 || !isIdentCharMigr(s[i - 1])) &&
+                 (i + 4 == s.size() || !isIdentCharMigr(s[i + 4]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+SplitLineInfo scanLineForMigration(std::string_view line, int &blockCommentDepth,
+                                   int &parenDepth, int &bracketDepth) {
+    SplitLineInfo info;
+    bool inString = false;
+    bool inChar = false;
+    bool seenCodeChar = false;
+    size_t i = 0;
+    const size_t n = line.size();
+    while (i < n) {
+        const char c = line[i];
+        const char next = (i + 1 < n) ? line[i + 1] : '\0';
+
+        if (blockCommentDepth > 0) {
+            if (c == '/' && next == '*') {
+                ++blockCommentDepth;
+                info.code.push_back(c);
+                info.code.push_back(next);
+                i += 2;
+                continue;
+            }
+            if (c == '*' && next == '/') {
+                --blockCommentDepth;
+                info.code.push_back(c);
+                info.code.push_back(next);
+                i += 2;
+                continue;
+            }
+            info.code.push_back(c);
+            ++i;
+            continue;
+        }
+
+        if (inString) {
+            info.code.push_back(c);
+            if (c == '\\' && i + 1 < n) {
+                info.code.push_back(next);
+                i += 2;
+                continue;
+            }
+            if (c == '"') {
+                inString = false;
+            }
+            ++i;
+            continue;
+        }
+
+        if (inChar) {
+            info.code.push_back(c);
+            if (c == '\\' && i + 1 < n) {
+                info.code.push_back(next);
+                i += 2;
+                continue;
+            }
+            if (c == '\'') {
+                inChar = false;
+            }
+            ++i;
+            continue;
+        }
+
+        if (c == '/' && next == '/') {
+            info.trailingComment = std::string(line.substr(i));
+            break;
+        }
+        if (c == '/' && next == '*') {
+            ++blockCommentDepth;
+            info.code.push_back(c);
+            info.code.push_back(next);
+            i += 2;
+            continue;
+        }
+        if (c == 'f' && next == '"' && (i == 0 || !isIdentCharMigr(line[i - 1]))) {
+            seenCodeChar = true;
+            const size_t endIdx = skipFStringMigr(line, i);
+            info.code.append(line.substr(i, endIdx - i + 1));
+            i = endIdx + 1;
+            continue;
+        }
+        if (c == '"') {
+            inString = true;
+            seenCodeChar = true;
+            info.code.push_back(c);
+            ++i;
+            continue;
+        }
+        if (c == '\'') {
+            inChar = true;
+            seenCodeChar = true;
+            info.code.push_back(c);
+            ++i;
+            continue;
+        }
+
+        if (c != ' ' && c != '\t') {
+            if (!seenCodeChar && c == '}' && parenDepth == 0 && bracketDepth == 0) {
+                info.leadingCloseBrace = true;
+            }
+            seenCodeChar = true;
+        }
+
+        if (c == '(') {
+            ++parenDepth;
+            ++info.openParens;
+        } else if (c == ')') {
+            if (parenDepth > 0) --parenDepth;
+            --info.openParens;
+        } else if (c == '[') {
+            ++bracketDepth;
+            ++info.openBrackets;
+        } else if (c == ']') {
+            if (bracketDepth > 0) --bracketDepth;
+            --info.openBrackets;
+        } else if (c == '{') {
+            if (parenDepth == 0 && bracketDepth == 0) {
+                ++info.openBraces;
+            }
+        } else if (c == '}') {
+            if (parenDepth == 0 && bracketDepth == 0) {
+                ++info.closeBraces;
+            }
+        } else if (c == ':' && parenDepth == 0 && bracketDepth == 0) {
+            const bool isColonEq = (next == '=');
+            const bool isColonColon = (next == ':') || (i > 0 && line[i - 1] == ':');
+            if (!isColonEq && !isColonColon) {
+                info.lastTopLevelColon = info.code.size();
+            }
+        }
+        info.code.push_back(c);
+        ++i;
+    }
+    return info;
+}
+
+// Find a top-level colon (not `:=` or `::`) at paren/bracket/brace depth 0,
+// optionally skipping until after the first `(...)` parameter list for `func`.
+size_t findTopLevelColonMigr(std::string_view s, bool waitForParenClose) {
+    int pDepth = 0;
+    int bDepth = 0;
+    int brDepth = 0;
+    bool inStr = false;
+    bool inChr = false;
+    bool seenParams = !waitForParenClose;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        const char next = (i + 1 < s.size()) ? s[i + 1] : '\0';
+        if (inStr) {
+            if (c == '\\' && i + 1 < s.size()) {
+                ++i;
+                continue;
+            }
+            if (c == '"') inStr = false;
+            continue;
+        }
+        if (inChr) {
+            if (c == '\\' && i + 1 < s.size()) {
+                ++i;
+                continue;
+            }
+            if (c == '\'') inChr = false;
+            continue;
+        }
+        if (c == 'f' && next == '"' && (i == 0 || !isIdentCharMigr(s[i - 1]))) {
+            i = skipFStringMigr(s, i);
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+            continue;
+        }
+        if (c == '\'') {
+            inChr = true;
+            continue;
+        }
+        if (c == '(') {
+            ++pDepth;
+            continue;
+        }
+        if (c == ')') {
+            if (pDepth > 0) --pDepth;
+            if (pDepth == 0 && waitForParenClose) seenParams = true;
+            continue;
+        }
+        if (c == '[') {
+            ++bDepth;
+            continue;
+        }
+        if (c == ']') {
+            if (bDepth > 0) --bDepth;
+            continue;
+        }
+        if (c == '{') {
+            ++brDepth;
+            continue;
+        }
+        if (c == '}') {
+            if (brDepth > 0) --brDepth;
+            continue;
+        }
+        if (pDepth == 0 && bDepth == 0 && brDepth == 0 && seenParams && c == ':') {
+            const bool isColonEq = (next == '=');
+            const bool isColonColon = (next == ':') || (i > 0 && s[i - 1] == ':');
+            if (!isColonEq && !isColonColon) {
+                return i;
+            }
+        }
+    }
+    return std::string::npos;
+}
+
+// Split a code line on top-level `;` (outside strings, chars, parens, brackets, braces).
+std::vector<std::string_view> splitTopLevelSemicolonsMigr(std::string_view s) {
+    std::vector<std::string_view> parts;
+    int pDepth = 0;
+    int bDepth = 0;
+    int brDepth = 0;
+    bool inStr = false;
+    bool inChr = false;
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (inStr) {
+            if (c == '\\' && i + 1 < s.size()) {
+                ++i;
+                continue;
+            }
+            if (c == '"') inStr = false;
+            continue;
+        }
+        if (inChr) {
+            if (c == '\\' && i + 1 < s.size()) {
+                ++i;
+                continue;
+            }
+            if (c == '\'') inChr = false;
+            continue;
+        }
+        if (c == 'f' && i + 1 < s.size() && s[i + 1] == '"' &&
+            (i == 0 || !isIdentCharMigr(s[i - 1]))) {
+            i = skipFStringMigr(s, i);
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+            continue;
+        }
+        if (c == '\'') {
+            inChr = true;
+            continue;
+        }
+        if (c == '(') ++pDepth;
+        else if (c == ')' && pDepth > 0) --pDepth;
+        else if (c == '[') ++bDepth;
+        else if (c == ']' && bDepth > 0) --bDepth;
+        else if (c == '{') ++brDepth;
+        else if (c == '}' && brDepth > 0) --brDepth;
+        else if (c == ';' && pDepth == 0 && bDepth == 0 && brDepth == 0) {
+            parts.push_back(s.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    parts.push_back(s.substr(start));
+    return parts;
+}
+
+// Find a single-line legacy block header colon (`if cond: stmt`, `func f() -> i64: return 1`,
+// `a := 1; if !ok: return`, `case Ok(v): if v > 0: x = v`, etc.)
+// and rewrite `header: body [end]` -> `header { body }`.
+std::optional<std::string> tryRewriteInlineLegacyBlock(std::string_view trimmedCode,
+                                                       bool insideMatchOrDispatch) {
+    // Handle `case PAT: <armBody>` or `else: <armBody>` inside `match` / `dispatch`:
+    // single-line `case PAT: expr` is valid in brace mode, unless `<armBody>` itself
+    // contains a legacy inline block (`case Ok(v): if v > 0: x = v`) or multiple `;` statements.
+    const bool isMatchCaseArm = startsWithKeywordMigr(trimmedCode, "case");
+    const bool isMatchElseArm =
+        insideMatchOrDispatch && startsWithKeywordMigr(trimmedCode, "else");
+    if (isMatchCaseArm || isMatchElseArm) {
+        const size_t colonPos = findTopLevelColonMigr(trimmedCode, /*waitForParenClose=*/false);
+        if (colonPos == std::string::npos) {
+            return std::nullopt;
+        }
+        std::string_view header = trimSpacesMigr(trimmedCode.substr(0, colonPos));
+        std::string_view body = trimSpacesMigr(trimmedCode.substr(colonPos + 1));
+        if (body.empty()) {
+            return std::nullopt; // Multi-line arm opener
+        }
+        auto bodySegments = splitTopLevelSemicolonsMigr(body);
+        auto innerRewritten = tryRewriteInlineLegacyBlock(body, /*insideMatchOrDispatch=*/false);
+        if (bodySegments.size() > 1 || innerRewritten) {
+            const std::string finalBody = innerRewritten ? *innerRewritten : std::string(body);
+            // Wrap rewritten/multi-statement arm bodies in `{ ... }` so a following
+            // match `else:` arm can never be captured by an inner `if { ... }` expression.
+            return std::string(header) + " { " + finalBody + " }";
+        }
+        return std::nullopt;
+    }
+    if (insideMatchOrDispatch && !trimmedCode.empty() && trimmedCode.front() == '@') {
+        return std::nullopt;
+    }
+
+    // Check whether the line starts with a block-introducing construct.
+    bool isFuncLike = false;
+    bool isBlockStmt = false;
+    std::string_view probe = trimmedCode;
+    if (startsWithKeywordMigr(probe, "pub")) {
+        probe = trimSpacesMigr(probe.substr(3));
+    }
+    if (startsWithKeywordMigr(probe, "const")) {
+        std::string_view afterConst = trimSpacesMigr(probe.substr(5));
+        if (startsWithKeywordMigr(afterConst, "func")) {
+            isFuncLike = true;
+        }
+    } else if (startsWithKeywordMigr(probe, "func")) {
+        isFuncLike = true;
+    } else if (startsWithKeywordMigr(probe, "if") || startsWithKeywordMigr(probe, "elif") ||
+               startsWithKeywordMigr(probe, "else") || startsWithKeywordMigr(probe, "while") ||
+               startsWithKeywordMigr(probe, "for") || startsWithKeywordMigr(probe, "loop") ||
+               startsWithKeywordMigr(probe, "do") || startsWithKeywordMigr(probe, "zone") ||
+               startsWithKeywordMigr(probe, "defer") || startsWithKeywordMigr(probe, "errdefer") ||
+               startsWithKeywordMigr(probe, "test") ||
+               startsWithKeywordMigr(probe, "@trusted") ||
+               startsWithKeywordMigr(probe, "@critical")) {
+        isBlockStmt = true;
+    }
+
+    if (isFuncLike || isBlockStmt) {
+        const size_t colonPos = findTopLevelColonMigr(trimmedCode, /*waitForParenClose=*/isFuncLike);
+        if (colonPos != std::string::npos) {
+            // Skip `if cond then ...` (inline ternary has no block colon; ignore nested `then` inside parens)
+            if (startsWithKeywordMigr(trimmedCode, "if") &&
+                hasTopLevelThenMigr(trimmedCode.substr(0, colonPos))) {
+                return std::nullopt;
+            }
+            std::string_view header = trimSpacesMigr(trimmedCode.substr(0, colonPos));
+            std::string_view body = trimSpacesMigr(trimmedCode.substr(colonPos + 1));
+            if (body.empty()) {
+                return std::nullopt; // Multi-line block opener handled by caller
+            }
+            // Strip optional trailing inline `end` (e.g. `if x > 0: return 1 end`).
+            if (body.size() >= 4 && body.substr(body.size() - 3) == "end" &&
+                !isIdentCharMigr(body[body.size() - 4])) {
+                body = trimSpacesMigr(body.substr(0, body.size() - 3));
+            }
+            auto nested = tryRewriteInlineLegacyBlock(body, /*insideMatchOrDispatch=*/false);
+            const std::string finalBody = nested ? *nested : std::string(body);
+            return std::string(header) + " { " + finalBody + " }";
+        }
+        return std::nullopt;
+    }
+
+    // Handle multi-statement semicolon lines where a trailing statement is an inline legacy block
+    // (e.g. `(ok, rm) := resolve_rm(c, rm_field, inst); if !ok: return`).
+    auto segments = splitTopLevelSemicolonsMigr(trimmedCode);
+    if (segments.size() > 1) {
+        bool anyChanged = false;
+        std::string joined;
+        for (size_t i = 0; i < segments.size(); ++i) {
+            std::string_view seg = trimSpacesMigr(segments[i]);
+            if (seg.empty()) continue;
+            if (!joined.empty()) joined += "; ";
+            if (auto rw = tryRewriteInlineLegacyBlock(seg, /*insideMatchOrDispatch=*/false)) {
+                joined += *rw;
+                anyChanged = true;
+            } else {
+                joined += seg;
+            }
+        }
+        if (anyChanged) {
+            return joined;
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+std::string migrateLegacyBlocksToBraces(std::string_view source) {
+    struct OpenBlock {
+        int headerIndent = 0;
+        bool isLegacy = true;
+        bool isMatchOrDispatch = false;
+        bool isCaseArm = false;
+        bool isFlatEnd = false;
+        bool pendingBodyLine = false;
+    };
+
+    std::vector<OpenBlock> stack;
+    std::string out;
+    out.reserve(source.size() + source.size() / 8 + 64);
+
+    auto emitCloseBrace = [&](int indent) {
+        if (indent > 0) {
+            out.append(static_cast<size_t>(indent), ' ');
+        }
+        out += "}\n";
+    };
+
+    auto insideMatchOrDispatch = [&]() -> bool {
+        return !stack.empty() && stack.back().isMatchOrDispatch;
+    };
+
+    int blockCommentDepth = 0;
+    int parenDepth = 0;
+    int bracketDepth = 0;
+    int multiLineStartIndent = 0;
+
+    size_t pos = 0;
+    const size_t n = source.size();
+    while (pos <= n) {
+        if (pos == n) break;
+        size_t nl = source.find('\n', pos);
+        const bool hasNewline = (nl != std::string_view::npos);
+        std::string_view rawLine = hasNewline ? source.substr(pos, nl - pos) : source.substr(pos);
+        pos = hasNewline ? (nl + 1) : n;
+        if (!rawLine.empty() && rawLine.back() == '\r') {
+            rawLine.remove_suffix(1);
+        }
+
+        // Compute visual leading indent (tabs = 4 spaces).
+        int lineIndent = 0;
+        size_t firstNonWs = 0;
+        while (firstNonWs < rawLine.size() &&
+               (rawLine[firstNonWs] == ' ' || rawLine[firstNonWs] == '\t')) {
+            lineIndent += (rawLine[firstNonWs] == '\t') ? 4 : 1;
+            ++firstNonWs;
+        }
+        const std::string leadingWs(rawLine.substr(0, firstNonWs));
+
+        const int prevParenDepth = parenDepth;
+        const int prevBracketDepth = bracketDepth;
+        const bool wasInMultiLine = (prevParenDepth > 0 || prevBracketDepth > 0);
+        if (!wasInMultiLine) {
+            multiLineStartIndent = lineIndent;
+        }
+
+        SplitLineInfo info = scanLineForMigration(rawLine, blockCommentDepth, parenDepth, bracketDepth);
+        const std::string_view trimmedCode = trimSpacesMigr(info.code);
+
+        // Blank or pure comment line: emit unchanged without disturbing indentation stack.
+        if (trimmedCode.empty()) {
+            out += rawLine;
+            if (hasNewline) out.push_back('\n');
+            continue;
+        }
+
+        // Continuation line inside multi-line `(...)` or `[...]`: emit unless it closes
+        // the expression with a trailing `:` block opener.
+        if (wasInMultiLine) {
+            if (parenDepth == 0 && bracketDepth == 0 && !trimmedCode.empty() &&
+                trimmedCode.back() == ':' && info.lastTopLevelColon != std::string::npos) {
+                std::string rewritten = info.code;
+                rewritten[info.lastTopLevelColon] = '{';
+                // Insert a space before '{' if missing.
+                if (info.lastTopLevelColon > 0 && rewritten[info.lastTopLevelColon - 1] != ' ') {
+                    rewritten.insert(info.lastTopLevelColon, " ");
+                }
+                out += rewritten;
+                out += info.trailingComment;
+                if (hasNewline) out.push_back('\n');
+                stack.push_back(OpenBlock{multiLineStartIndent, /*isLegacy=*/true,
+                                          /*isMatchOrDispatch=*/false, /*isCaseArm=*/false,
+                                          /*isFlatEnd=*/false, /*pendingBodyLine=*/true});
+                continue;
+            }
+            out += rawLine;
+            if (hasNewline) out.push_back('\n');
+            continue;
+        }
+
+        const bool isStandaloneEnd = isStandaloneWordMigr(trimmedCode, "end");
+        const bool isElifOrElse = startsWithKeywordMigr(trimmedCode, "elif") ||
+                                  startsWithKeywordMigr(trimmedCode, "else");
+        const bool isCaseOrLabelArm =
+            startsWithKeywordMigr(trimmedCode, "case") ||
+            (insideMatchOrDispatch() && !trimmedCode.empty() && trimmedCode.front() == '@');
+
+        // 1. Standalone `end` closes inner legacy blocks strictly deeper than `lineIndent`,
+        //    then replaces `end` with `}` for the matching legacy block.
+        if (isStandaloneEnd) {
+            while (!stack.empty() && stack.back().isLegacy &&
+                   stack.back().headerIndent > lineIndent) {
+                const int h = stack.back().headerIndent;
+                stack.pop_back();
+                emitCloseBrace(h);
+            }
+            if (!stack.empty() && stack.back().isLegacy) {
+                const int h = stack.back().headerIndent;
+                stack.pop_back();
+                if (h > 0) out.append(static_cast<size_t>(h), ' ');
+                out += "}";
+                if (!info.trailingComment.empty()) {
+                    out += " ";
+                    out += info.trailingComment;
+                }
+                if (hasNewline) out.push_back('\n');
+                continue;
+            }
+            // Fallback: unmatched `end` — preserve line as-is so parser reports an error.
+            out += rawLine;
+            if (hasNewline) out.push_back('\n');
+            continue;
+        }
+
+        // 2. If the top legacy block is awaiting its first body line, detect whether it is
+        //    indented (`lineIndent > headerIndent`) or flat-end (`lineIndent <= headerIndent`).
+        if (!stack.empty() && stack.back().isLegacy && stack.back().pendingBodyLine) {
+            stack.back().pendingBodyLine = false;
+            if (lineIndent <= stack.back().headerIndent) {
+                // If this line is `elif`/`else` at the same indent as an empty `if:`, close `if:`.
+                // Otherwise mark it as a flat `end`-terminated block.
+                if (!isElifOrElse) {
+                    stack.back().isFlatEnd = true;
+                }
+            }
+        }
+
+        // 3. Close finished indented legacy blocks before emitting this line.
+        if (isElifOrElse) {
+            while (!stack.empty() && stack.back().isLegacy &&
+                   stack.back().headerIndent > lineIndent) {
+                const int h = stack.back().headerIndent;
+                stack.pop_back();
+                emitCloseBrace(h);
+            }
+            // Close same-level `if`/`elif` (or previous `case` arm in flat match) before `elif`/`else`.
+            if (!stack.empty() && stack.back().isLegacy &&
+                stack.back().headerIndent == lineIndent && !stack.back().isMatchOrDispatch) {
+                const int h = stack.back().headerIndent;
+                stack.pop_back();
+                emitCloseBrace(h);
+            }
+        } else if (isCaseOrLabelArm) {
+            // Close any previous case/dispatch arm at >= lineIndent (including flat-end arms).
+            while (!stack.empty() && stack.back().isLegacy &&
+                   (stack.back().headerIndent > lineIndent ||
+                    (stack.back().headerIndent == lineIndent &&
+                     (!stack.back().isFlatEnd || stack.back().isCaseArm)))) {
+                const int h = stack.back().headerIndent;
+                stack.pop_back();
+                emitCloseBrace(h);
+            }
+        } else if (info.leadingCloseBrace) {
+            // Explicit `}` closes any open legacy blocks inside the brace block first, then pops `{`.
+            while (!stack.empty() && stack.back().isLegacy) {
+                const int h = stack.back().headerIndent;
+                stack.pop_back();
+                emitCloseBrace(h);
+            }
+        } else {
+            // Regular statement: close all non-flat-end legacy blocks whose headerIndent >= lineIndent.
+            while (!stack.empty() && stack.back().isLegacy && !stack.back().isFlatEnd &&
+                   stack.back().headerIndent >= lineIndent) {
+                const int h = stack.back().headerIndent;
+                stack.pop_back();
+                emitCloseBrace(h);
+            }
+        }
+
+        // 4. Check for single-line legacy colon block (`if x: return 1`, `func f() -> i64: return 1`).
+        if (parenDepth == 0 && bracketDepth == 0 && info.openBraces == info.closeBraces) {
+            if (auto inlineRewritten =
+                    tryRewriteInlineLegacyBlock(trimmedCode, insideMatchOrDispatch())) {
+                out += leadingWs;
+                out += *inlineRewritten;
+                if (!info.trailingComment.empty()) {
+                    out += " ";
+                    out += info.trailingComment;
+                }
+                if (hasNewline) out.push_back('\n');
+                continue;
+            }
+        }
+
+        // 5. Check whether this line opens a multi-line legacy colon block (ends with top-level `:`).
+        const bool endsWithTopColon =
+            parenDepth == 0 && bracketDepth == 0 && !trimmedCode.empty() &&
+            trimmedCode.back() == ':' && info.lastTopLevelColon != std::string::npos &&
+            !(trimmedCode.size() >= 2 && trimmedCode[trimmedCode.size() - 2] == ':');
+
+        if (endsWithTopColon) {
+            // Guard against `label: expr` — a trailing colon at EOL is always a block opener in Stag.
+            std::string rewritten = info.code;
+            rewritten[info.lastTopLevelColon] = '{';
+            if (info.lastTopLevelColon > 0 && rewritten[info.lastTopLevelColon - 1] != ' ') {
+                rewritten.insert(info.lastTopLevelColon, " ");
+            }
+            // Trim trailing spaces after `{` if any, keeping clean ` {`.
+            while (!rewritten.empty() && (rewritten.back() == ' ' || rewritten.back() == '\t')) {
+                rewritten.pop_back();
+            }
+            out += rewritten;
+            if (!info.trailingComment.empty()) {
+                out += " ";
+                out += info.trailingComment;
+            }
+            if (hasNewline) out.push_back('\n');
+
+            const bool isMatch = startsWithKeywordMigr(trimmedCode, "match") ||
+                                 startsWithKeywordMigr(trimmedCode, "dispatch") ||
+                                 (trimmedCode.find("= match ") != std::string_view::npos) ||
+                                 (trimmedCode.find("= match:") != std::string_view::npos) ||
+                                 (trimmedCode.find(":= match ") != std::string_view::npos) ||
+                                 (trimmedCode.find(":= match:") != std::string_view::npos) ||
+                                 (trimmedCode.find("return match ") != std::string_view::npos) ||
+                                 (trimmedCode.find("return match:") != std::string_view::npos);
+            const bool isArm = startsWithKeywordMigr(trimmedCode, "case") ||
+                               (insideMatchOrDispatch() &&
+                                (startsWithKeywordMigr(trimmedCode, "else") ||
+                                 (!trimmedCode.empty() && trimmedCode.front() == '@')));
+
+            stack.push_back(OpenBlock{lineIndent, /*isLegacy=*/true, isMatch, isArm,
+                                      /*isFlatEnd=*/false, /*pendingBodyLine=*/true});
+            continue;
+        }
+
+        // 6. Track explicit `{` and `}` on this line so mixed brace/legacy files stay balanced.
+        const int netBraces = info.openBraces - info.closeBraces;
+        if (netBraces > 0) {
+            const bool isMatch = startsWithKeywordMigr(trimmedCode, "match") ||
+                                 startsWithKeywordMigr(trimmedCode, "dispatch");
+            for (int b = 0; b < netBraces; ++b) {
+                stack.push_back(OpenBlock{lineIndent, /*isLegacy=*/false, isMatch && b == 0,
+                                          /*isCaseArm=*/false, /*isFlatEnd=*/false,
+                                          /*pendingBodyLine=*/false});
+            }
+        } else if (netBraces < 0) {
+            int toClose = -netBraces;
+            while (toClose > 0 && !stack.empty()) {
+                if (stack.back().isLegacy) {
+                    const int h = stack.back().headerIndent;
+                    stack.pop_back();
+                    emitCloseBrace(h);
+                } else {
+                    stack.pop_back();
+                    --toClose;
+                }
+            }
+        }
+
+        out += rawLine;
+        if (hasNewline) out.push_back('\n');
+    }
+
+    // Close any remaining open legacy blocks at EOF.
+    while (!stack.empty()) {
+        if (stack.back().isLegacy) {
+            emitCloseBrace(stack.back().headerIndent);
+        }
+        stack.pop_back();
+    }
+    return out;
+}
 
 std::string formatProgram(const ast::Program &program, const std::vector<Comment> &comments,
                           std::string_view /*originalSource*/, const FormatOptions &options) {
@@ -1950,30 +2898,30 @@ FormatResult formatSource(std::string_view source, const std::string &virtualPat
                           DiagnosticEngine &diags, const FormatOptions &options) {
     FormatResult res;
 
+    std::string inputBuf = options.migrateLegacy ? migrateLegacyBlocksToBraces(source)
+                                                 : std::string(source);
+
     SourceManager scratchSources;
-    const FileId fid = scratchSources.addBuffer(virtualPath, std::string(source));
+    const FileId fid = scratchSources.addBuffer(virtualPath, inputBuf);
+    const std::string &bufRef = scratchSources.getFile(fid)->content;
 
     std::vector<Comment> comments;
-    Lexer lexer(fid, source, diags, 0, true, &comments);
+    Lexer lexer(fid, bufRef, diags, 0, &comments);
     auto tokens = lexer.tokenize();
     if (diags.hasErrors()) {
         return res;
     }
 
-    // Allow parsing legacy indentation/`end` blocks without error or W1001 so the formatter
-    // can automatically migrate legacy Stag files into official brace-delimited `{ ... }` syntax.
-    Parser parser(tokens, diags, 0, /*allowLegacyBlocks=*/true,
-                  /*suppressLegacyBlockWarning=*/true);
+    Parser parser(tokens, diags, 0);
     auto prog = parser.parseProgram();
     if (diags.hasErrors()) {
         return res;
     }
 
-    std::string candidate = formatProgram(prog, comments, source, options);
+    std::string candidate = formatProgram(prog, comments, bufRef, options);
 
     // Built-in safety verification: re-lex and re-parse the formatted output in strict
-    // brace-only mode before accepting it so the formatter can never corrupt a source file
-    // or emit non-brace legacy syntax.
+    // brace-only mode before accepting it so the formatter can never corrupt a source file.
     {
         SourceManager verifySources;
         DiagnosticEngine verifyDiags;
@@ -1981,7 +2929,7 @@ FormatResult formatSource(std::string_view source, const std::string &virtualPat
         Lexer verifyLexer(vfid, verifySources.getFile(vfid)->content, verifyDiags);
         auto verifyTokens = verifyLexer.tokenize();
         if (!verifyDiags.hasErrors()) {
-            Parser verifyParser(verifyTokens, verifyDiags, 0, /*allowLegacyBlocks=*/false);
+            Parser verifyParser(verifyTokens, verifyDiags, 0);
             (void)verifyParser.parseProgram();
         }
         if (verifyDiags.hasErrors()) {

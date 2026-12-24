@@ -74,20 +74,18 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     const uint32_t llKind = genLowLevel ? bs.range(7) : 0;
     const bool genContractsAndCrit = bs.coin(2, 3);
     const uint32_t z3Kind = genContractsAndCrit ? bs.range(10) : 0;
+    const bool genErrHandling = bs.coin(1, 2);
+    const bool genMetaReflect = bs.coin(1, 2);
     const bool genErrorEdge = bs.coin(1, 8); // intentional semantic/const/escape/contract traps!
 
-    // Bias 50% toward official brace blocks while still fuzzing deprecated indent/end paths.
-    const uint32_t styleRoll = bs.range(4);
-    const uint32_t blockStyle = (styleRoll < 2) ? 1U : ((styleRoll == 2) ? 0U : 2U); // 0=indent, 1=braces, 2=end
+    // Official Stag syntax is brace-delimited `{ ... }` blocks.
     const char *semi = bs.coin(1, 5) ? ";" : "";
 
     auto openBlk = [&]() -> const char * {
-        return (blockStyle == 1) ? " {\n" : ":\n";
+        return " {\n";
     };
     auto closeBlk = [&](const char *ind) -> std::string {
-        if (blockStyle == 1) return std::string(ind) + "}\n";
-        if (blockStyle == 2) return std::string(ind) + "end\n";
-        return "";
+        return std::string(ind) + "}\n";
     };
 
     static constexpr const char *kFnHints[] = {"", "@inline\n", "@noinline\n", "@hot\n",
@@ -120,7 +118,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "const CT_RES: i64 = ct_sum(CT_BASE)\n";
         } else if (ctKind == 1) {
             out << "const func ct_fib(n: i64) -> i64" << openBlk();
-            out << "    if n <= 1:\n        return n\n";
+            out << "    if n <= 1 {\n        return n\n    }\n";
             out << "    return ct_fib(n - 1) + ct_fib(n - 2)\n";
             out << closeBlk("");
             out << "const CT_RES: i64 = ct_fib(" << (1 + bs.range(8)) << ")\n";
@@ -142,7 +140,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "const func ct_for(n: i64) -> i64" << openBlk();
             out << "    var acc: i64 = 0\n";
             out << "    for i in 0..n" << openBlk();
-            out << "        if i == 3:\n            continue\n";
+            out << "        if i == 3 {\n            continue\n        }\n";
             out << "        acc += i * 3 - (i % 2)\n";
             out << closeBlk("    ");
             out << "    return acc\n";
@@ -201,7 +199,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "    s := stag_c_small(CSmall { a: 1i32, b: 2.0f32 })\n";
             out << "    m := stag_c_mix16(CMix16 { a: 7, b: 1.5 }, 1, 2, 3, 4, 5, 6, 1.0, 2.0)\n";
             out << "    b := stag_c_big(CBig { x: 1, y: 2, z: 3, w: 4.0 })\n";
-            out << "    if flag:\n        _ := ext_small(s)\n        _ := ext_big(b, 3i32)\n";
+            out << "    if flag {\n        _ := ext_small(s)\n        _ := ext_big(b, 3i32)\n    }\n";
             out << "    return (s.a as i64) + m.a + b.x\n";
             out << closeBlk("");
         } else if (abiKind == 1) {
@@ -212,7 +210,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "extern \"C\" func stag_c_union(u: CUnion) -> CUnion = u\n";
             out << "func use_cunion(u: CUnion, flag: bool) -> i64" << openBlk();
             out << "    u2 := stag_c_union(u)\n";
-            out << "    if flag:\n        return ext_union(u2)\n";
+            out << "    if flag {\n        return ext_union(u2)\n    }\n";
             out << "    return 0\n";
             out << closeBlk("");
         } else if (abiKind == 2) {
@@ -223,7 +221,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "extern \"C\" func stag_c_hfa(c: CHfa) -> CHfa = c\n";
             out << "func use_chfa(flag: bool) -> f64" << openBlk();
             out << "    c := stag_c_hfa(CHfa { r: 1.0f32, g: 2.0f32, b: 3.0f32, a: 4.0f32 })\n";
-            out << "    if flag:\n        return ext_hfa(c, 1i32, 2.0)\n";
+            out << "    if flag {\n        return ext_hfa(c, 1i32, 2.0)\n    }\n";
             out << "    return c.r as f64\n";
             out << closeBlk("");
         } else {
@@ -235,7 +233,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "func c_cb_fn(a: i64, b: f64) -> i64 = a + (b as i64)\n";
             out << "func use_cwrap(flag: bool) -> i64" << openBlk();
             out << "    w := stag_c_wrap(CWrap { tag: 1u8, val: 9, arr: [1i32, 2i32, 3i32] })\n";
-            out << "    if flag:\n        return ext_cb(c_cb_fn, &w)\n";
+            out << "    if flag {\n        return ext_cb(c_cb_fn, &w)\n    }\n";
             out << "    return w.val\n";
             out << closeBlk("");
         }
@@ -364,7 +362,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             case 2: out << "        acc ^= x\n"; break;
             case 3: out << "        acc &= x\n"; break;
             case 4: out << "        acc |= x\n"; break;
-            case 5: out << "        if x > acc:\n            acc = x\n"; break;
+            case 5: out << "        if x > acc {\n            acc = x\n        }\n"; break;
             default: out << "        acc = if x < acc then x else acc\n"; break;
             }
             out << closeBlk("    ");
@@ -442,8 +440,8 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "func k_pzone(src: []i64) -> bool" << openBlk();
             out << "    var found = false\n";
             out << "    for i in 0..src.len" << openBlk();
-            out << "        zone lz:\n            t := lz.alloc[i64](4)\n";
-            out << "            t[0] = src[i]\n            if t[0] > 42:\n                found = true\n";
+            out << "        zone lz {\n            t := lz.alloc[i64](4)\n";
+            out << "            t[0] = src[i]\n            if t[0] > 42 {\n                found = true\n            }\n        }\n";
             out << closeBlk("    ");
             out << "    return found\n";
             out << closeBlk("");
@@ -479,8 +477,8 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "func k_multi_red(xs: []i64) -> (i64, i64)" << openBlk();
             out << "    var s: i64 = 0\n    var mx: i64 = -1000\n";
             out << "    for i in 0..xs.len" << openBlk();
-            out << "        @unlikely if xs[i] == 0:\n            continue\n";
-            out << "        s += xs[i]\n        if xs[i] > mx:\n            mx = xs[i]\n";
+            out << "        @unlikely if xs[i] == 0 {\n            continue\n        }\n";
+            out << "        s += xs[i]\n        if xs[i] > mx {\n            mx = xs[i]\n        }\n";
             out << closeBlk("    ");
             out << "    return (s, mx)\n";
             out << closeBlk("");
@@ -609,8 +607,8 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "@requires(n > 0)\n";
             out << "@ensures(result >= 0 && result < n)\n";
             out << "func z3_clamp(x: i64, n: i64) -> i64" << openBlk();
-            out << "    if x < 0:\n        return 0\n";
-            out << "    if x >= n:\n        return n - 1\n";
+            out << "    if x < 0 {\n        return 0\n    }\n";
+            out << "    if x >= n {\n        return n - 1\n    }\n";
             out << "    return x\n";
             out << closeBlk("");
         } else if (z3Kind == 1) {
@@ -649,7 +647,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "    return 0\n";
             out << closeBlk("");
             out << "func z3_ring(buf: []i64, h: i64, cap: i64) -> i64" << openBlk();
-            out << "    if cap <= 0 || cap > buf.len:\n        return 0\n";
+            out << "    if cap <= 0 || cap > buf.len {\n        return 0\n    }\n";
             out << "    s := h & (cap - 1)\n";
             out << "    return buf[s]\n";
             out << closeBlk("");
@@ -729,6 +727,51 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     }
 
     // =========================================================================
+    // 4d. Low-Level Error Handling (??, or, errdefer, E1 | E2, From in ?)
+    // =========================================================================
+    if (genErrHandling) {
+        out << "choice FuzzRes[T, E] {\n    Ok(T)\n    Err(E)\n}\n";
+        out << "record FuzzIoErr { code: i64 }\n";
+        out << "record FuzzParseErr { line: i64 }\n";
+        out << "func fuzz_step_io(x: i64) -> FuzzRes[i64, FuzzIoErr] {\n";
+        out << "    if x < 0 { return FuzzRes.Err(FuzzIoErr { code: -x }) }\n";
+        out << "    FuzzRes.Ok(x + 1)\n}\n";
+        out << "func fuzz_step_parse(x: i64) -> FuzzRes[i64, FuzzParseErr] {\n";
+        out << "    if x == 0 { return FuzzRes.Err(FuzzParseErr { line: 42 }) }\n";
+        out << "    FuzzRes.Ok(x * 2)\n}\n";
+        out << "func fuzz_err_union(x: i64) -> FuzzRes[i64, FuzzIoErr | FuzzParseErr] {\n";
+        out << "    var cleaned: i64 = 0\n";
+        out << "    errdefer { cleaned += 1 }\n";
+        out << "    a := fuzz_step_io(x)?\n";
+        out << "    b := fuzz_step_parse(a)?\n";
+        out << "    FuzzRes.Ok(b + cleaned)\n}\n";
+        out << "func fuzz_run_errs(x: i64) -> i64 {\n";
+        out << "    v1 := fuzz_step_io(x) ?? 10\n";
+        out << "    v2 := fuzz_err_union(x) or |e| {\n";
+        out << "        match e {\n            case FuzzIoErr(ie): ie.code\n            case FuzzParseErr(pe): pe.line\n        }\n    }\n";
+        out << "    v1 + v2\n}\n";
+    }
+
+    // =========================================================================
+    // 4e. Typed Structural Metaprogramming (static_assert, if const, const for)
+    // =========================================================================
+    if (genMetaReflect) {
+        out << "static_assert(TARGET_PTR_BITS == 64 || TARGET_PTR_BITS == 32, \"ptr width\")\n";
+        out << "record MetaRec { a: i64, b: i32, flag: bool }\n";
+        out << "static_assert(field_count[MetaRec]() == 3 && has_field[MetaRec](\"a\"))\n";
+        out << "func meta_sum[T](obj: *T) -> i64 {\n";
+        out << "    var total: i64 = 0\n";
+        out << "    const for f in fields_of[T] {\n";
+        out << "        if const is_int[f.type]() {\n";
+        out << "            total += (obj.(f) as i64) + f.index\n";
+        out << "        } elif const is_bool[f.type]() {\n";
+        out << "            if obj.(f) { total += 1 }\n";
+        out << "        }\n";
+        out << "    }\n";
+        out << "    total\n}\n";
+    }
+
+    // =========================================================================
     // 5. Main body wiring everything together
     // =========================================================================
     out << "func main() -> i32" << openBlk();
@@ -744,7 +787,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     }
     if (genGenerics) {
         out << "    p := swap_pair[i64, bool](Pair[i64, bool] { first: acc, second: true })\n";
-        out << "    @likely if p.first:\n        acc += p.second\n";
+        out << "    @likely if p.first {\n        acc += p.second\n    }\n";
         out << "    o := Opt[i64].Some(acc)\n    acc += unwrap_opt(o, 0)\n";
     }
     if (genChoice) {
@@ -781,7 +824,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
         out << "        acc += arr[3]\n";
         if (useText) {
             out << "        s := f\"v={arr[0]}\"\n";
-            out << "        if s == \"v=0\":\n            acc += 1\n";
+            out << "        if s == \"v=0\" {\n            acc += 1\n        }\n";
         }
         if (genErrorEdge && bs.coin(1, 3)) {
             // Intentional zone escape trap (exercises SZSM E4001 error paths!)
@@ -798,7 +841,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
         out << "    var ctr = Counter.make(G_RO + G_RW)\n";
         out << "    ctr.bump(3)\n";
         out << "    acc += ctr.get() + cfg_calc(acc, scale=3)\n";
-        out << "    defer if acc > 0:\n        acc += 0\n";
+        out << "    defer if acc > 0 {\n        acc += 0\n    }\n";
     }
     if (genTuplesPipe) {
         out << "    tup := (acc, (acc + 1, true))\n";
@@ -835,9 +878,9 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
         case 1: out << "    immut_v := 5\n    immut_v = 6\n"; break;
         case 2: out << "    _ := undeclared_ident_xyz + 1\n"; break;
         case 3: out << "    _ := vec_norm(123)\n"; break;
-        case 4: out << "    acc += match acc:\n        case 1: 2\n"; break;
+        case 4: out << "    acc += match acc {\n        case 1: 2\n    }\n"; break;
         case 5: out << "    var fbad: f64 = 1.0\n    _ := fbad & 1.0\n"; break;
-        case 6: out << "    @unroll(999999) for i in 0..4:\n        acc += i\n"; break;
+        case 6: out << "    @unroll(999999) for i in 0..4 {\n        acc += i\n    }\n"; break;
         case 7: out << "    break\n"; break;
         case 8: out << "    continue @missing_lbl\n"; break;
         case 9: out << "    _ := Vec2 { x: 1 }\n"; break;
@@ -906,10 +949,17 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
         out << "        case acc > 10: 1\n        case acc < 0: -1\n        else: 0\n";
         out << closeBlk("    ");
     }
+    if (genErrHandling) {
+        out << "    acc += fuzz_run_errs(acc)\n";
+    }
+    if (genMetaReflect) {
+        out << "    mr := MetaRec { a: acc, b: 3i32, flag: true }\n";
+        out << "    acc += meta_sum(&mr)\n";
+    }
     if (bs.coin(1, 4)) {
         out << "    @outer: for i in 0..4" << openBlk();
         out << "        for j in 0..4" << openBlk();
-        out << "            if i + j > 4:\n                break @outer\n";
+        out << "            if i + j > 4 {\n                break @outer\n            }\n";
         out << "            acc += j\n";
         out << closeBlk("        ");
         out << closeBlk("    ");

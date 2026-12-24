@@ -1190,23 +1190,46 @@ struct CExtractContext {
         case CXType_Char_U:
         case CXType_Char_S:
             return CTypeRef::prim(CTypeRef::Kind::U8);
+        case CXType_Char16:
+            return CTypeRef::prim(CTypeRef::Kind::U16);
+        case CXType_Char32:
+            return CTypeRef::prim(CTypeRef::Kind::U32);
+        case CXType_WChar: {
+            const long long wsz = clang_Type_getSizeOf(canon);
+            if (wsz == 2) return CTypeRef::prim(CTypeRef::Kind::U16);
+            if (wsz == 4) return CTypeRef::prim(CTypeRef::Kind::I32);
+            return mapIntegerSize(wsz, /*isSigned=*/false);
+        }
         case CXType_Short:
         case CXType_Int:
         case CXType_Long:
         case CXType_LongLong:
-        case CXType_Int128:
             return mapIntegerSize(clang_Type_getSizeOf(canon), /*isSigned=*/true);
+        case CXType_Int128: {
+            const long long sz = clang_Type_getSizeOf(canon);
+            if (sz == 16 && inStructField) {
+                return CTypeRef::arr(CTypeRef::prim(CTypeRef::Kind::U8), 16ULL);
+            }
+            return mapIntegerSize(sz, /*isSigned=*/true);
+        }
         case CXType_UShort:
         case CXType_UInt:
         case CXType_ULong:
         case CXType_ULongLong:
-        case CXType_UInt128:
             return mapIntegerSize(clang_Type_getSizeOf(canon), /*isSigned=*/false);
+        case CXType_UInt128: {
+            const long long sz = clang_Type_getSizeOf(canon);
+            if (sz == 16 && inStructField) {
+                return CTypeRef::arr(CTypeRef::prim(CTypeRef::Kind::U8), 16ULL);
+            }
+            return mapIntegerSize(sz, /*isSigned=*/false);
+        }
         case CXType_Float:
             return CTypeRef::prim(CTypeRef::Kind::F32);
         case CXType_Double:
             return CTypeRef::prim(CTypeRef::Kind::F64);
         case CXType_Half:
+        case CXType_Float16:
             if (inStructField) {
                 return CTypeRef::prim(CTypeRef::Kind::U16);
             }
@@ -1835,6 +1858,33 @@ struct CExtractContext {
                     break;
                 }
             }
+            // Allow an optional leading C cast `(type_name [*])` before the forwarded call,
+            // common in OpenSSL, zlib, and POSIX wrapper macros (e.g. `(int)BIO_ctrl(...)`).
+            if (b < e && fm.bodyToks[b] == "(") {
+                size_t closeCast = b + 1;
+                int cDepth = 1;
+                while (closeCast < e && cDepth > 0) {
+                    if (fm.bodyToks[closeCast] == "(") ++cDepth;
+                    else if (fm.bodyToks[closeCast] == ")") --cDepth;
+                    if (cDepth > 0) ++closeCast;
+                }
+                if (cDepth == 0 && closeCast + 3 < e && fm.bodyToks[closeCast + 2] == "(" &&
+                    fm.bodyToks[e - 1] == ")") {
+                    bool looksLikeCast = (closeCast > b + 1);
+                    for (size_t ci = b + 1; ci < closeCast; ++ci) {
+                        const std::string &ct = fm.bodyToks[ci];
+                        if (ct != "*" && ct != "const" && ct != "unsigned" && ct != "signed" &&
+                            ct != "long" && ct != "short" && ct != "struct" && ct != "enum" &&
+                            !isValidStagIdent(ct)) {
+                            looksLikeCast = false;
+                            break;
+                        }
+                    }
+                    if (looksLikeCast) {
+                        b = closeCast + 1;
+                    }
+                }
+            }
             if (e - b < 3 || fm.bodyToks[b + 1] != "(" || fm.bodyToks[e - 1] != ")") {
                 continue;
             }
@@ -1890,11 +1940,43 @@ struct CExtractContext {
                 int matchedSlot = -1;
                 for (size_t j = 0; j < argLists.size(); ++j) {
                     const auto &atoks = argLists[j];
-                    // Strip outer parens around argument expression.
+                    // Strip balanced outer parens and optional leading C cast `(type *)(mp)` around param.
+                    auto stripOuterBalanced = [&](size_t &lo, size_t &hi) {
+                        while (hi - lo >= 2 && atoks[lo] == "(" && atoks[hi - 1] == ")") {
+                            int d = 0;
+                            bool wraps = true;
+                            for (size_t idx = lo; idx < hi; ++idx) {
+                                if (atoks[idx] == "(") ++d;
+                                else if (atoks[idx] == ")") {
+                                    --d;
+                                    if (d == 0 && idx + 1 < hi) {
+                                        wraps = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (wraps && d == 0) {
+                                ++lo;
+                                --hi;
+                            } else {
+                                break;
+                            }
+                        }
+                    };
                     size_t ab = 0, ae = atoks.size();
-                    while (ae - ab >= 2 && atoks[ab] == "(" && atoks[ae - 1] == ")") {
-                        ++ab;
-                        --ae;
+                    stripOuterBalanced(ab, ae);
+                    if (ab < ae && atoks[ab] == "(") {
+                        size_t cc = ab + 1;
+                        int cd = 1;
+                        while (cc < ae && cd > 0) {
+                            if (atoks[cc] == "(") ++cd;
+                            else if (atoks[cc] == ")") --cd;
+                            if (cd > 0) ++cc;
+                        }
+                        if (cd == 0 && cc + 1 < ae) {
+                            ab = cc + 1;
+                            stripOuterBalanced(ab, ae);
+                        }
                     }
                     if (ae - ab == 1 && atoks[ab] == mp) {
                         matchedSlot = static_cast<int>(j);
@@ -1944,39 +2026,56 @@ struct CExtractContext {
     }
 
     void resolvePostPassAliasesAndStdio() {
-        // Resolve single-identifier aliases to functions, enums, or already-evaluated macros;
-        // anything remaining is forwarded to the Clang constant-expression probe.
-        for (const auto &[aliasName, targetName] : identAliasMacros) {
-            if (auto fit = fnNameToIndex.find(targetName); fit != fnNameToIndex.end()) {
-                if (fnNameToIndex.find(aliasName) == fnNameToIndex.end()) {
-                    CFunctionDecl copy = mod.functions[fit->second];
-                    copy.name = aliasName;
-                    fnNameToIndex.emplace(aliasName, mod.functions.size());
-                    seenFunctions.insert(aliasName);
-                    mod.functions.push_back(std::move(copy));
+        // Resolve single-identifier aliases to functions, enums, or already-evaluated macros
+        // using multi-pass fixed-point resolution (handles chained `#define A B`, `#define B C`).
+        std::vector<std::pair<std::string, std::string>> pending = identAliasMacros;
+        for (int pass = 0; pass < 4 && !pending.empty(); ++pass) {
+            std::vector<std::pair<std::string, std::string>> nextPending;
+            bool progressed = false;
+            for (const auto &[aliasName, targetName] : pending) {
+                if (auto fit = fnNameToIndex.find(targetName); fit != fnNameToIndex.end()) {
+                    if (fnNameToIndex.find(aliasName) == fnNameToIndex.end()) {
+                        CFunctionDecl copy = mod.functions[fit->second];
+                        copy.name = aliasName;
+                        fnNameToIndex.emplace(aliasName, mod.functions.size());
+                        seenFunctions.insert(aliasName);
+                        mod.functions.push_back(std::move(copy));
+                    }
+                    progressed = true;
+                    continue;
                 }
-                continue;
+                if (auto mit = macroNameToIndex.find(targetName); mit != macroNameToIndex.end()) {
+                    if (macroNameToIndex.find(aliasName) == macroNameToIndex.end()) {
+                        CMacroConstDecl copy = mod.macroConsts[mit->second];
+                        copy.name = aliasName;
+                        macroNameToIndex.emplace(aliasName, mod.macroConsts.size());
+                        mod.macroConsts.push_back(std::move(copy));
+                    }
+                    progressed = true;
+                    continue;
+                }
+                if (auto eit = enumNameToIndex.find(targetName); eit != enumNameToIndex.end()) {
+                    if (enumNameToIndex.find(aliasName) == enumNameToIndex.end()) {
+                        CEnumConstDecl copy = mod.enumConsts[eit->second];
+                        copy.name = aliasName;
+                        enumNameToIndex.emplace(aliasName, mod.enumConsts.size());
+                        mod.enumConsts.push_back(std::move(copy));
+                    }
+                    progressed = true;
+                    continue;
+                }
+                nextPending.emplace_back(aliasName, targetName);
             }
-            if (auto mit = macroNameToIndex.find(targetName); mit != macroNameToIndex.end()) {
-                CMacroConstDecl copy = mod.macroConsts[mit->second];
-                copy.name = aliasName;
-                macroNameToIndex.emplace(aliasName, mod.macroConsts.size());
-                mod.macroConsts.push_back(std::move(copy));
-                continue;
-            }
-            if (auto eit = enumNameToIndex.find(targetName); eit != enumNameToIndex.end()) {
-                CEnumConstDecl copy = mod.enumConsts[eit->second];
-                copy.name = aliasName;
-                enumNameToIndex.emplace(aliasName, mod.enumConsts.size());
-                mod.enumConsts.push_back(std::move(copy));
-                continue;
-            }
+            pending = std::move(nextPending);
+            if (!progressed) break;
+        }
+        for (const auto &[aliasName, /*targetName*/ _unused] : pending) {
             priorityMacros.push_back(aliasName);
         }
 
         // Cross-platform `<stdio.h>` stream accessors (`c_stdin`, `c_stdout`, `c_stderr`):
-        // Windows UCRT defines `stdin`/`stdout`/`stderr` as macro calls (`__acrt_iob_func(N)`),
-        // while POSIX defines them as `extern FILE*`. Synthesizing zero-overhead inline accessors
+        // Windows UCRT and macOS define `stdin`/`stdout`/`stderr` as macros, while POSIX/musl
+        // may expose them as `extern FILE*` globals. Synthesizing zero-overhead inline accessors
         // lets Stag code access `stdio.c_stdout()` identically on Windows, Linux, and macOS.
         std::optional<uint32_t> fileRecIdx;
         for (uint32_t i = 0; i < mod.records.size(); ++i) {
@@ -1993,7 +2092,10 @@ struct CExtractContext {
                 }
             }
         }
-        if (fileRecIdx.has_value() && (sawStdinMacro || sawStdoutMacro || sawStderrMacro)) {
+        const bool hasStdin = sawStdinMacro || (seenGlobals.count("stdin") != 0);
+        const bool hasStdout = sawStdoutMacro || (seenGlobals.count("stdout") != 0);
+        const bool hasStderr = sawStderrMacro || (seenGlobals.count("stderr") != 0);
+        if (fileRecIdx.has_value() && (hasStdin || hasStdout || hasStderr)) {
             auto addStdStream = [&](const char *helperName, const char *cExpr) {
                 if (fnNameToIndex.find(helperName) != fnNameToIndex.end()) return;
                 CFunctionDecl fn;
@@ -2010,9 +2112,9 @@ struct CExtractContext {
                 seenFunctions.insert(helperName);
                 mod.functions.push_back(std::move(fn));
             };
-            if (sawStdinMacro) addStdStream("c_stdin", "stdin");
-            if (sawStdoutMacro) addStdStream("c_stdout", "stdout");
-            if (sawStderrMacro) addStdStream("c_stderr", "stderr");
+            if (hasStdin) addStdStream("c_stdin", "stdin");
+            if (hasStdout) addStdStream("c_stdout", "stdout");
+            if (hasStderr) addStdStream("c_stderr", "stderr");
         }
 
         // Cross-platform `<errno.h>` accessors (`c_errno() -> i32`, `c_set_errno(v: i32)`).

@@ -23,6 +23,12 @@
 #include <functional>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace stag_inst {
 
@@ -182,8 +188,28 @@ inline bool extractBundleEntry(std::ifstream &ifs, const BundleEntry &entry,
     }
     ofs.close();
 
+    // Best-effort cleanup of any stale .stagold file left by a prior live upgrade.
+    const fs::path oldFile = destFile.string() + ".stagold";
+    fs::remove(oldFile, ec);
+    ec.clear();
+
     fs::remove(destFile, ec);
     ec.clear();
+#ifdef _WIN32
+    // On Windows, running binaries/DLLs (e.g. stag-lsp.exe in VS Code) cannot be deleted,
+    // but CAN be renamed in place while running; rename out of the way and schedule cleanup.
+    if (fs::exists(destFile, ec)) {
+        ec.clear();
+        const std::wstring dstW = destFile.wstring();
+        const std::wstring oldW = oldFile.wstring();
+        const std::wstring tmpW = tmpFile.wstring();
+        MoveFileExW(dstW.c_str(), oldW.c_str(), MOVEFILE_REPLACE_EXISTING);
+        MoveFileExW(oldW.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        if (MoveFileExW(tmpW.c_str(), dstW.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            return true;
+        }
+    }
+#endif
     fs::rename(tmpFile, destFile, ec);
     if (ec) {
         // Fallback: direct copy overwrite if rename failed across filesystems.

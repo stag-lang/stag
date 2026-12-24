@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <functional>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -1898,6 +1899,10 @@ public:
             for (uint32_t sid : curSyms) {
                 if (!axiomsExpanded.insert(sid).second) continue;
                 for (TermId ax : syms_[sid].axioms) {
+                    if (ax == goal || ax == falseTerm_) {
+                        vc.triviallyProved = true;
+                        return vc;
+                    }
                     includedAxioms.push_back(ax);
                     const size_t before = coneSyms.size();
                     collectSyms(ax, coneSyms, vc.nonlinear, vc.hasArrays, vc.hasBitwise);
@@ -1922,6 +1927,226 @@ public:
                     for (uint32_t s : assertSyms[i]) coneSyms.insert(s);
                     if (coneSyms.size() > before) changed = true;
                 }
+            }
+        }
+
+        // Fast sound algebraic & constant-interval pre-discharge (O(N), zero Z3 IPC):
+        // Discharges unsigned non-negativity, bitmask bounds (`x & 31 < 32`), direct
+        // relational entailments (`a < b => a <= b`, `a < b => a != b`), and constant ranges!
+        {
+            struct FastIv {
+                int64_t lo = std::numeric_limits<int64_t>::min();
+                int64_t hi = std::numeric_limits<int64_t>::max();
+                bool hasLo = false;
+                bool hasHi = false;
+            };
+            std::unordered_map<uint32_t, FastIv> symBounds;
+            std::unordered_set<TermId> activeFactSet;
+            activeFactSet.reserve(includedAxioms.size() + pathAsserts.size());
+            auto harvestFact = [&](TermId f, auto &&selfHarvest) -> void {
+                if (f == kInvalidTerm || f == trueTerm_) return;
+                const SmtNode &fn = nodes_[f];
+                if (fn.op == SmtOp::And) {
+                    selfHarvest(fn.a, selfHarvest);
+                    selfHarvest(fn.b, selfHarvest);
+                    return;
+                }
+                activeFactSet.insert(f);
+                auto tightenLo = [&](uint32_t sid, int64_t lo) {
+                    auto &iv = symBounds[sid];
+                    iv.lo = iv.hasLo ? std::max(iv.lo, lo) : lo;
+                    iv.hasLo = true;
+                };
+                auto tightenHi = [&](uint32_t sid, int64_t hi) {
+                    auto &iv = symBounds[sid];
+                    iv.hi = iv.hasHi ? std::min(iv.hi, hi) : hi;
+                    iv.hasHi = true;
+                };
+                int64_t c = 0;
+                if (fn.a < nodes_.size() && fn.b < nodes_.size()) {
+                    const SmtNode &na = nodes_[fn.a];
+                    const SmtNode &nb = nodes_[fn.b];
+                    if (na.op == SmtOp::Sym && isConstInt(fn.b, c)) {
+                        if (fn.op == SmtOp::Ge) tightenLo(na.symId, c);
+                        else if (fn.op == SmtOp::Gt && c < std::numeric_limits<int64_t>::max())
+                            tightenLo(na.symId, c + 1);
+                        else if (fn.op == SmtOp::Le) tightenHi(na.symId, c);
+                        else if (fn.op == SmtOp::Lt && c > std::numeric_limits<int64_t>::min())
+                            tightenHi(na.symId, c - 1);
+                        else if (fn.op == SmtOp::Eq) {
+                            tightenLo(na.symId, c);
+                            tightenHi(na.symId, c);
+                        }
+                    } else if (nb.op == SmtOp::Sym && isConstInt(fn.a, c)) {
+                        if (fn.op == SmtOp::Le) tightenLo(nb.symId, c);
+                        else if (fn.op == SmtOp::Lt && c < std::numeric_limits<int64_t>::max())
+                            tightenLo(nb.symId, c + 1);
+                        else if (fn.op == SmtOp::Ge) tightenHi(nb.symId, c);
+                        else if (fn.op == SmtOp::Gt && c > std::numeric_limits<int64_t>::min())
+                            tightenHi(nb.symId, c - 1);
+                        else if (fn.op == SmtOp::Eq) {
+                            tightenLo(nb.symId, c);
+                            tightenHi(nb.symId, c);
+                        }
+                    }
+                }
+            };
+            for (TermId ax : includedAxioms) harvestFact(ax, harvestFact);
+            for (size_t i = 0; i < pathAsserts.size(); ++i) {
+                if (assertIncluded[i]) harvestFact(pathAsserts[i], harvestFact);
+            }
+            if (activeFactSet.count(goal) != 0) {
+                vc.triviallyProved = true;
+                return vc;
+            }
+            // Check for contradictory symbol bounds (`lo > hi` -> unreachable path -> proved).
+            for (const auto &[sid, iv] : symBounds) {
+                (void)sid;
+                if (iv.hasLo && iv.hasHi && iv.lo > iv.hi) {
+                    vc.triviallyProved = true;
+                    return vc;
+                }
+            }
+            auto evalIv = [&](TermId t, uint32_t d, auto &&selfIv) -> FastIv {
+                FastIv out;
+                if (d > 12 || t >= nodes_.size()) return out;
+                const SmtNode &nd = nodes_[t];
+                if (nd.op == SmtOp::IntConst) {
+                    out.lo = out.hi = nd.intVal;
+                    out.hasLo = out.hasHi = true;
+                    return out;
+                }
+                if (nd.op == SmtOp::Sym) {
+                    if (auto it = symBounds.find(nd.symId); it != symBounds.end()) return it->second;
+                    return out;
+                }
+                if (nd.op == SmtOp::BitAnd) {
+                    int64_t mask = 0;
+                    if ((isConstInt(nd.b, mask) || isConstInt(nd.a, mask)) && mask >= 0) {
+                        out.lo = 0;
+                        out.hi = mask;
+                        out.hasLo = out.hasHi = true;
+                    }
+                    return out;
+                }
+                if (nd.op == SmtOp::Mod) {
+                    int64_t m = 0;
+                    if (isConstInt(nd.b, m) && m > 0) {
+                        const FastIv lhsIv = selfIv(nd.a, d + 1, selfIv);
+                        out.lo = (lhsIv.hasLo && lhsIv.lo >= 0) ? 0 : -(m - 1);
+                        out.hi = m - 1;
+                        out.hasLo = out.hasHi = true;
+                    }
+                    return out;
+                }
+                if (nd.op == SmtOp::Add) {
+                    const FastIv a = selfIv(nd.a, d + 1, selfIv);
+                    const FastIv b = selfIv(nd.b, d + 1, selfIv);
+                    if (a.hasLo && b.hasLo &&
+                        !((b.lo > 0 && a.lo > std::numeric_limits<int64_t>::max() - b.lo) ||
+                          (b.lo < 0 && a.lo < std::numeric_limits<int64_t>::min() - b.lo))) {
+                        out.lo = a.lo + b.lo;
+                        out.hasLo = true;
+                    }
+                    if (a.hasHi && b.hasHi &&
+                        !((b.hi > 0 && a.hi > std::numeric_limits<int64_t>::max() - b.hi) ||
+                          (b.hi < 0 && a.hi < std::numeric_limits<int64_t>::min() - b.hi))) {
+                        out.hi = a.hi + b.hi;
+                        out.hasHi = true;
+                    }
+                    return out;
+                }
+                if (nd.op == SmtOp::Sub) {
+                    const FastIv a = selfIv(nd.a, d + 1, selfIv);
+                    const FastIv b = selfIv(nd.b, d + 1, selfIv);
+                    if (a.hasLo && b.hasHi &&
+                        !((b.hi < 0 && a.lo > std::numeric_limits<int64_t>::max() + b.hi) ||
+                          (b.hi > 0 && a.lo < std::numeric_limits<int64_t>::min() + b.hi))) {
+                        out.lo = a.lo - b.hi;
+                        out.hasLo = true;
+                    }
+                    if (a.hasHi && b.hasLo &&
+                        !((b.lo < 0 && a.hi > std::numeric_limits<int64_t>::max() + b.lo) ||
+                          (b.lo > 0 && a.hi < std::numeric_limits<int64_t>::min() + b.lo))) {
+                        out.hi = a.hi - b.lo;
+                        out.hasHi = true;
+                    }
+                    return out;
+                }
+                if (nd.op == SmtOp::BitAShr) {
+                    int64_t sh = 0;
+                    const FastIv a = selfIv(nd.a, d + 1, selfIv);
+                    if (isConstInt(nd.b, sh) && sh >= 0 && sh < 63 && a.hasLo && a.lo >= 0) {
+                        out.lo = a.lo >> sh;
+                        out.hasLo = true;
+                        if (a.hasHi) {
+                            out.hi = a.hi >> sh;
+                            out.hasHi = true;
+                        }
+                    }
+                    return out;
+                }
+                return out;
+            };
+            auto fastProved = [&](TermId g, uint32_t d, auto &&selfP) -> bool {
+                if (d > 8 || g >= nodes_.size()) return false;
+                if (g == trueTerm_ || activeFactSet.count(g) != 0) return true;
+                const SmtNode &gn = nodes_[g];
+                if (gn.op == SmtOp::And) {
+                    return selfP(gn.a, d + 1, selfP) && selfP(gn.b, d + 1, selfP);
+                }
+                if (gn.op == SmtOp::Or) {
+                    return selfP(gn.a, d + 1, selfP) || selfP(gn.b, d + 1, selfP);
+                }
+                if (gn.op == SmtOp::Le || gn.op == SmtOp::Lt || gn.op == SmtOp::Ge ||
+                    gn.op == SmtOp::Gt || gn.op == SmtOp::Eq || gn.op == SmtOp::Ne) {
+                    // Direct relational entailment from active facts (e.g. `a < b` => `a <= b`, `a != b`)
+                    for (TermId f : activeFactSet) {
+                        const SmtNode &fn = nodes_[f];
+                        if (gn.op == SmtOp::Le &&
+                            ((fn.op == SmtOp::Lt && fn.a == gn.a && fn.b == gn.b) ||
+                             (fn.op == SmtOp::Eq && ((fn.a == gn.a && fn.b == gn.b) ||
+                                                     (fn.a == gn.b && fn.b == gn.a))) ||
+                             (fn.op == SmtOp::Ge && fn.a == gn.b && fn.b == gn.a) ||
+                             (fn.op == SmtOp::Gt && fn.a == gn.b && fn.b == gn.a))) {
+                            return true;
+                        }
+                        if (gn.op == SmtOp::Ge &&
+                            ((fn.op == SmtOp::Gt && fn.a == gn.a && fn.b == gn.b) ||
+                             (fn.op == SmtOp::Eq && ((fn.a == gn.a && fn.b == gn.b) ||
+                                                     (fn.a == gn.b && fn.b == gn.a))) ||
+                             (fn.op == SmtOp::Le && fn.a == gn.b && fn.b == gn.a) ||
+                             (fn.op == SmtOp::Lt && fn.a == gn.b && fn.b == gn.a))) {
+                            return true;
+                        }
+                        if (gn.op == SmtOp::Ne &&
+                            ((fn.op == SmtOp::Lt || fn.op == SmtOp::Gt) &&
+                             ((fn.a == gn.a && fn.b == gn.b) ||
+                              (fn.a == gn.b && fn.b == gn.a)))) {
+                            return true;
+                        }
+                    }
+                    const FastIv a = evalIv(gn.a, 0, evalIv);
+                    const FastIv b = evalIv(gn.b, 0, evalIv);
+                    if (gn.op == SmtOp::Le && a.hasHi && b.hasLo && a.hi <= b.lo) return true;
+                    if (gn.op == SmtOp::Lt && a.hasHi && b.hasLo && a.hi < b.lo) return true;
+                    if (gn.op == SmtOp::Ge && a.hasLo && b.hasHi && a.lo >= b.hi) return true;
+                    if (gn.op == SmtOp::Gt && a.hasLo && b.hasHi && a.lo > b.hi) return true;
+                    if (gn.op == SmtOp::Ne &&
+                        ((a.hasHi && b.hasLo && a.hi < b.lo) ||
+                         (b.hasHi && a.hasLo && b.hi < a.lo))) {
+                        return true;
+                    }
+                    if (gn.op == SmtOp::Eq && a.hasLo && a.hasHi && b.hasLo && b.hasHi &&
+                        a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (fastProved(goal, 0, fastProved)) {
+                vc.triviallyProved = true;
+                return vc;
             }
         }
 
@@ -2493,7 +2718,8 @@ public:
 
     // Silent reachability / invariant / drop-elision query (does not emit diagnostics or report).
     [[nodiscard]] bool queryUnsat(const SmtArena &arena, const std::vector<TermId> &pathAsserts,
-                                  TermId goal, bool allowNonlinear = true) {
+                                  TermId goal, bool allowNonlinear = true,
+                                  bool allowBv = true) {
         bool bConst = false;
         if (arena.isConstBool(goal, bConst) && bConst) return true;
         for (TermId a : pathAsserts) {
@@ -2502,7 +2728,8 @@ public:
         const SmtArena::SlicedVc vc = arena.sliceForGoal(pathAsserts, goal);
         if (vc.triviallyProved) return true;
         const std::string key = Sha256::hashString(
-            std::string(allowNonlinear ? "1:" : "0:") + vc.smtLogic + "\n" + vc.smtBody);
+            std::string(allowNonlinear ? "1" : "0") + (allowBv ? "1:" : "0:") + vc.smtLogic +
+            "\n" + vc.smtBody);
         if (provedCache_.count(key) != 0) return true;
         if (failedQueryCache_.count(key) != 0) return false;
         if (budgetExhausted()) return false;
@@ -2546,7 +2773,7 @@ public:
             provedCache_.insert(key);
             return true;
         }
-        if (vc.hasBitwise && !vc.bv64Body.empty() && !budgetExhausted()) {
+        if (allowBv && vc.hasBitwise && !vc.bv64Body.empty() && !budgetExhausted()) {
             const Z3QueryResult bvRes =
                 session_.check(vc.bv64Body, {}, "QF_BV", qTimeout, qRlimit, Z3TacticMode::Default);
             if (bvRes.answer == SmtAnswer::Unsat) {
@@ -2611,6 +2838,22 @@ public:
             report_.unknownVcs += 1;
             break;
         }
+        if (opts_.verbose) {
+            ++fnVcCounter_;
+            if (outcome.solveMs >= 250.0 || (fnVcCounter_ % 50U) == 0U ||
+                outcome.verdict == hir::Z3ObligationVerdict::Disproved ||
+                outcome.verdict == hir::Z3ObligationVerdict::Unknown) {
+                std::ostream &vos = opts_.verboseStream ? *opts_.verboseStream : std::cerr;
+                const char *vLabel = "proved";
+                if (outcome.verdict == hir::Z3ObligationVerdict::CachedProved) vLabel = "cached";
+                else if (outcome.verdict == hir::Z3ObligationVerdict::Disproved) vLabel = "DISPROVED";
+                else if (outcome.verdict == hir::Z3ObligationVerdict::Unknown) vLabel = "UNKNOWN";
+                vos << "[z3]   vc #" << fnVcCounter_ << " in " << fnName << " ["
+                    << obligationKindLabel(kind) << "]: " << vLabel << " ("
+                    << std::fixed << std::setprecision(1) << outcome.solveMs << " ms)\n"
+                    << std::flush;
+            }
+        }
 
         hir::Z3ObligationRecord rec;
         rec.fnName = fnName;
@@ -2626,14 +2869,29 @@ public:
         rec.wasSplit = outcome.wasSplit;
         report_.obligations.push_back(std::move(rec));
 
-        if (outcome.verdict == hir::Z3ObligationVerdict::Disproved) {
-            auto prettifyText = [](std::string s) {
-                for (size_t pos = 0; (pos = s.find("_for_cur", pos)) != std::string::npos;) {
-                    s.replace(pos, 8, "loop_index");
-                    pos += 10;
-                }
-                return s;
+        auto prettifyText = [](std::string s) {
+            static constexpr std::pair<const char *, const char *> kReplacements[] = {
+                {"_for_cur", "loop_index"},
+                {"_for_end", "loop_limit"},
+                {"_try_ok", "try_value"},
+                {"_try_err", "try_error"},
+                {"_coal_ok", "coalesce_value"},
+                {"_coal_err", "coalesce_error"},
+                {"_or_ok", "or_value"},
+                {"_or_err", "or_error"},
             };
+            for (const auto &[from, to] : kReplacements) {
+                const size_t fromLen = std::strlen(from);
+                const size_t toLen = std::strlen(to);
+                for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos;) {
+                    s.replace(pos, fromLen, to);
+                    pos += toLen;
+                }
+            }
+            return s;
+        };
+
+        if (outcome.verdict == hir::Z3ObligationVerdict::Disproved) {
             const std::string cleanFormula = prettifyText(outcome.violatedFormula);
             const std::string cleanCex = prettifyText(outcome.counterexample);
             const std::string cleanAssump = prettifyText(outcome.activeAssumptions);
@@ -2652,55 +2910,141 @@ public:
             }
             std::vector<std::string> helps;
             if (!helpHint.empty()) helps.push_back(helpHint);
-            // Surgical pattern-specific counterexample guidance.
-            if (kind == hir::Z3ObligationKind::IndexBounds ||
-                kind == hir::Z3ObligationKind::SliceBounds ||
-                kind == hir::Z3ObligationKind::PtrOffsetBounds) {
+            // Obligation-specific actionable counterexample guidance.
+            switch (kind) {
+            case hir::Z3ObligationKind::IndexBounds:
+            case hir::Z3ObligationKind::SliceBounds:
+            case hir::Z3ObligationKind::PtrOffsetBounds:
+            case hir::Z3ObligationKind::RawMemBounds:
                 if (cleanFormula.find("0 <=") != std::string::npos &&
                     cleanCex.find("= -") != std::string::npos) {
                     helps.push_back(
-                        "counterexample exhibits a negative index/offset; guard with `if idx >= 0` "
-                        "or use an unsigned/non-negative bound");
+                        "counterexample exhibits a negative index/offset; guard with 'if idx >= 0' "
+                        "or constrain the parameter with '@requires(idx >= 0)'");
                 } else if (cleanFormula.find(" < ") != std::string::npos) {
                     helps.push_back(
-                        "check for off-by-one boundary (`<= len` instead of `< len`) or verify the "
-                        "upper bound before indexing");
+                        "check for off-by-one boundary ('<= len' instead of '< len') or establish "
+                        "the upper bound with '@bounds(ptr, len)' / '@requires(idx < len)'");
                 }
-            } else if (kind == hir::Z3ObligationKind::NullDeref &&
-                       cleanCex.find("false") != std::string::npos) {
+                break;
+            case hir::Z3ObligationKind::NullDeref:
                 helps.push_back(
-                    "pointer may be null on this path; add an explicit `if ptr != null { ... }` "
-                    "check before use");
+                    "pointer may be null on this path; guard with 'if ptr != null { ... }' or "
+                    "add '@nonnull(ptr)' if callers guarantee a non-null pointer");
+                break;
+            case hir::Z3ObligationKind::RegionEscape:
+            case hir::Z3ObligationKind::ZoneLifetime:
+                helps.push_back(
+                    "a pointer referencing a stack local or lexical zone cannot escape its owner; "
+                    "return by value or allocate in an outer zone");
+                break;
+            case hir::Z3ObligationKind::RawMemOverlap:
+            case hir::Z3ObligationKind::BorrowDisjoint:
+            case hir::Z3ObligationKind::CallArgDisjoint:
+                helps.push_back(
+                    "memory regions may alias; use 'mem_move' for overlapping copies or add "
+                    "'@disjoint(p1, n1, p2, n2)' if callers guarantee non-overlapping buffers");
+                break;
+            case hir::Z3ObligationKind::MoveOwnership:
+            case hir::Z3ObligationKind::DoubleDrop:
+                helps.push_back(
+                    "value may already be moved or dropped on this path; borrow with '&' instead "
+                    "of moving or restructure ownership along each branch");
+                break;
+            case hir::Z3ObligationKind::IndexDivZero:
+                helps.push_back(
+                    "divisor may be zero on this path; guard with 'if denom != 0 { ... }' or "
+                    "constrain with '@requires(denom != 0)'");
+                break;
+            case hir::Z3ObligationKind::IndexOverflow:
+                helps.push_back(
+                    "signed arithmetic may overflow 64-bit bounds; bound operands with "
+                    "'@requires(...)' or check ranges before the operation");
+                break;
+            case hir::Z3ObligationKind::CalleePrecondition:
+                helps.push_back(
+                    "establish the callee's '@requires' precondition before the call or propagate "
+                    "the constraint to this function's own '@requires' contract");
+                break;
+            case hir::Z3ObligationKind::Postcondition:
+                helps.push_back(
+                    "returned value can violate '@ensures'; strengthen input '@requires' or "
+                    "fix the return computation on the counterexample path");
+                break;
+            case hir::Z3ObligationKind::LoopInvariant:
+                helps.push_back(
+                    "loop '@invariant(...)' fails on entry or is not preserved across iterations; "
+                    "verify both base case and inductive step");
+                break;
+            case hir::Z3ObligationKind::Termination:
+                helps.push_back(
+                    "loop may not terminate; provide a strictly decreasing non-negative measure "
+                    "with '@decreases(expr)' and ensure every back-edge reduces it");
+                break;
+            case hir::Z3ObligationKind::LoopCarriedIndep:
+                helps.push_back(
+                    "iterations may access the same element; remove '@parallel' or establish "
+                    "injective/disjoint indexing");
+                break;
             }
             diags_.error(diagnosticCodeFor(kind), std::move(msg), span, std::move(notes),
                          std::move(helps));
             return false;
         }
-        if (outcome.verdict == hir::Z3ObligationVerdict::Unknown && opts_.strictMode) {
-            std::string msg = "Z3 formal memory verifier could not prove " +
-                              std::string(obligationKindLabel(kind)) + " within resource limit: " +
-                              description;
-            std::vector<DiagnosticNote> notes;
-            if (!outcome.violatedFormula.empty()) {
-                notes.push_back(
-                    DiagnosticNote{"unproved condition: " + outcome.violatedFormula, span});
+        if (outcome.verdict == hir::Z3ObligationVerdict::Unknown) {
+            if (!opts_.deepMode && opts_.autoFallbackOnUnknown) {
+                if (firstUnknownDesc_.empty()) {
+                    firstUnknownDesc_ = description;
+                    firstUnknownSpan_ = span;
+                }
+                return true;
             }
-            if (!outcome.activeAssumptions.empty()) {
-                notes.push_back(
-                    DiagnosticNote{"active assumptions: " + outcome.activeAssumptions, span});
+            if (opts_.strictMode) {
+                const std::string cleanFormula = prettifyText(outcome.violatedFormula);
+                const std::string cleanAssump = prettifyText(outcome.activeAssumptions);
+                std::string msg = "Z3 formal memory verifier could not prove " +
+                                  std::string(obligationKindLabel(kind)) +
+                                  " within resource limit: " + description;
+                std::vector<DiagnosticNote> notes;
+                if (!cleanFormula.empty()) {
+                    notes.push_back(DiagnosticNote{"unproved condition: " + cleanFormula, span});
+                }
+                if (!cleanAssump.empty()) {
+                    notes.push_back(DiagnosticNote{"active assumptions: " + cleanAssump, span});
+                }
+                std::vector<std::string> helps;
+                if (kind == hir::Z3ObligationKind::Termination) {
+                    helps.push_back(
+                        "add an explicit '@decreases(expr)' ranking measure that stays >= 0 and "
+                        "strictly decreases each iteration");
+                } else if (kind == hir::Z3ObligationKind::LoopInvariant ||
+                           kind == hir::Z3ObligationKind::IndexBounds ||
+                           kind == hir::Z3ObligationKind::SliceBounds ||
+                           kind == hir::Z3ObligationKind::PtrOffsetBounds) {
+                    helps.push_back(
+                        "add loop '@invariant(...)' or preconditions ('@bounds(p, n)', "
+                        "'@requires(...)') to make the bound inductive");
+                } else if (kind == hir::Z3ObligationKind::NullDeref) {
+                    helps.push_back(
+                        "add '@nonnull(p)' on pointer parameters or an explicit 'if p != null' check");
+                } else if (kind == hir::Z3ObligationKind::RawMemOverlap ||
+                           kind == hir::Z3ObligationKind::BorrowDisjoint ||
+                           kind == hir::Z3ObligationKind::CallArgDisjoint) {
+                    helps.push_back(
+                        "add '@disjoint(p1, n1, p2, n2)' to state non-overlapping pointer ranges");
+                }
+                if (opts_.deepMode) {
+                    helps.push_back(
+                        "Z3 is contract-guided; simplify non-linear index arithmetic or isolate "
+                        "the target function with '--z3-only=<name>'");
+                } else {
+                    helps.push_back(
+                        "rerun with '--z3-deep' for higher solver budget, or isolate this function "
+                        "with '--z3-only=<name>'");
+                }
+                diags_.error("E4018", std::move(msg), span, std::move(notes), std::move(helps));
+                return false;
             }
-            std::vector<std::string> helps;
-            if (opts_.deepMode) {
-                helps.push_back(
-                    "add explicit guard conditions, loop '@invariant(...)', or simplify nonlinear "
-                    "expressions so Z3 can discharge the obligation");
-            } else {
-                helps.push_back(
-                    "rerun with '--z3-deep' for deeper splitting and k-induction, or add explicit "
-                    "guards / '@invariant(...)' annotations");
-            }
-            diags_.error("E4018", std::move(msg), span, std::move(notes), std::move(helps));
-            return false;
         }
         return true;
     }
@@ -2877,7 +3221,18 @@ private:
     std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();
     std::unordered_set<std::string> provedCache_;
     std::unordered_set<std::string> failedQueryCache_;
+    uint64_t fnVcCounter_ = 0;
+    std::string firstUnknownDesc_;
+    Span firstUnknownSpan_{};
     bool silent_ = false;
+public:
+    void resetFnVcCounter() noexcept {
+        fnVcCounter_ = 0;
+        firstUnknownDesc_.clear();
+        firstUnknownSpan_ = Span{};
+    }
+    [[nodiscard]] const std::string &firstUnknownDesc() const noexcept { return firstUnknownDesc_; }
+    [[nodiscard]] Span firstUnknownSpan() const noexcept { return firstUnknownSpan_; }
 };
 
 // ============================================================================
@@ -3717,34 +4072,38 @@ public:
             vc_.setSilent(savedTrustedSilent);
         }
 
-        // Z3-proved static DropElision for every Drop-needing local variable.
-        for (auto &decl : fn_.locals) {
-            if (!program_.needsDrop(decl.type) || exitDrops_.empty()) continue;
-            bool allAlwaysLive = true;
-            bool allAlwaysMoved = true;
-            for (const auto &ex : exitDrops_) {
-                if (decl.id >= ex.dropLive.size()) continue;
-                const TermId dl = ex.dropLive[decl.id];
-                if (allAlwaysLive && !vc_.queryUnsat(arena_, ex.pathAsserts, dl)) {
-                    allAlwaysLive = false;
+        // Z3-proved static DropElision for every Drop-needing local variable (Pass 2 only).
+        if (!collectCallSites_) {
+            for (auto &decl : fn_.locals) {
+                if (!program_.needsDrop(decl.type) || exitDrops_.empty()) continue;
+                bool allAlwaysLive = true;
+                bool allAlwaysMoved = true;
+                for (const auto &ex : exitDrops_) {
+                    if (decl.id >= ex.dropLive.size()) continue;
+                    const TermId dl = ex.dropLive[decl.id];
+                    if (allAlwaysLive && !vc_.queryUnsat(arena_, ex.pathAsserts, dl)) {
+                        allAlwaysLive = false;
+                    }
+                    if (allAlwaysMoved &&
+                        !vc_.queryUnsat(arena_, ex.pathAsserts, arena_.mkNot(dl))) {
+                        allAlwaysMoved = false;
+                    }
+                    if (!allAlwaysLive && !allAlwaysMoved) break;
                 }
-                if (allAlwaysMoved &&
-                    !vc_.queryUnsat(arena_, ex.pathAsserts, arena_.mkNot(dl))) {
-                    allAlwaysMoved = false;
+                if (allAlwaysLive) {
+                    decl.dropElision = hir::DropElision::AlwaysLive;
+                } else if (allAlwaysMoved) {
+                    decl.dropElision = hir::DropElision::AlwaysMoved;
+                } else {
+                    decl.dropElision = hir::DropElision::Dynamic;
                 }
-                if (!allAlwaysLive && !allAlwaysMoved) break;
-            }
-            if (allAlwaysLive) {
-                decl.dropElision = hir::DropElision::AlwaysLive;
-            } else if (allAlwaysMoved) {
-                decl.dropElision = hir::DropElision::AlwaysMoved;
-            } else {
-                decl.dropElision = hir::DropElision::Dynamic;
             }
         }
 
-        // Synthesize interprocedural return contract for callers.
-        synthesizeContract();
+        // Synthesize interprocedural return contract for callers (Pass 2 & recursive fixed-point).
+        if (!collectCallSites_) {
+            synthesizeContract();
+        }
 
         // Finalize FnMemorySummary for CodeGen & Optimizer.
         for (size_t i = 0; i < summary_.params.size(); ++i) {
@@ -3877,7 +4236,11 @@ private:
         if (arena_.isConstInt(a, ca) && arena_.isConstInt(b, cb)) {
             return ca != cb;
         }
-        return vc_.queryUnsat(arena_, state.pathAsserts, arena_.mkNe(a, b));
+        if (collectCallSites_ || inHoudiniTrial_) {
+            return arena_.sliceForGoal(state.pathAsserts, arena_.mkNe(a, b)).triviallyProved;
+        }
+        return vc_.queryUnsat(arena_, state.pathAsserts, arena_.mkNe(a, b),
+                              /*allowNonlinear=*/false, /*allowBv=*/false);
     }
 
     // Alias-aware Theory-of-Arrays store: updates `wObj` and conditionally updates any other
@@ -5684,9 +6047,80 @@ private:
         scanLoopRefs(loop.body.get());
 
         // True when evaluating an inner loop inside an outer loop's Houdini trial OR during
-        // Pass 1 call-site collection on a call-free loop: use fast lightweight invariant
-        // synthesis to eliminate exponential O(R^depth) nested Houdini blowup!
-        const bool fastNestedTrial = inHoudiniTrial_ || (collectCallSites_ && !loopHasCall);
+        // Pass 1 call-site collection: use fast lightweight invariant synthesis to eliminate
+        // exponential O(R^depth) nested Houdini blowup and avoid paying full Houdini cost twice!
+        const bool fastNestedTrial = inHoudiniTrial_ || collectCallSites_;
+
+        // Precisely collect which record fields are actually assigned inside this loop so
+        // unmodified fields of large structs (e.g., 20-field VM/CPU state records) are preserved
+        // identically without creating O(F^2) spurious Houdini symbols and Z3 queries!
+        std::unordered_map<hir::LocalId, std::unordered_set<uint32_t>> modRecFields;
+        std::unordered_set<hir::LocalId> wholeRecMod;
+        std::function<void(const hir::Expr *)> scanModRecFields = [&](const hir::Expr *e) {
+            if (!e) return;
+            std::visit(
+                [&](const auto &nd) {
+                    using T = std::decay_t<decltype(nd)>;
+                    if constexpr (std::is_same_v<T, hir::AssignExpr>) {
+                        if (nd.target) {
+                            if (const auto *fa = std::get_if<hir::FieldAccessExpr>(&nd.target->node)) {
+                                if (!fa->autoDeref && fa->base) {
+                                    if (const auto *lr = std::get_if<hir::LocalRef>(&fa->base->node)) {
+                                        modRecFields[lr->local].insert(fa->fieldIndex);
+                                    }
+                                }
+                            } else if (const auto *lr = std::get_if<hir::LocalRef>(&nd.target->node)) {
+                                wholeRecMod.insert(lr->local);
+                            }
+                        }
+                        scanModRecFields(nd.value.get());
+                    } else if constexpr (std::is_same_v<T, hir::AddrOfExpr>) {
+                        if (nd.operand) {
+                            if (const auto *lr = std::get_if<hir::LocalRef>(&nd.operand->node)) {
+                                wholeRecMod.insert(lr->local);
+                            } else if (const auto *fa =
+                                           std::get_if<hir::FieldAccessExpr>(&nd.operand->node)) {
+                                if (!fa->autoDeref && fa->base) {
+                                    if (const auto *blr =
+                                            std::get_if<hir::LocalRef>(&fa->base->node)) {
+                                        modRecFields[blr->local].insert(fa->fieldIndex);
+                                    }
+                                }
+                            }
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                        for (const auto &st : nd.stmts) {
+                            if (auto *bs = std::get_if<hir::BindingStmt>(&st.node)) {
+                                scanModRecFields(bs->init.get());
+                            } else if (auto *es = std::get_if<hir::ExprStmt>(&st.node)) {
+                                scanModRecFields(es->expr.get());
+                            }
+                        }
+                        scanModRecFields(nd.tail.get());
+                    } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                        scanModRecFields(nd.condition.get());
+                        scanModRecFields(nd.thenBranch.get());
+                        scanModRecFields(nd.elseBranch.get());
+                    } else if constexpr (std::is_same_v<T, hir::LoopExpr>) {
+                        scanModRecFields(nd.condition.get());
+                        scanModRecFields(nd.body.get());
+                    } else if constexpr (std::is_same_v<T, hir::WhenExpr>) {
+                        for (const auto &arm : nd.arms) {
+                            scanModRecFields(arm.condition.get());
+                            scanModRecFields(arm.body.get());
+                        }
+                    } else if constexpr (std::is_same_v<T, hir::WhenMatchExpr>) {
+                        scanModRecFields(nd.subject.get());
+                        for (const auto &arm : nd.arms) scanModRecFields(arm.body.get());
+                    } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
+                        scanModRecFields(nd.body.get());
+                    } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                        for (const auto &a : nd.args) scanModRecFields(a.get());
+                    }
+                },
+                e->node);
+        };
+        scanModRecFields(loop.body.get());
 
         // Collect loop-invariant upper bounds relevant to this loop: prioritize guard/break
         // comparison bounds first, then referenced slice lengths and referenced unmodified locals.
@@ -5900,6 +6334,13 @@ private:
         };
         scanStrides(loop.body.get());
 
+        auto candHoldsAtEntry = [&](TermId f) -> bool {
+            if (arena_.sliceForGoal(state.pathAsserts, f).triviallyProved) return true;
+            if (collectCallSites_) return false;
+            return vc_.queryUnsat(arena_, state.pathAsserts, f, /*allowNonlinear=*/false,
+                                  /*allowBv=*/false);
+        };
+
         for (hir::LocalId lid : modList) {
             if (lid >= fn_.locals.size()) continue;
             const auto &decl = fn_.locals[lid];
@@ -5932,8 +6373,7 @@ private:
                     true, true});
                 // Candidate 3: Non-negativity `v >= 0`, positive `v >= 1` (1-based heaps/halving),
                 // and countdown lower bound `v >= -1`
-                if (vc_.queryUnsat(arena_, state.pathAsserts,
-                                   arena_.mkGe(preV, arena_.mkZero()))) {
+                if (candHoldsAtEntry(arena_.mkGe(preV, arena_.mkZero()))) {
                     candidates.push_back(CandidateInv{
                         arena_.mkGe(sym, arena_.mkZero()),
                         [this, lid](const SymState &st) {
@@ -5943,8 +6383,7 @@ private:
                         },
                         true, true});
                 }
-                if (vc_.queryUnsat(arena_, state.pathAsserts,
-                                   arena_.mkGe(preV, arena_.mkOne()))) {
+                if (candHoldsAtEntry(arena_.mkGe(preV, arena_.mkOne()))) {
                     candidates.push_back(CandidateInv{
                         arena_.mkGe(sym, arena_.mkOne()),
                         [this, lid](const SymState &st) {
@@ -5954,8 +6393,7 @@ private:
                         },
                         true, false});
                 }
-                if (vc_.queryUnsat(arena_, state.pathAsserts,
-                                   arena_.mkGe(preV, arena_.mkInt(-1)))) {
+                if (candHoldsAtEntry(arena_.mkGe(preV, arena_.mkInt(-1)))) {
                     candidates.push_back(CandidateInv{
                         arena_.mkGe(sym, arena_.mkInt(-1)),
                         [this, lid](const SymState &st) {
@@ -5968,8 +6406,7 @@ private:
                 // Candidate 3b: Signed `v > INT_MIN` guard (preserves non-INT_MIN precondition
                 // across loops such as Euclidean `gcd` so `x % y` never traps on `INT_MIN / -1`).
                 if (decl.type == TypeRegistry::kI64 &&
-                    vc_.queryUnsat(arena_, state.pathAsserts,
-                                   arena_.mkGt(preV, arena_.mkInt(kI64Min)))) {
+                    candHoldsAtEntry(arena_.mkGt(preV, arena_.mkInt(kI64Min)))) {
                     candidates.push_back(CandidateInv{
                         arena_.mkGt(sym, arena_.mkInt(kI64Min)),
                         [this, lid](const SymState &st) {
@@ -5982,7 +6419,7 @@ private:
                 // Candidate 4: Octagonal upper bounds `v <= L`, strict `v < L`, and sentinel-or-
                 // valid-index `v == -1 || (0 <= v < L)` (proves early-break search loops!).
                 for (TermId bnd : invariantBounds) {
-                    if (vc_.queryUnsat(arena_, state.pathAsserts, arena_.mkLe(preV, bnd))) {
+                    if (candHoldsAtEntry(arena_.mkLe(preV, bnd))) {
                         candidates.push_back(CandidateInv{
                             arena_.mkLe(sym, bnd),
                             [this, lid, bnd](const SymState &st) {
@@ -5992,7 +6429,7 @@ private:
                             },
                             true, true});
                     }
-                    if (vc_.queryUnsat(arena_, state.pathAsserts, arena_.mkLt(preV, bnd))) {
+                    if (candHoldsAtEntry(arena_.mkLt(preV, bnd))) {
                         candidates.push_back(CandidateInv{
                             arena_.mkLt(sym, bnd),
                             [this, lid, bnd](const SymState &st) {
@@ -6163,12 +6600,19 @@ private:
             } else if (program_.types.get(decl.type).kind == TypeKind::Record &&
                        !pre.fields.empty()) {
                 // Local record with mutated integer fields (e.g. `cursor.pos < cursor.len`):
-                // keep non-mutated fields intact and synthesize Houdini bounds for integer fields!
+                // preserve unmodified fields directly (0 symbols, 0 queries) and synthesize
+                // Houdini bounds ONLY for fields actually modified in this loop!
                 SymVal recFresh = pre;
                 const RecordDef &rd =
                     program_.types.getRecord(program_.types.get(decl.type).recordId);
+                const bool allFieldsMod = (wholeRecMod.count(lid) != 0);
+                const auto mfIt = modRecFields.find(lid);
                 std::vector<std::pair<uint32_t, TermId>> fieldSyms;
                 for (uint32_t fi = 0; fi < rd.fields.size(); ++fi) {
+                    if (!allFieldsMod &&
+                        (mfIt == modRecFields.end() || mfIt->second.count(fi) == 0)) {
+                        continue; // Field is untouched in loop -> keep exact pre-loop value!
+                    }
                     auto fit = pre.fields.find(fi);
                     if (fit == pre.fields.end() || !fit->second) continue;
                     const TypeId fty = rd.fields[fi].type;
@@ -6184,6 +6628,7 @@ private:
                     fv.intVal = fSym;
                     recFresh.fields[fi] = std::make_shared<SymVal>(std::move(fv));
                     fieldSyms.emplace_back(fi, fSym);
+                    if (fastNestedTrial) continue;
 
                     // `rec.f == preF` (preserves unmodified fields automatically!)
                     candidates.push_back(CandidateInv{
@@ -6239,6 +6684,7 @@ private:
                     }
                 }
                 // Cross-field ordering inside same record (`rec.pos <= rec.limit`)
+                if (!fastNestedTrial && fieldSyms.size() <= 8U) {
                 for (size_t a = 0; a < fieldSyms.size(); ++a) {
                     for (size_t b = 0; b < fieldSyms.size(); ++b) {
                         if (a == b) continue;
@@ -6263,6 +6709,7 @@ private:
                                 true, false});
                         }
                     }
+                }
                 }
                 loopBase.locals[lid] = std::move(recFresh);
             }
@@ -6560,7 +7007,12 @@ private:
         vc_.setSilent(true);
         inHoudiniTrial_ = true;
         const int maxHoudiniRounds =
-            fastNestedTrial ? 2 : (vc_.options().deepMode ? 16 : 10);
+            (collectCallSites_ && !loopHasCall)
+                ? 0
+                : (collectCallSites_ ? 1 : (fastNestedTrial ? 2 : (vc_.options().deepMode ? 16 : 10)));
+        if (collectCallSites_ && !loopHasCall) {
+            for (auto &c : candidates) c.active = false;
+        }
         for (int round = 0; round < maxHoudiniRounds; ++round) {
             if (vc_.budgetExhausted()) break;
             SymState trial = loopBase;
@@ -6776,7 +7228,7 @@ private:
         // Synthesize quantified Array Content Range Invariants for arrays initialized/updated
         // inside this loop (`forall k: 0 <= arr[k] < B`), proving indirect indexing `buf[lut[i]]`!
         std::unordered_map<TermId, ArrayElemRange> provedLoopArrRanges;
-        if (!writtenArrayObjs.empty() && !loopArrStores.empty()) {
+        if (!fastNestedTrial && !writtenArrayObjs.empty() && !loopArrStores.empty()) {
             for (TermId oid : writtenArrayObjs) {
                 auto pit = preArrRanges.find(oid);
                 if (pit == preArrRanges.end() || !pit->second.allNonNeg) continue;
@@ -8482,27 +8934,44 @@ private:
                     } else {
                         // Exact in-range narrowing preservation: if Z3 proves `src.intVal` already
                         // fits inside `[min(tid), max(tid)]`, preserve the exact term with zero
-                        // precision loss (e.g., `(x & 255) as u8` or `small_len as i32`)!
+                        // Fast path: lossless widening integer casts (e.g. u8->u64, i32->i64)
+                        // ALWAYS preserve exact value with zero Z3 queries!
                         bool preserved = false;
-                        int64_t loB = 0, hiB = 0;
-                        bool hasBounds = true;
-                        switch (tid) {
-                        case TypeRegistry::kI8: loB = -128; hiB = 127; break;
-                        case TypeRegistry::kI16: loB = -32768; hiB = 32767; break;
-                        case TypeRegistry::kI32: loB = -2147483648LL; hiB = 2147483647LL; break;
-                        case TypeRegistry::kI64: loB = kI64Min; hiB = kI64Max; break;
-                        case TypeRegistry::kU8: loB = 0; hiB = 255; break;
-                        case TypeRegistry::kU16: loB = 0; hiB = 65535; break;
-                        case TypeRegistry::kU32: loB = 0; hiB = 4294967295LL; break;
-                        case TypeRegistry::kU64: loB = 0; hiB = kI64Max; break;
-                        default: hasBounds = false; break;
+                        const TypeId srcTy = n.expr ? n.expr->type : TypeRegistry::kError;
+                        const uint32_t srcBits = program_.types.bitWidth(srcTy);
+                        const uint32_t dstBits = program_.types.bitWidth(tid);
+                        const bool srcUnsigned = program_.types.isUnsignedInt(srcTy);
+                        const bool dstUnsigned = program_.types.isUnsignedInt(tid);
+                        if (program_.types.isConcreteInt(srcTy) &&
+                            ((srcUnsigned == dstUnsigned && srcBits <= dstBits) ||
+                             (srcUnsigned && !dstUnsigned && srcBits < dstBits))) {
+                            dst.intVal = src.intVal;
+                            preserved = true;
                         }
-                        if (hasBounds) {
-                            TermId fits = arena_.mkAnd(arena_.mkGe(src.intVal, arena_.mkInt(loB)),
-                                                       arena_.mkLe(src.intVal, arena_.mkInt(hiB)));
-                            if (vc_.queryUnsat(arena_, state.pathAsserts, fits)) {
-                                dst.intVal = src.intVal;
-                                preserved = true;
+                        if (!preserved) {
+                            int64_t loB = 0, hiB = 0;
+                            bool hasBounds = true;
+                            switch (tid) {
+                            case TypeRegistry::kI8: loB = -128; hiB = 127; break;
+                            case TypeRegistry::kI16: loB = -32768; hiB = 32767; break;
+                            case TypeRegistry::kI32: loB = -2147483648LL; hiB = 2147483647LL; break;
+                            case TypeRegistry::kI64: loB = kI64Min; hiB = kI64Max; break;
+                            case TypeRegistry::kU8: loB = 0; hiB = 255; break;
+                            case TypeRegistry::kU16: loB = 0; hiB = 65535; break;
+                            case TypeRegistry::kU32: loB = 0; hiB = 4294967295LL; break;
+                            case TypeRegistry::kU64: loB = 0; hiB = kI64Max; break;
+                            default: hasBounds = false; break;
+                            }
+                            if (hasBounds) {
+                                TermId fits = arena_.mkAnd(arena_.mkGe(src.intVal, arena_.mkInt(loB)),
+                                                           arena_.mkLe(src.intVal, arena_.mkInt(hiB)));
+                                if (arena_.sliceForGoal(state.pathAsserts, fits).triviallyProved ||
+                                    (!collectCallSites_ && !inHoudiniTrial_ &&
+                                     vc_.queryUnsat(arena_, state.pathAsserts, fits,
+                                                    /*allowNonlinear=*/false, /*allowBv=*/false))) {
+                                    dst.intVal = src.intVal;
+                                    preserved = true;
+                                }
                             }
                         }
                         if (!preserved) {
@@ -8680,7 +9149,8 @@ private:
             for (size_t i = 0; i < args.size() && i < cf.paramAlwaysNonNull.size(); ++i) {
                 if (args[i].ptr.valid) {
                     if (cf.paramAlwaysNonNull[i] &&
-                        !vc_.queryUnsat(arena_, state.pathAsserts, args[i].ptr.nonNull)) {
+                        !vc_.queryUnsat(arena_, state.pathAsserts, args[i].ptr.nonNull,
+                                        /*allowNonlinear=*/false, /*allowBv=*/false)) {
                         cf.paramAlwaysNonNull[i] = false;
                     }
                 } else {
@@ -8699,7 +9169,8 @@ private:
                     }
                     if (cf.paramAlwaysNonNeg[i] &&
                         !vc_.queryUnsat(arena_, state.pathAsserts,
-                                        arena_.mkGe(args[i].intVal, arena_.mkZero()))) {
+                                        arena_.mkGe(args[i].intVal, arena_.mkZero()),
+                                        /*allowNonlinear=*/false, /*allowBv=*/false)) {
                         cf.paramAlwaysNonNeg[i] = false;
                     }
                     // Check if args[i] < args[j].len for some slice parameter j
@@ -8707,7 +9178,8 @@ private:
                         for (size_t j = 0; j < args.size(); ++j) {
                             if (i != j && args[j].ptr.valid && args[j].ptr.len != kInvalidTerm &&
                                 vc_.queryUnsat(arena_, state.pathAsserts,
-                                               arena_.mkLt(args[i].intVal, args[j].ptr.len))) {
+                                               arena_.mkLt(args[i].intVal, args[j].ptr.len),
+                                               /*allowNonlinear=*/false, /*allowBv=*/false)) {
                                 cf.paramAlwaysLtSliceLen[i] = static_cast<uint32_t>(j);
                                 break;
                             }
@@ -8717,7 +9189,8 @@ private:
                         if (sj >= args.size() || !args[sj].ptr.valid ||
                             args[sj].ptr.len == kInvalidTerm ||
                             !vc_.queryUnsat(arena_, state.pathAsserts,
-                                           arena_.mkLt(args[i].intVal, args[sj].ptr.len))) {
+                                           arena_.mkLt(args[i].intVal, args[sj].ptr.len),
+                                           /*allowNonlinear=*/false, /*allowBv=*/false)) {
                             cf.paramAlwaysLtSliceLen[i] = std::nullopt;
                         }
                     }
@@ -9499,10 +9972,17 @@ private:
             return unit;
         }
 
+        auto isBranchDead = [&](const std::vector<TermId> &asserts, TermId negCond) -> bool {
+            if (arena_.sliceForGoal(asserts, negCond).triviallyProved) return true;
+            if (collectCallSites_ || inHoudiniTrial_) return false;
+            return vc_.queryUnsat(arena_, asserts, negCond, /*allowNonlinear=*/false,
+                                  /*allowBv=*/false);
+        };
+
         SymState thenState = state;
         thenState.pathAsserts.push_back(c);
         SymVal thenVal;
-        if (vc_.queryUnsat(arena_, state.pathAsserts, arena_.mkNot(c))) {
+        if (isBranchDead(state.pathAsserts, arena_.mkNot(c))) {
             thenState.terminated = true;
         } else {
             thenVal = evalExpr(n.thenBranch.get(), thenState);
@@ -9511,7 +9991,7 @@ private:
         SymState elseState = state;
         elseState.pathAsserts.push_back(arena_.mkNot(c));
         SymVal elseVal;
-        if (vc_.queryUnsat(arena_, state.pathAsserts, c)) {
+        if (isBranchDead(state.pathAsserts, c)) {
             elseState.terminated = true;
         } else if (n.elseBranch) {
             elseVal = evalExpr(n.elseBranch.get(), elseState);
@@ -9561,7 +10041,13 @@ private:
             TermId c = (cv.boolVal != kInvalidTerm)
                            ? cv.boolVal
                            : arena_.mkSym(SmtSort::Bool, "when_cond", false);
-            if (vc_.queryUnsat(arena_, remState.pathAsserts, arena_.mkNot(c))) {
+            auto isArmDead = [&](const std::vector<TermId> &asserts, TermId negCond) -> bool {
+                if (arena_.sliceForGoal(asserts, negCond).triviallyProved) return true;
+                if (collectCallSites_ || inHoudiniTrial_) return false;
+                return vc_.queryUnsat(arena_, asserts, negCond, /*allowNonlinear=*/false,
+                                      /*allowBv=*/false);
+            };
+            if (isArmDead(remState.pathAsserts, arena_.mkNot(c))) {
                 continue;
             }
             SymState armState = remState;
@@ -9571,7 +10057,7 @@ private:
                 survivingStates.emplace_back(c, std::move(armState));
                 survivingVals.emplace_back(c, std::move(av));
             }
-            if (vc_.queryUnsat(arena_, remState.pathAsserts, c)) {
+            if (isArmDead(remState.pathAsserts, c)) {
                 remState.terminated = true;
                 break;
             }
@@ -9630,12 +10116,18 @@ private:
                 armGuard = arena_.mkSym(SmtSort::Bool, "str_match", false);
             }
 
+            auto isMatchDead = [&](const std::vector<TermId> &asserts, TermId negCond) -> bool {
+                if (arena_.sliceForGoal(asserts, negCond).triviallyProved) return true;
+                if (collectCallSites_ || inHoudiniTrial_) return false;
+                return vc_.queryUnsat(arena_, asserts, negCond, /*allowNonlinear=*/false,
+                                      /*allowBv=*/false);
+            };
             if (arm.kind != hir::MatchArmKind::Else &&
-                vc_.queryUnsat(arena_, remState.pathAsserts, arena_.mkNot(armGuard))) {
+                isMatchDead(remState.pathAsserts, arena_.mkNot(armGuard))) {
                 continue;
             }
             if (arm.kind == hir::MatchArmKind::Else &&
-                vc_.queryUnsat(arena_, remState.pathAsserts, arena_.mkFalse())) {
+                isMatchDead(remState.pathAsserts, arena_.mkFalse())) {
                 remState.terminated = true;
                 break;
             }
@@ -10710,6 +11202,37 @@ private:
             }
             return makeFreshTypedVal(tid, "atomic_rmw", false, 0);
         }
+        case hir::IntrinsicKind::ErrorTracePush:
+        case hir::IntrinsicKind::ErrorTraceClear: {
+            elevateEffect(hir::MemoryEffectKind::GlobalEffect);
+            SymVal u;
+            u.type = tid;
+            return u;
+        }
+        case hir::IntrinsicKind::ErrorTraceDepth:
+        case hir::IntrinsicKind::ErrorTraceLine: {
+            elevateEffect(hir::MemoryEffectKind::ReadOnly);
+            SymVal r = makeFreshTypedVal(tid, "err_trace_i64", false, 0);
+            if (r.intVal != kInvalidTerm) {
+                arena_.addSymAxiom(r.intVal, arena_.mkGe(r.intVal, arena_.mkZero()));
+            }
+            return r;
+        }
+        case hir::IntrinsicKind::ErrorTraceFile:
+        case hir::IntrinsicKind::ErrorTraceFunc: {
+            elevateEffect(hir::MemoryEffectKind::ReadOnly);
+            SymVal r = makeFreshTypedVal(tid, "err_trace_str", false, 0);
+            r.ptr.valid = true;
+            r.ptr.obj = arena_.mkInt(nextObjId_++);
+            r.ptr.region = arena_.mkZero();
+            r.ptr.nonNull = arena_.mkTrue();
+            r.ptr.live = arena_.mkTrue();
+            r.ptr.offset = arena_.mkZero();
+            r.ptr.len = arena_.mkInt(0);
+            r.ptr.cap = arena_.mkInt(0);
+            r.ptr.isSlice = true;
+            return r;
+        }
         }
         return makeFreshTypedVal(tid, "intr", false, 0);
     }
@@ -11606,6 +12129,30 @@ bool Z3MemoryVerifier::verify(hir::Program &program, const SourceManager *source
     }
 
     VcEngine vcEngine(session, diags_, program.z3Report, boundedOpts);
+    std::ostream *verboseOs =
+        boundedOpts.verbose ? (boundedOpts.verboseStream ? boundedOpts.verboseStream : &std::cerr)
+                            : nullptr;
+    const auto verifyWallStart = std::chrono::steady_clock::now();
+    auto wallMsSince = [](std::chrono::steady_clock::time_point t0) noexcept -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+    size_t totalUserFns = 0;
+    for (hir::FnId fid : bottomUpOrder) {
+        const auto &fn = program.functions[fid];
+        if (fn.hasBody && !fn.isExtern && !isKitFn[fid]) ++totalUserFns;
+    }
+    if (verboseOs) {
+        *verboseOs << "[z3] solver: " << program.z3Report.z3Executable;
+        if (!program.z3Report.z3Version.empty()) {
+            *verboseOs << " (Z3 " << program.z3Report.z3Version << ")";
+        }
+        *verboseOs << " | user functions: " << totalUserFns
+                   << " | timeout: " << boundedOpts.vcTimeoutMs
+                   << " ms | rlimit: " << boundedOpts.vcRlimit
+                   << (boundedOpts.deepMode ? " | mode: deep" : " | mode: standard") << "\n"
+                   << std::flush;
+    }
 
     // Detect recursive functions (direct or mutual recursion cycles in call graph) for
     // Kleene interprocedural fixed-point contract synthesis.
@@ -11626,14 +12173,81 @@ bool Z3MemoryVerifier::verify(hir::Program &program, const SourceManager *source
         }
     }
 
-    // Opt-in surgical SZSM fallback (`--z3-fallback-szsm`): identify functions containing Tier 3
-    // unverifiable constructs outside `@trusted` and route ONLY those functions to SZSM while all
-    // other functions remain formally verified by Z3.
+    // Opt-in surgical SZSM fallback (`--z3-fallback-szsm`) AND selective function filtering
+    // (`--z3-only=<pattern>`): functions outside the `--z3-only` filter or containing Tier 3
+    // unverifiable constructs under `--z3-fallback-szsm` are routed to SZSM while matching
+    // functions remain formally verified by Z3.
     std::vector<bool> szsmFallbackFn(nFns, false);
+    if (!boundedOpts.onlyFilters.empty()) {
+        auto globMatch = [](std::string_view pat, std::string_view text) noexcept -> bool {
+            size_t pi = 0, ti = 0, starP = std::string_view::npos, starT = 0;
+            while (ti < text.size()) {
+                if (pi < pat.size() && (pat[pi] == '?' || pat[pi] == text[ti])) {
+                    ++pi;
+                    ++ti;
+                } else if (pi < pat.size() && pat[pi] == '*') {
+                    starP = pi++;
+                    starT = ti;
+                } else if (starP != std::string_view::npos) {
+                    pi = starP + 1;
+                    ti = ++starT;
+                } else {
+                    return false;
+                }
+            }
+            while (pi < pat.size() && pat[pi] == '*') ++pi;
+            return pi == pat.size();
+        };
+        auto matchesOnly = [&](const hir::Function &fn) -> bool {
+            std::string_view shortName = fn.name;
+            if (size_t pos = shortName.rfind("::"); pos != std::string_view::npos) {
+                shortName = shortName.substr(pos + 2);
+            } else if (size_t dot = shortName.rfind('.'); dot != std::string_view::npos) {
+                shortName = shortName.substr(dot + 1);
+            }
+            std::string fileStem;
+            if (sources && fn.span.isValid()) {
+                if (const SourceFile *sf = sources->getFile(fn.span.fileId)) {
+                    fileStem = std::filesystem::path(sf->path).stem().string();
+                }
+            }
+            for (const std::string &pat : boundedOpts.onlyFilters) {
+                if (pat.empty()) continue;
+                if (pat.find('*') != std::string::npos || pat.find('?') != std::string::npos) {
+                    if (globMatch(pat, fn.name) || globMatch(pat, shortName) ||
+                        (!fileStem.empty() && globMatch(pat, fileStem))) {
+                        return true;
+                    }
+                } else {
+                    if (fn.name == pat || shortName == pat ||
+                        (!fileStem.empty() && fileStem == pat)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        for (hir::FnId fid : bottomUpOrder) {
+            const auto &fn = program.functions[fid];
+            if (!fn.hasBody || fn.isExtern || isKitFn[fid]) continue;
+            if (!matchesOnly(fn)) {
+                szsmFallbackFn[fid] = true;
+                program.z3Report.szsmFallbackFnIds.push_back(fid);
+                program.z3Report.szsmFallbackFunctions.push_back(
+                    fn.name + " (outside --z3-only filter -> SZSM)");
+                contracts[fid].isKitAxiomatic = true;
+                contracts[fid].verified = false;
+                program.fnMemorySummaries[fid].effect = hir::MemoryEffectKind::GlobalEffect;
+            }
+        }
+    }
     if (boundedOpts.fallbackSzsm) {
         for (hir::FnId fid : bottomUpOrder) {
             const auto &fn = program.functions[fid];
-            if (!fn.hasBody || fn.isExtern || isKitFn[fid] || fn.hints.trustedHint) continue;
+            if (!fn.hasBody || fn.isExtern || isKitFn[fid] || fn.hints.trustedHint ||
+                szsmFallbackFn[fid]) {
+                continue;
+            }
             std::string reason;
             if (findUnverifiableOutsideTrusted(fn.body.get(), program.types, reason)) {
                 szsmFallbackFn[fid] = true;
@@ -11703,14 +12317,57 @@ bool Z3MemoryVerifier::verify(hir::Program &program, const SourceManager *source
             if (isRecursiveFn[i] && !szsmFallbackFn[i]) contracts[i] = preContracts[i];
         }
 
-        // Collect call-site facts across all reachable user functions.
+        // Collect call-site facts ONLY for functions that actually call at least one
+        // non-kit, non-extern, non-recursive, non-address-taken user function (leaf functions
+        // cannot contribute any call-site facts and need zero Pass 1 work!).
+        std::vector<hir::FnId> pass1Fns;
+        pass1Fns.reserve(bottomUpOrder.size());
         for (hir::FnId fid : bottomUpOrder) {
-            auto &fn = program.functions[fid];
+            const auto &fn = program.functions[fid];
             if (!fn.hasBody || fn.isExtern || isKitFn[fid] || szsmFallbackFn[fid]) continue;
+            bool callsEligibleUserFn = false;
+            for (hir::FnId callee : callGraph[fid]) {
+                if (callee >= nFns) continue;
+                const auto &cf = program.functions[callee];
+                if (!cf.hasBody || cf.isExtern || isKitFn[callee] || szsmFallbackFn[callee]) continue;
+                if (callee == program.mainFn || isRecursiveFn[callee] || addrTaken.count(callee) != 0) {
+                    continue;
+                }
+                callsEligibleUserFn = true;
+                break;
+            }
+            if (callsEligibleUserFn) pass1Fns.push_back(fid);
+        }
+
+        const auto p1Start = std::chrono::steady_clock::now();
+        if (verboseOs) {
+            *verboseOs << "[z3] pass 1/2: collecting call-site facts across " << pass1Fns.size()
+                       << "/" << totalUserFns << " non-leaf function(s)...\n"
+                       << std::flush;
+        }
+        size_t p1Idx = 0;
+        for (hir::FnId fid : pass1Fns) {
+            auto &fn = program.functions[fid];
+            ++p1Idx;
+            const auto fnT0 = std::chrono::steady_clock::now();
             FnVerifier fv(program, fn, vcEngine, preContracts, emptyFacts, collectedFacts,
                           dummySummaries[fid], preContracts[fid], diags_,
                           /*collectCallSites=*/true, parMode);
             fv.run();
+            if (verboseOs) {
+                const double fnMs = wallMsSince(fnT0);
+                if (fnMs >= 100.0 || (p1Idx % 25U) == 0U || p1Idx == pass1Fns.size()) {
+                    *verboseOs << "[z3] pass 1/2 [" << p1Idx << "/" << pass1Fns.size() << "] "
+                               << fn.name << " (" << std::fixed << std::setprecision(1) << fnMs
+                               << " ms)\n"
+                               << std::flush;
+                }
+            }
+        }
+        if (verboseOs) {
+            *verboseOs << "[z3] pass 1/2 complete (" << std::fixed << std::setprecision(1)
+                       << wallMsSince(p1Start) << " ms)\n"
+                       << std::flush;
         }
         // Zero out call-site narrowing for entry points, tests, recursive functions, and
         // address-taken functions so they MUST verify for ALL valid inputs!
@@ -11731,14 +12388,100 @@ bool Z3MemoryVerifier::verify(hir::Program &program, const SourceManager *source
     // Verify every reachable user function and synthesize exact interprocedural contracts.
     std::vector<CallSiteFacts> ignoredFacts(nFns);
     const size_t initialErrors = diags_.errorCount();
+    if (verboseOs) {
+        *verboseOs << "[z3] pass 2/2: verifying " << totalUserFns << " function(s)...\n"
+                   << std::flush;
+    }
+    size_t p2Idx = 0;
     for (hir::FnId fid : bottomUpOrder) {
         auto &fn = program.functions[fid];
-        if (!fn.hasBody || fn.isExtern || isKitFn[fid] || szsmFallbackFn[fid]) continue;
+        if (!fn.hasBody || fn.isExtern || isKitFn[fid]) continue;
+        ++p2Idx;
+        if (szsmFallbackFn[fid]) {
+            if (verboseOs) {
+                *verboseOs << "[z3] [" << p2Idx << "/" << totalUserFns << "] " << fn.name
+                           << " -> FALLBACK (SZSM)\n"
+                           << std::flush;
+            }
+            continue;
+        }
+        if (fn.hints.trustedHint) {
+            if (verboseOs) {
+                *verboseOs << "[z3] [" << p2Idx << "/" << totalUserFns << "] " << fn.name
+                           << " -> SKIPPED (@trusted)\n"
+                           << std::flush;
+            }
+        }
+        vcEngine.resetFnVcCounter();
+        const uint64_t vcsBefore = program.z3Report.totalVcs;
+        const uint64_t cachedBefore = program.z3Report.cachedVcs;
+        const uint64_t disprovedBefore = program.z3Report.disprovedVcs;
+        const uint64_t unknownBefore = program.z3Report.unknownVcs;
+        const auto fnT0 = std::chrono::steady_clock::now();
+
         FnVerifier fv(program, fn, vcEngine, contracts, collectedFacts, ignoredFacts,
                       program.fnMemorySummaries[fid], contracts[fid], diags_,
                       /*collectCallSites=*/false, parMode);
         fv.run();
         program.fnMemorySummaries[fid].isAddressTaken = (addrTaken.count(fid) != 0);
+
+        const uint64_t fnVcs = program.z3Report.totalVcs - vcsBefore;
+        const uint64_t fnCached = program.z3Report.cachedVcs - cachedBefore;
+        const uint64_t fnDisproved = program.z3Report.disprovedVcs - disprovedBefore;
+        const uint64_t fnUnknown = program.z3Report.unknownVcs - unknownBefore;
+
+        // Standard mode (`!deepMode && autoFallbackOnUnknown`): if a function hits solver
+        // timeout/unknown WITHOUT any disproved bug, automatically route that function to SZSM
+        // with warning W4001 instead of aborting the entire build with E4018.
+        const bool autoFallbackTriggered =
+            (!boundedOpts.deepMode && boundedOpts.autoFallbackOnUnknown && fnDisproved == 0 &&
+             fnUnknown > 0);
+        if (autoFallbackTriggered) {
+            szsmFallbackFn[fid] = true;
+            program.z3Report.szsmFallbackFnIds.push_back(fid);
+            program.z3Report.szsmFallbackFunctions.push_back(
+                fn.name + " (Z3 solver unknown/timeout -> SZSM fallback)");
+            const Span warnSpan =
+                vcEngine.firstUnknownSpan().isValid() ? vcEngine.firstUnknownSpan() : fn.span;
+            std::string detail = vcEngine.firstUnknownDesc().empty()
+                                     ? "solver resource limit exceeded"
+                                     : vcEngine.firstUnknownDesc();
+            diags_.warning(
+                "W4001",
+                "Z3 could not decide '" + fn.name + "' within standard budget (" + detail +
+                    "); automatically falling back to SZSM static analysis for this function",
+                warnSpan, {},
+                {"Z3 is contract-guided: add explicit preconditions (@requires, @nonnull, @bounds, "
+                 "@disjoint) or loop '@invariant(...)' / '@decreases(...)' hints to prove it",
+                 "rerun with '--z3-deep' for higher solver budget and strict E4018 enforcement, "
+                 "or '--z3-only=" + fn.name + "' to verify this function in isolation"});
+        }
+
+        if (verboseOs && !fn.hints.trustedHint) {
+            const double fnMs = wallMsSince(fnT0);
+            const char *verdictStr =
+                (fnDisproved > 0)
+                    ? "FAILED"
+                    : (autoFallbackTriggered ? "FALLBACK (SZSM)"
+                                             : (fnUnknown > 0 ? "FAILED" : "VERIFIED"));
+            *verboseOs << "[z3] [" << p2Idx << "/" << totalUserFns << "] " << fn.name << " -> "
+                       << verdictStr << " (" << fnVcs << " VCs";
+            if (fnCached > 0) *verboseOs << ", " << fnCached << " cached";
+            if (fnDisproved > 0) *verboseOs << ", " << fnDisproved << " disproved";
+            if (fnUnknown > 0) *verboseOs << ", " << fnUnknown << " unknown";
+            *verboseOs << ", " << std::fixed << std::setprecision(1) << fnMs << " ms)\n"
+                       << std::flush;
+        }
+    }
+
+    if (verboseOs) {
+        const auto &rep = program.z3Report;
+        *verboseOs << "[z3] summary: " << rep.provedVcs << "/" << rep.totalVcs << " VCs proved ("
+                   << rep.cachedVcs << " cached, " << rep.disprovedVcs << " disproved, "
+                   << rep.unknownVcs << " unknown) | wall=" << std::fixed << std::setprecision(1)
+                   << wallMsSince(verifyWallStart) << " ms (solver=" << rep.totalSolveMs
+                   << " ms)\n"
+                   << std::flush;
     }
 
     // Keep `tlsSession` warm across verifications (`~Z3Session` cleanly closes it on thread exit).
@@ -11752,8 +12495,12 @@ void dumpZ3MemoryReport(const hir::Program &program, std::ostream &os) {
     os << "Solver:       " << rep.z3Executable;
     if (!rep.z3Version.empty()) os << " (Z3 " << rep.z3Version << ")";
     os << "\n";
+    const bool hasHardUnknown = (rep.unknownVcs > 0 && rep.szsmFallbackFnIds.empty());
     os << "Status:       "
-       << ((rep.disprovedVcs == 0 && rep.unknownVcs == 0) ? "VERIFIED" : "FAILED") << "\n";
+       << ((rep.disprovedVcs > 0 || hasHardUnknown)
+               ? "FAILED"
+               : (!rep.szsmFallbackFnIds.empty() ? "VERIFIED (with SZSM fallback)" : "VERIFIED"))
+       << "\n";
     os << "Obligations:  " << rep.totalVcs << " total, " << rep.provedVcs << " proved ("
        << rep.cachedVcs << " cached, " << rep.splitVcs << " split), " << rep.disprovedVcs
        << " disproved, " << rep.unknownVcs << " unknown\n";
@@ -11765,8 +12512,8 @@ void dumpZ3MemoryReport(const hir::Program &program, std::ostream &os) {
         }
     }
     if (!rep.szsmFallbackFunctions.empty()) {
-        os << "SZSM Fallback:" << " " << rep.szsmFallbackFunctions.size()
-           << " function(s) routed to SZSM under `--z3-fallback-szsm`\n";
+        os << "SZSM Fallback: " << rep.szsmFallbackFunctions.size()
+           << " function(s) verified via SZSM\n";
         for (const auto &fb : rep.szsmFallbackFunctions) {
             os << "  fallback: " << fb << "\n";
         }

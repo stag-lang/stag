@@ -53,7 +53,6 @@ set(STAG_COMPILER_SOURCES
     "${STAG_ROOT}/src/Ast.cpp"
     "${STAG_ROOT}/src/Parser.cpp"
     "${STAG_ROOT}/src/Formatter.cpp"
-    "${STAG_ROOT}/src/FormatConfig.cpp"
     "${STAG_ROOT}/src/CImporter.cpp"
     "${STAG_ROOT}/src/CHeaderGen.cpp"
     "${STAG_ROOT}/src/ModuleLoader.cpp"

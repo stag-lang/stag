@@ -30,10 +30,10 @@ ModuleLoader::ModuleLoader(SourceManager &sources, DiagnosticEngine &diags,
                            std::vector<std::string> importPaths,
                            std::unordered_map<std::string, std::string> virtualFiles,
                            std::string kitPath, bool enableEmbeddedKit,
-                           CImportOptions cImportOptions, bool allowLegacyBlocks)
+                           CImportOptions cImportOptions)
     : sources_(sources), diags_(diags), importPaths_(std::move(importPaths)),
       kitPath_(std::move(kitPath)), enableEmbeddedKit_(enableEmbeddedKit),
-      cImportOptions_(std::move(cImportOptions)), allowLegacyBlocks_(allowLegacyBlocks) {
+      cImportOptions_(std::move(cImportOptions)) {
     for (auto &[k, v] : virtualFiles) {
         virtualFiles_.emplace(normalizeKey(k), std::move(v));
     }
@@ -227,7 +227,7 @@ ModuleId ModuleLoader::loadModuleRecursive(const ResolvedSource &src,
 
     ast::Program parsedAst;
     if (diags_.errorCount() == lexErrBefore) {
-        Parser parser(tokens, diags_, 0, allowLegacyBlocks_);
+        Parser parser(tokens, diags_);
         parsedAst = parser.parseProgram();
     }
 

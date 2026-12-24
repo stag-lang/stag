@@ -116,12 +116,6 @@ struct VectorTypeExpr {
     TypeExprPtr element;
 };
 
-enum class BlockStyle : uint8_t {
-    Indent = 0, // Default: `:` with off-side indentation (or single-line `: stmt`)
-    Braces,     // Optional: `{ ... }`
-    End,        // Optional: `:` ... `end`
-};
-
 struct FnPtrTypeExpr {
     bool isExtern = false;
     bool isVariadic = false;
@@ -134,9 +128,13 @@ struct TupleTypeExpr {
     std::vector<TypeExprPtr> elements;
 };
 
+struct ErrorUnionTypeExpr {
+    std::vector<TypeExprPtr> members;
+};
+
 struct TypeExpr {
     std::variant<NamedTypeExpr, PtrTypeExpr, SliceTypeExpr, ArrayTypeExpr, VectorTypeExpr,
-                 FnPtrTypeExpr, TupleTypeExpr>
+                 FnPtrTypeExpr, TupleTypeExpr, ErrorUnionTypeExpr>
         node;
     Span span;
 };
@@ -205,6 +203,27 @@ struct DerefExpr {
 
 struct TryExpr {
     ExprPtr operand; // expr?
+};
+
+// Short-circuit coalescing: `expr ?? fallback` (for Maybe[T] / Outcome[T, E])
+struct CoalesceExpr {
+    ExprPtr lhs;
+    ExprPtr rhs;
+};
+
+// Inline error / None handler: `expr or |e| { ... }`, `expr or { ... }`, `expr or return ...`
+struct OrElseExpr {
+    ExprPtr lhs;
+    std::optional<std::string> errBindName;
+    Span errBindSpan;
+    ExprPtr handler;
+};
+
+// Compile-time reflective field access inside `const for f in fields_of[T]`: `obj.(f)`
+struct ReflectFieldExpr {
+    ExprPtr base;
+    std::string fieldVarName;
+    Span fieldVarSpan;
 };
 
 struct FieldAccessExpr {
@@ -339,7 +358,6 @@ struct SizeofExpr {
 struct BlockExpr {
     std::vector<StmtPtr> stmts;
     ExprPtr tail;
-    BlockStyle blockStyle = BlockStyle::Indent;
     bool isInlineExpr = false;
     bool isTrusted = false;
     bool isCritical = false;
@@ -358,6 +376,7 @@ struct IfExpr {
     std::unique_ptr<BlockExpr> thenBranch;
     ExprPtr elseBranch;
     std::vector<HintAttr> hints;
+    bool isConst = false; // `if const cond { ... }` / `elif const cond { ... }`
 };
 
 struct WhenArm {
@@ -369,7 +388,6 @@ struct WhenArm {
 
 struct WhenExpr {
     std::vector<WhenArm> arms;
-    BlockStyle blockStyle = BlockStyle::Indent;
 };
 
 struct FieldPatternBind {
@@ -415,6 +433,7 @@ struct ChoicePattern {
     Span tupleBindSpan;
     bool hasRecordFields = false;
     std::vector<FieldPatternBind> fields;
+    bool isErrorUnionPattern = false; // `case IoErr(e): ...` matching member type of error union
 };
 
 struct MatchPattern {
@@ -431,7 +450,6 @@ struct MatchArm {
 struct WhenMatchExpr {
     ExprPtr subject;
     std::vector<MatchArm> arms;
-    BlockStyle blockStyle = BlockStyle::Indent;
 };
 
 struct LoopExpr {
@@ -451,6 +469,20 @@ struct ForExpr {
     ExprPtr iterable;
     std::unique_ptr<BlockExpr> body;
     std::vector<HintAttr> hints;
+};
+
+enum class ReflectKind : uint8_t {
+    FieldsOf = 0,
+    VariantsOf,
+};
+
+// Compile-time unrolled reflection loop: `const for f in fields_of[T] { ... }` / `variants_of[T]`
+struct ConstForExpr {
+    std::string varName;
+    Span varSpan;
+    ReflectKind kind = ReflectKind::FieldsOf;
+    TypeExprPtr targetType;
+    std::unique_ptr<BlockExpr> body;
 };
 
 struct ZoneExpr {
@@ -487,7 +519,6 @@ struct DispatchExpr {
     std::vector<std::string> targets;
     std::vector<Span> targetSpans;
     std::vector<DispatchArm> arms;
-    BlockStyle blockStyle = BlockStyle::Indent;
 };
 
 struct JumpExpr {
@@ -577,6 +608,9 @@ using ExprVariant = std::variant<
     AddrOfExpr,
     DerefExpr,
     TryExpr,
+    CoalesceExpr,
+    OrElseExpr,
+    ReflectFieldExpr,
     FieldAccessExpr,
     MethodCallExpr,
     IndexExpr,
@@ -601,6 +635,7 @@ using ExprVariant = std::variant<
     WhenMatchExpr,
     LoopExpr,
     ForExpr,
+    ConstForExpr,
     ZoneExpr,
     BreakExpr,
     ContinueExpr,
@@ -623,6 +658,7 @@ struct Expr {
                std::holds_alternative<WhenMatchExpr>(node) ||
                std::holds_alternative<LoopExpr>(node) ||
                std::holds_alternative<ForExpr>(node) ||
+               std::holds_alternative<ConstForExpr>(node) ||
                std::holds_alternative<ZoneExpr>(node) ||
                std::holds_alternative<DispatchExpr>(node) ||
                std::holds_alternative<AsmExpr>(node);
@@ -661,12 +697,27 @@ struct ExprStmt {
 };
 
 struct DeferStmt {
-    ExprPtr condition; // optional: non-null for `defer if cond: ...`
+    ExprPtr condition; // optional: non-null for `defer if cond { ... }`
     ExprPtr body;
     bool hasSemicolon = false;
 };
 
-using StmtVariant = std::variant<BindingStmt, TupleDestructStmt, ExprStmt, DeferStmt>;
+struct ErrDeferStmt {
+    std::optional<std::string> errBindName;
+    Span errBindSpan;
+    ExprPtr body;
+    bool hasSemicolon = false;
+};
+
+struct StaticAssertStmt {
+    ExprPtr condition;
+    std::string message;
+    Span messageSpan;
+    bool hasSemicolon = false;
+};
+
+using StmtVariant =
+    std::variant<BindingStmt, TupleDestructStmt, ExprStmt, DeferStmt, ErrDeferStmt, StaticAssertStmt>;
 
 struct Stmt {
     StmtVariant node;
@@ -724,7 +775,6 @@ struct RecordDecl {
     bool isOpaque = false;
     bool isUnion = false;
     bool isPacked = false;
-    BlockStyle blockStyle = BlockStyle::Indent;
     std::string name;
     Span nameSpan;
     std::vector<GenericParam> typeParams;
@@ -764,7 +814,6 @@ struct ChoiceVariantDecl {
 
 struct ChoiceDecl {
     bool isPub = false;
-    BlockStyle blockStyle = BlockStyle::Indent;
     std::string name;
     Span nameSpan;
     std::vector<GenericParam> typeParams;
@@ -791,7 +840,6 @@ struct AssocTypeDecl {
 
 struct TraitDecl {
     bool isPub = false;
-    BlockStyle blockStyle = BlockStyle::Indent;
     std::string name;
     Span nameSpan;
     std::vector<TraitRef> supertraits;
@@ -808,7 +856,6 @@ struct OnDecl {
     std::vector<AssocTypeDecl> assocTypes;
     std::vector<FnDecl> methods;
     bool wasInline = false;
-    BlockStyle blockStyle = BlockStyle::Indent;
     Span span;
 };
 
@@ -836,6 +883,14 @@ struct TestDecl {
     Span span;
 };
 
+struct StaticAssertDecl {
+    ExprPtr condition;
+    std::string message;
+    Span messageSpan;
+    bool hasSemicolon = false;
+    Span span;
+};
+
 struct Program {
     std::vector<ImportDecl> imports;
     std::vector<ConstDecl> constants;
@@ -847,6 +902,7 @@ struct Program {
     std::vector<OnDecl> onBlocks;
     std::vector<FnDecl> functions;
     std::vector<TestDecl> tests;
+    std::vector<StaticAssertDecl> staticAsserts;
     bool usesFString = false;
 };
 

@@ -25,7 +25,7 @@
 
 ## Overview
 
-Stag compiles brace-delimited source files (`.stag`) ahead-of-time to native machine code via LLVM. Brace-delimited blocks (`{ ... }`) are the sole official Stag syntax (rejected with `E1090` if omitted; legacy indentation/`end` blocks require `--allow-legacy-blocks` and emit `W1001`, with new compiler features supporting braces only). The toolchain ships as two standalone binaries plus an embedded 18-module Standard Kit:
+Stag compiles brace-delimited source files (`.stag`) ahead-of-time to native machine code via LLVM. Brace-delimited blocks (`{ ... }`) are the sole syntax of Stag (legacy indentation/`end` blocks are rejected with `E1090`; one-way migration is available via `--fmt-experimental --migrate-legacy`). The toolchain ships as two standalone binaries plus an embedded 18-module Standard Kit:
 
 - **`stagc`** — ahead-of-time compiler, native test runner (`--test`), static analysis reporting (`--emit=mem`, `--emit=par`, `--emit=hints`), and canonical formatter (`--fmt-experimental`, currently beta).
 - **`stag-lsp`** — Language Server Protocol implementation providing real-time diagnostics, hover types, go-to-definition, document symbols, semantic tokens, inlay hints, and Standard Kit completions.
@@ -35,15 +35,16 @@ Stag compiles brace-delimited source files (`.stag`) ahead-of-time to native mac
 
 | Area | Implemented Behavior |
 | :--- | :--- |
-| **Type System** | Explicit static typing, bidirectional local inference, generics (`record`, `choice`, `trait`, `attach`, `func`), monomorphization, tagged unions (`choice`) with exhaustive `match`, tuples, fixed arrays, fat-pointer slices (`[]T`, `[]mut T`), and UTF-8 `str`. |
-| **Memory Model** | Deterministic stack allocation, lexically scoped arena `zone` blocks, RAII `Drop` destructor insertion, `defer` statements, static move/use-after-move and escape analysis (`--emit=mem`), and runtime bounds/overflow/division checks (toggleable via `--unchecked`). |
-| **Auto-Parallelism** | Static dependence and reduction analysis (`--par=auto|force|autotune`, `--threads=N|auto`) with LLVM OpenMP/work-stealing runtime dispatch and `--emit=par` proof reports. |
+| **Type System & Metaprogramming** | Explicit static typing, bidirectional local inference, generics (`record`, `choice`, `trait`, `attach`, `func`), monomorphization, tagged unions (`choice`) with exhaustive `match`, structural typed error unions (`E1 \| E2`), tuples, fixed arrays, fat-pointer slices (`[]T`, `[]mut T`), UTF-8 `str`, and zero-macro typed structural metaprogramming (`static_assert`, `if const`, `const for` over `fields_of[T]` / `variants_of[T]`, `obj.(f)`, 17 compile-time type introspection intrinsics, `TARGET_OS`/`TARGET_ARCH`/`TARGET_PTR_BITS`). |
+| **Error Handling** | Unified value-based `Outcome[T, E]` and `Maybe[T]` with zero unwinding: `?` propagation with automatic `From` conversion, `??` short-circuit coalescing, `or [\|e\|] { ... }` inline handlers, `errdefer [\|e\|] { ... }` error-only LIFO cleanup, structural error unions (`E1 \| E2`), zero-cost 16-frame TLS error return trace, cold-path `!prof` branch weights, and must-use warning `W2009`. |
+| **Memory Model** | Deterministic stack allocation, lexically scoped arena `zone` blocks, RAII `Drop` destructor insertion, `defer`/`errdefer` statements, linear-time SZSM static analysis (escape `E4001`, borrow/`mem_copy`/`memcpy` separation `E4004`, path-sensitive nullability & C `nonnull` `E4007`, heap UAF/double-free `E4008`, interval/C buffer bounds `E4009`, definite div-by-zero/`INT_MIN / -1`/`@assert` traps `E4010`, `--emit=mem`), and runtime bounds/overflow/division checks (toggleable via `--unchecked`). |
+| **Auto-Parallelism** | Static dependence and reduction analysis (`--par=auto|force|autotune`, `--threads=N|auto`) with strict safety guards excluding foreign `CImport`/`extern` calls (except pure scalar `libm`/`const`), `@trusted`/`@critical` scopes, and `--unsafe` low-level operations; backed by LLVM work-stealing runtime dispatch and `--emit=par` proof reports. |
 | **C Interop, Direct C Modules & C/C++ Header Export** | Manual `extern func` FFI, `asm`, and `-L`/`-l` linking, plus **[beta]** direct C header/module imports via dynamically loaded `libclang` (`use c "header.h" as m`, `use c <math.h>`) with full C11/GNU11 layout fidelity, macro/inline bitcode bridge, and **[beta]** C11/C++11..23 header generation (`--emit=c-header`, `--emit-c-header`) with compile-time `STAG_STATIC_ASSERT` ABI checks. |
 | **Standard Kit** | 18 modules embedded directly inside `stagc` (no external runtime directory required): `alloc`, `args`, `check`, `hash`, `io`, `json`, `list`, `math`, `maybe`, `mem`, `outcome`, `path`, `rand`, `scribe`, `sys`, `table`, `text`, `time`. |
 | **Low-Level Systems** | Opt-in (`--unsafe`) scoped computed goto (`dispatch`/`jump`/`dispatch_addr`/`jump_addr`), explicit SIMD vectors (`vec[N]T` + intrinsics), bit manipulation & `bit_cast`, unaligned/volatile/non-temporal/`mem_zero_secure` memory I/O, hardware hints & constant-time select, lock-free atomics, manual `@noalias`/`@restrict`, `@musttail`, and multi-output/`inout`/named/`pure` `asm`. |
-| **Formal SMT Verification & Codegen Control** | Optional `--verify-memory=z3` formal SMT-LIB2 memory/bounds/termination/data-race prover (unified with Tier 1 `--unsafe` SIMD/unaligned/atomic/bit-ops/hints, opt-in surgical `--z3-fallback-szsm` for Tier 3 `asm`/`jump_addr`), pure formal contracts (`@requires`, `@ensures`, `@invariant`, `@decreases`, `@assert`, `old`, `valid_ptr`, `valid_range`, `disjoint`, `same_alloc`, `in_bounds`, `forall`), strictly audited `@trusted` boundaries (`W6009` TCB guard), and `@critical` exact unoptimized (`optnone noinline nomerge`) functions and blocks. |
+| **Formal SMT Verification & Codegen Control** | Optional `--verify-memory=z3` (`--z3-only=<pattern>` for per-function scoping, `-v`/`--verbose` for live progress) formal SMT-LIB2 memory/bounds/termination/data-race prover intended for small, modular, safety-critical functions. Standard mode automatically falls back per-function to SZSM on solver `Unknown`/timeout (`W4001`) while keeping disproved bugs (`E4012..E4017`) hard errors (`--z3-deep` / `--z3-strict-unknown` enforce `E4018`). Supports unified Tier 1 `--unsafe` verification, opt-in `--z3-fallback-szsm`, formal contracts (`@requires`, `@ensures`, `@invariant`, `@decreases`, `@assert`, `@nonnull`, `@bounds`, `@disjoint`, `old`, `valid_ptr`, `valid_range`, `disjoint`, `same_alloc`, `in_bounds`, `forall`), audited `@trusted` boundaries (`W6009`), and `@critical` exact unoptimized (`optnone noinline nomerge`) functions and blocks. |
 | **Build Performance** | Whole-program reachability tree-shaking & internalization, content-addressed incremental build cache, `--debug` fast split-module codegen, zero-FCA large-aggregate ABI, and automatic `lld` linking when available. |
-| **Diagnostics & Testing** | Structured error/warning codes (`E0000`–`E9002`, `W1001`, `W2001`–`W6008`), `--Werror`, built-in crash-isolated `test "..." { ... }` runner (`--test`, `--filter`, `--list`, `--fail-fast`), and an 8-engine coverage-guided, error-path soundness, and direct C-import fuzzer. |
+| **Diagnostics & Testing** | Structured error/warning codes (`E0000`–`E9002`, `W2001`–`W2009`, `W4001`, `W6001`–`W6009`), `--Werror`, built-in crash-isolated `test "..." { ... }` runner (`--test`, `--filter`, `--list`, `--fail-fast`), and an 8-engine coverage-guided, error-path soundness, and direct C-import fuzzer. |
 
 ---
 
@@ -76,18 +77,18 @@ Run the installer script from [stag-lang.github.io](https://stag-lang.github.io)
 curl -fsSL https://stag-lang.github.io/install.sh | bash
 ```
 
-### Direct Downloads (`v0.2.0` Pre-Release & Releases)
+### Direct Downloads (`v0.2.1` Pre-Release & Releases)
 
 Download prebuilt installers or portable archives directly below, or browse all releases at [GitHub Releases](https://github.com/stag-lang/stag/releases):
 
 | Platform | Architecture | Installer (Direct Download) | Portable Archive (Direct Download) |
 | :--- | :--- | :--- | :--- |
-| **Windows** | x86_64 | [stag-setup-0.2.0-windows-x64.exe](https://github.com/stag-lang/stag/releases/download/v0.2.0/stag-setup-0.2.0-windows-x64.exe) | [stag-0.2.0-windows-x64.zip](https://github.com/stag-lang/stag/releases/download/v0.2.0/stag-0.2.0-windows-x64.zip) |
-| **Linux** | x86_64 | [stag-setup-0.2.0-linux-x64](https://github.com/stag-lang/stag/releases/download/v0.2.0/stag-setup-0.2.0-linux-x64) | [stag-0.2.0-linux-x64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.2.0/stag-0.2.0-linux-x64.tar.gz) |
-| **Linux** | arm64 | [stag-setup-0.2.0-linux-arm64](https://github.com/stag-lang/stag/releases/download/v0.2.0/stag-setup-0.2.0-linux-arm64) | [stag-0.2.0-linux-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.2.0/stag-0.2.0-linux-arm64.tar.gz) |
-| **macOS** | arm64 | — | [stag-0.2.0-macos-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.2.0/stag-0.2.0-macos-arm64.tar.gz) |
+| **Windows** | x86_64 | [stag-setup-0.2.1-windows-x64.exe](https://github.com/stag-lang/stag/releases/download/v0.2.1/stag-setup-0.2.1-windows-x64.exe) | [stag-0.2.1-windows-x64.zip](https://github.com/stag-lang/stag/releases/download/v0.2.1/stag-0.2.1-windows-x64.zip) |
+| **Linux** | x86_64 | [stag-setup-0.2.1-linux-x64](https://github.com/stag-lang/stag/releases/download/v0.2.1/stag-setup-0.2.1-linux-x64) | [stag-0.2.1-linux-x64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.2.1/stag-0.2.1-linux-x64.tar.gz) |
+| **Linux** | arm64 | [stag-setup-0.2.1-linux-arm64](https://github.com/stag-lang/stag/releases/download/v0.2.1/stag-setup-0.2.1-linux-arm64) | [stag-0.2.1-linux-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.2.1/stag-0.2.1-linux-arm64.tar.gz) |
+| **macOS** | arm64 | — | [stag-0.2.1-macos-arm64.tar.gz](https://github.com/stag-lang/stag/releases/download/v0.2.1/stag-0.2.1-macos-arm64.tar.gz) |
 
-Verify downloaded artifacts using [SHA256SUMS.txt](https://github.com/stag-lang/stag/releases/download/v0.2.0/SHA256SUMS.txt). Both the Windows and Linux installers place `stagc` on your `PATH` and optionally install `stag-lsp` if selected during setup.
+Verify downloaded artifacts using [SHA256SUMS.txt](https://github.com/stag-lang/stag/releases/download/v0.2.1/SHA256SUMS.txt). Both the Windows and Linux installers place `stagc` on your `PATH` and optionally install `stag-lsp` if selected during setup.
 
 Verify your installation:
 
@@ -219,17 +220,18 @@ Usage: stagc [options] <input.stag> [extra.o|extra.a|extra.lib ...]
 | `--emit=<kind>` | Emit `exe` (default), `obj`, `asm`, `ir`, `c-header` [beta], `ast`, `hir`, `mem`, `smt`, `par`, `hints`, or `tokens`. |
 | `--emit-c-header <path>` | `[beta]` Emit a C11/C++11..23 header (`.h`) alongside compilation (`--c-header-prefix`, `--c-header-namespace`). |
 | `--verify-memory=<mode>` | Memory verification backend: `szsm` (default) or `z3` (formal SMT-LIB2 prover; supports unified verification with `--unsafe`). |
+| `--z3-only=<pattern>` | Repeatable/comma-separated function/module filter under `--verify-memory=z3` (unmatched functions use SZSM). |
 | `--z3-path=<path>` | Explicit path to the `z3` solver executable for `--verify-memory=z3`. |
-| `--z3-timeout=<ms>` | Per-VC Z3 timeout in milliseconds (default: `5000`; `15000` with `--z3-deep`). |
-| `--z3-rlimit=<N>` | Per-VC deterministic Z3 resource limit (default: `2000000`; `8000000` with `--z3-deep`). |
-| `--z3-deep` | High-effort Z3 mode (`--z3-effort=deep`): deeper splitting, 2-step k-induction, 3-component lexicographic termination, and multi-tactic solver portfolio. |
+| `--z3-timeout=<ms>` | Per-VC Z3 timeout in milliseconds (default: `2000`; `15000` with `--z3-deep`). |
+| `--z3-deep` | High-effort Z3 mode: deeper splitting, 2-step k-induction, 3-component lexicographic termination, multi-tactic portfolio, and hard `E4018` on solver unknown. |
+| `--z3-strict-unknown` | Fail with `E4018` on solver `Unknown`/timeout even in standard mode (default standard mode falls back per-function to SZSM with `W4001`). |
 | `--z3-strict-overflow` | Prove overflow freedom on all integer arithmetic under `--verify-memory=z3`. |
 | `--z3-prove-termination` | Prove loop termination for all loops via ranking functions or `@decreases(...)` under `--verify-memory=z3`. |
 | `--z3-fallback-szsm` | Under `--verify-memory=z3`, fall back only functions with unverifiable Tier 3 constructs (`asm`, `jump_addr`, pointer `bit_cast`, `simd_gather`/`simd_scatter`) outside `@trusted` to SZSM. |
 | `--par[=<mode>]` | Loop auto-parallelization: `off` (default), `auto`, `force`, `autotune`. |
 | `--threads=<N\|auto>` | Worker thread count for `--par` (alias: `-j <N\|auto>`). |
-| `--cpu=<name\|native>` | Target CPU for SIMD/vectorization (alias: `-mcpu`). |
-| `--features=<list>` | Target feature flags such as `+avx2,+fma` (alias: `--mattr`). |
+| `--cpu=<name\|native>` | Target CPU for SIMD/vectorization. |
+| `--features=<list>` | Target feature flags such as `+avx2,+fma`. |
 | `--target=<triple>` | Cross-compilation target triple (default: host triple). |
 | `-I <dir>` | Add directory to module and C header search path. |
 | `--c-include <dir>` | `[beta]` Add C header search directory for `use c` imports. |
@@ -241,11 +243,11 @@ Usage: stagc [options] <input.stag> [extra.o|extra.a|extra.lib ...]
 | `-g` | Emit DWARF / CodeView debug symbols. |
 | `--unchecked` | Disable runtime bounds, overflow, and division trap checks. |
 | `--unsafe` | Enable opt-in low-level systems extensions (`dispatch`, `vec[N]T`/SIMD, bit intrinsics, unaligned/volatile/nontemporal I/O, hardware hints, `@noalias`, `@musttail`, multi-output/`inout`/named `asm`, atomics); caller assumes safety responsibility. |
-| `--allow-legacy-blocks` | Permit legacy indentation/`end` blocks with warning `W1001` (official syntax is `{ ... }`; new features are brace-only). |
 | `--Werror` | Treat all compiler warnings as errors. |
 | `--verify-only` | Run frontend, analyses, and LLVM IR verification without emitting output. |
 | `--test` | Compile and run `test "..." { ... }` blocks (`--filter`, `--list`, `--fail-fast`). |
-| `--fmt-experimental` | `[beta]` Format Stag source into official `{ ... }` brace style and migrate legacy indentation/`end` files (`-i`, `--check`, `--format-config`). |
+| `--fmt-experimental` | `[beta]` Canonical 4-space `{ ... }` formatter (`-i`, `--check`, `-o`). |
+| `--migrate-legacy` | `[beta]` With `--fmt-experimental`: one-way translation of legacy indentation/`end` files into `{ ... }` braces. |
 
 ---
 

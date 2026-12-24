@@ -38,6 +38,10 @@ struct Z3VerifyOptions {
     bool proveTermination = false;    // Require Z3 ranking-function termination proof for all loops
     bool deepMode = false;            // `--z3-deep`: deeper splitting, k-induction, tactic portfolio, higher budget
     bool fallbackSzsm = false;        // `--z3-fallback-szsm`: per-function fallback to SZSM for unverifiable constructs
+    bool autoFallbackOnUnknown = true; // Standard mode: auto-fallback to SZSM on solver timeout/unknown with W4001
+    std::vector<std::string> onlyFilters; // `--z3-only=<pattern>`: verify only matching functions under Z3
+    bool verbose = false;             // `-v` / `--verbose`: live per-function Z3 progress & timings
+    std::ostream *verboseStream = nullptr; // Optional stream for verbose progress (defaults to std::cerr)
 };
 
 // Locate an installed Z3 solver executable using explicit path, STAG_Z3_PATH, PATH,

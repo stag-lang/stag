@@ -12,9 +12,50 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Stag Standard Kit: fallible result container (`Outcome<T, E>`).
-// Directly compatible with postfix `?` error propagation.
+// Stag Standard Kit: fallible result container (`Outcome<T, E>`), zero-heap context wrapper,
+// and zero-cost error return trace inspection.
+// Directly compatible with postfix `?`, `??`, `or |e| { ... }`, `errdefer |e| { ... }`,
+// structural error unions `E1 | E2`, and automatic `From` conversion via `func from(e: Src) -> Dst`.
 use kit.maybe (Maybe)
+
+pub record ContextError[E] {
+    msg: str
+    cause: E
+}
+
+pub record ErrorTraceFrame {
+    file: str
+    line: i64
+    func_name: str
+}
+
+pub func error_trace_depth() -> i64 {
+    __stag_err_trace_depth()
+}
+
+pub func error_trace_clear() {
+    __stag_err_trace_clear()
+}
+
+pub func error_trace_file(idx: i64) -> str {
+    __stag_err_trace_file(idx)
+}
+
+pub func error_trace_line(idx: i64) -> i64 {
+    __stag_err_trace_line(idx)
+}
+
+pub func error_trace_func(idx: i64) -> str {
+    __stag_err_trace_func(idx)
+}
+
+pub func error_trace_frame(idx: i64) -> ErrorTraceFrame {
+    ErrorTraceFrame {
+        file: __stag_err_trace_file(idx),
+        line: __stag_err_trace_line(idx),
+        func_name: __stag_err_trace_func(idx),
+    }
+}
 
 pub choice Outcome[T, E] {
     Ok(T)
@@ -40,6 +81,16 @@ attach[T, E] Outcome[T, E] {
         match self {
             case Outcome.Ok(v): v
             case Outcome.Err(_): trap()
+        }
+    }
+
+    pub func expect(self, msg: str) -> T {
+        match self {
+            case Outcome.Ok(v): v
+            case Outcome.Err(_) {
+                _ := msg.len
+                trap()
+            }
         }
     }
 
@@ -71,6 +122,20 @@ attach[T, E] Outcome[T, E] {
         }
     }
 
+    pub func and_then[U](self, f: func(T) -> Outcome[U, E]) -> Outcome[U, E] {
+        match self {
+            case Outcome.Ok(v): f(v)
+            case Outcome.Err(e): Outcome.Err(e)
+        }
+    }
+
+    pub func or_else[F](self, f: func(E) -> Outcome[T, F]) -> Outcome[T, F] {
+        match self {
+            case Outcome.Ok(v): Outcome.Ok(v)
+            case Outcome.Err(e): f(e)
+        }
+    }
+
     pub func ok(self) -> Maybe[T] {
         match self {
             case Outcome.Ok(v): Maybe.Some(v)
@@ -83,5 +148,12 @@ attach[T, E] Outcome[T, E] {
             case Outcome.Ok(_): Maybe.None
             case Outcome.Err(e): Maybe.Some(e)
         }
+    }
+}
+
+pub func with_context[T, E](res: Outcome[T, E], msg: str) -> Outcome[T, ContextError[E]] {
+    match res {
+        case Outcome.Ok(v): Outcome.Ok(v)
+        case Outcome.Err(e): Outcome.Err(ContextError[E] { msg: msg, cause: e })
     }
 }

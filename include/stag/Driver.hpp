@@ -18,7 +18,6 @@
 #include "stag/Backend.hpp"
 #include "stag/BuildCache.hpp"
 #include "stag/Diagnostics.hpp"
-#include "stag/FormatConfig.hpp"
 #include "stag/Hir.hpp"
 #include "stag/Optimizer.hpp"
 #include "stag/SourceManager.hpp"
@@ -58,8 +57,6 @@ struct CompileOptions {
     std::string targetCpu;      // "", "native", or explicit LLVM CPU name (e.g. "skylake", "znver4")
     std::string targetFeatures; // e.g. "+avx2,+fma"
     std::string kitPath;
-    std::string formatConfigPath;
-    std::optional<FormatConfig> inlineFormatConfig;
     std::vector<std::string> importPaths;
     std::vector<std::string> cIncludeDirs; // --c-include <dir>: C header search paths for `use c`
     std::vector<std::string> cDefines;     // -D <NAME[=VAL]>: C preprocessor macros for `use c`
@@ -86,7 +83,6 @@ struct CompileOptions {
     std::string cacheDir;     // --cache-dir=<dir>: override cache directory
     bool timePasses = false;          // --time-passes: print per-phase compilation timings
     bool allowUnsafeLowLevel = false; // --unsafe: enable opt-in low-level extensions
-    bool allowLegacyBlocks = false;   // --allow-legacy-blocks: permit legacy indent/'end' blocks (deprecated)
     bool verifyMemoryZ3 = false;      // --verify-memory=z3: formal Z3 SMT memory verifier
     std::string z3Path;               // --z3-path=<path>: optional explicit Z3 solver binary path
     uint32_t z3TimeoutMs = 2000U;     // --z3-timeout=<ms>: per-VC soft Z3 timeout in ms
@@ -94,7 +90,11 @@ struct CompileOptions {
     bool z3ProveTermination = false;  // --z3-prove-termination: require loop termination proofs
     bool z3Deep = false;              // --z3-deep: deep invariant/termination/splitting solver mode
     bool z3FallbackSzsm = false;      // --z3-fallback-szsm: per-function SZSM fallback for unverifiable low-level ops
+    bool z3StrictUnknown = false;     // --z3-strict-unknown: reject solver unknown with E4018 even in standard mode
+    std::vector<std::string> z3OnlyFilters; // --z3-only=<pattern>: verify only matching functions under Z3
     bool z3TimeoutExplicit = false;   // true when --z3-timeout was explicitly passed on CLI
+    bool verbose = false;             // -v / --verbose / -verbose: live progress (e.g. Z3 per-function status)
+    std::ostream *verboseStream = nullptr; // Optional override for verbose output (defaults to std::cerr)
     bool runtimeChecks = true;
     bool warningsAsErrors = false;
     bool verifyOnly = false;

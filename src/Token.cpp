@@ -22,8 +22,6 @@ std::string_view tokenKindName(TokenKind kind) noexcept {
     case TokenKind::Eof: return "EOF";
     case TokenKind::Invalid: return "INVALID";
     case TokenKind::Newline: return "NEWLINE";
-    case TokenKind::Indent: return "INDENT";
-    case TokenKind::Dedent: return "DEDENT";
     case TokenKind::Ident: return "IDENT";
     case TokenKind::Label: return "LABEL";
     case TokenKind::IntLiteral: return "INT";
@@ -40,6 +38,8 @@ std::string_view tokenKindName(TokenKind kind) noexcept {
     case TokenKind::KwIn: return "in";
     case TokenKind::KwSelf: return "self";
     case TokenKind::KwDefer: return "defer";
+    case TokenKind::KwErrDefer: return "errdefer";
+    case TokenKind::KwStaticAssert: return "static_assert";
     case TokenKind::KwRecord: return "record";
     case TokenKind::KwUnion: return "union";
     case TokenKind::KwChoice: return "choice";
@@ -97,6 +97,7 @@ std::string_view tokenKindName(TokenKind kind) noexcept {
     case TokenKind::DotDotEq: return "..=";
     case TokenKind::Ellipsis: return "...";
     case TokenKind::Question: return "?";
+    case TokenKind::QuestionQuestion: return "??";
     case TokenKind::Hash: return "#";
     case TokenKind::Arrow: return "->";
     case TokenKind::PipeGt: return "|>";
@@ -163,6 +164,8 @@ TokenKind lookupKeyword(std::string_view ident) noexcept {
     if (ident == "in") return TokenKind::KwIn;
     if (ident == "self") return TokenKind::KwSelf;
     if (ident == "defer") return TokenKind::KwDefer;
+    if (ident == "errdefer") return TokenKind::KwErrDefer;
+    if (ident == "static_assert") return TokenKind::KwStaticAssert;
     if (ident == "record") return TokenKind::KwRecord;
     if (ident == "union") return TokenKind::KwUnion;
     if (ident == "choice") return TokenKind::KwChoice;

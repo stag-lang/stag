@@ -18,6 +18,7 @@
 #include "stag/CodeGen.hpp"
 #include "stag/Driver.hpp"
 #include "stag/Formatter.hpp"
+#include "stag/MemoryAnalysis.hpp"
 #include "stag/Lexer.hpp"
 #include "stag/ModuleLoader.hpp"
 #include "stag/Parser.hpp"
@@ -36,7 +37,6 @@ namespace {
 bool compileAndVerify(const std::string &src, OptLevel opt, std::string *irOut = nullptr) {
     Driver driver;
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::LlvmIr;
     opts.optLevel = opt;
 
@@ -58,21 +58,24 @@ bool compileAndVerify(const std::string &src, OptLevel opt, std::string *irOut =
 
 STAG_TEST(codegen_all_opt_levels_and_types) {
     const std::string src = R"(
-func take_unit(a: i32, u: unit, b: u16) -> i64:
+func take_unit(a: i32, u: unit, b: u16) -> i64 {
     x: i8 := -128
     y: u8 := 255
     z: f32 := 1.5
     w: f64 := z as f64 + x as f64 + y as f64
     eq := u == ()
     ne := () != u
-    if eq && !ne:
+    if eq && !ne {
         a as i64 + b as i64 + w as i64
-    else:
+    } else {
         0
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     v := take_unit(10, (), 20)
     (v & 127) as i32
+}
 )";
 
     for (OptLevel lvl : {OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3, OptLevel::Os, OptLevel::Oz}) {
@@ -86,13 +89,16 @@ STAG_TEST(codegen_unit_main_wrapper_and_noreturn_extern) {
     const std::string src = R"(
 extern func exit(code: i32) -> never
 
-func helper(c: bool) -> i64:
-    if c:
+func helper(c: bool) -> i64 {
+    if c {
         exit(1);
+    }
     42
+}
 
-func main():
+func main() {
     _ := helper(false)
+}
 )";
 
     std::string ir;
@@ -103,21 +109,26 @@ func main():
 
 STAG_TEST(codegen_diverging_control_flow_and_short_circuit) {
     const std::string src = R"(
-func tricky(c: bool, x: i64) -> i64:
+func tricky(c: bool, x: i64) -> i64 {
     _ := c && (return 1)
     _ := c || (return 2)
-    a := match:
+    a := match {
         case x < 0: return -1
         case x == 0: 10
         else: 20
-    b := @outer: loop:
-        loop:
-            if a > 15:
+    }
+    b := @outer: loop {
+        loop {
+            if a > 15 {
                 break @outer a + 1
+            }
             break @outer a + 2
+        }
+    }
     return b
     dead := b + 99
     dead
+}
 
 func main() -> i32 = tricky(true, 0) as i32
 )";
@@ -128,7 +139,7 @@ func main() -> i32 = tricky(true, 0) as i32
 
 STAG_TEST(codegen_masked_shifts_and_compound_assigns) {
     const std::string src = R"(
-func ops(var a: i32, var b: u32) -> i32:
+func ops(var a: i32, var b: u32) -> i32 {
     a += 10
     a -= 3
     a *= 2
@@ -142,6 +153,7 @@ func ops(var a: i32, var b: u32) -> i32:
     b <<= 64
     b >>= 33
     a + b as i32
+}
 
 func main() -> i32 = ops(5, 16)
 )";
@@ -157,11 +169,13 @@ STAG_TEST(codegen_inline_asm_ir_verification) {
     const std::string src = R"(
 func add_asm(a: i64, b: i64) -> i64 = asm alignstack intel { "mov $0, $1", "add $0, $2" } in("r"(a), "r"(b)) out("=&r": i64) clobber("cc")
 
-func div_input(c: bool, x: i64) -> i64:
-    if c:
+func div_input(c: bool, x: i64) -> i64 {
+    if c {
         asm { "nop" } in("r"(return x))
+    }
     asm volatile { "nop" }
     add_asm(x, 1)
+}
 
 func main() -> i32 = div_input(false, 41) as i32
 )";
@@ -178,15 +192,16 @@ STAG_TEST(codegen_records_arrays_pointers_and_zero_sized) {
     const std::string src = R"(
 record Empty
 
-record Mixed:
+record Mixed {
     u: unit
     e: Empty
     x: i64
     arr: [3]i32
+}
 
 func make_mixed(v: i64) -> Mixed = Mixed { arr: [1, 2, 3], x: v, e: Empty {}, u: () }
 
-func main() -> i32:
+func main() -> i32 {
     e := Empty {}
     pe: *Empty := &e
     var m = make_mixed(10)
@@ -198,10 +213,12 @@ func main() -> i32:
     rval_elem := [10, 20, 30][1]
     rval_field := make_mixed(9).x
     p_roundtrip := pm as u64 as *Mixed
-    if pe != null && p_roundtrip as bool:
+    if pe != null && p_roundtrip as bool {
         (pm.x + pm.arr[2] as i64 + big_zero[2000] + big_rt[31] + rval_elem + rval_field) as i32
-    else:
+    } else {
         0
+    }
+}
 )";
 
     std::string ir;
@@ -218,45 +235,56 @@ const ZERO: i64 = 0
 
 record Empty
 
-record Outer:
+record Outer {
     ch: Nested
     tag: TagOnly
+}
 
-choice TagOnly:
+choice TagOnly {
     Alpha
     Beta
     Gamma
+}
 
-choice ZstChoice:
+choice ZstChoice {
     U
     E(Empty)
     R { u: unit }
+}
 
-choice Nested:
+choice Nested {
     UnitVar
     Num(i64)
     Pair { x: i64, y: str, z: Empty }
+}
 
-func test_diverging_match(c: TagOnly) -> i64:
-    match c:
+func test_diverging_match(c: TagOnly) -> i64 {
+    match c {
         case TagOnly.Alpha: return 1
         case TagOnly.Beta: return 2
         case TagOnly.Gamma: return 3
+    }
+}
 
-func inspect_nested(n: Nested) -> i64:
-    match n:
+func inspect_nested(n: Nested) -> i64 {
+    match n {
         case Nested.UnitVar: 0
-        case Nested.Num(var v):
+        case Nested.Num(var v) {
             v += 1
             v
-        case Nested.Pair { x, y, z }:
+        }
+        case Nested.Pair { x, y, z } {
             _ez: Empty := z
-            if y == "hi":
+            if y == "hi" {
                 x + y.len
-            else:
+            } else {
                 x
+            }
+        }
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var arr: [LEN]i64 = [1, 2, 3, 4]
     s: []mut i64 := arr[1..3]
     s[0] = 20
@@ -265,18 +293,22 @@ func main() -> i32:
     sub_st := st[0..5]
     o := Outer { ch: Nested.Pair { x: ro[0], y: sub_st, z: Empty {} }, tag: TagOnly.Beta }
     zc := ZstChoice.E(Empty {})
-    z_res := match zc:
+    z_res := match zc {
         case ZstChoice.U: 1
         case ZstChoice.E(_): 2
         case ZstChoice.R { u: _ }: 3
-    int_res := match ro[0]:
+    }
+    int_res := match ro[0] {
         case ZERO: 0
         case 20: 1
         else: 2
-    _ := match st:
-        case "a": pass
-        case "b": pass
+    }
+    _ := match st {
+        case "a" {}
+        case "b" {}
+    }
     (inspect_nested(o.ch) + test_diverging_match(o.tag) + z_res + int_res) as i32
+}
 )";
 
     std::string ir;
@@ -293,7 +325,6 @@ STAG_TEST(codegen_phase5_modules_methods_and_defer_cfg) {
     Driver driver;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.virtualFiles = {
@@ -301,14 +332,17 @@ STAG_TEST(codegen_phase5_modules_methods_and_defer_cfg) {
              R"STAG(
 extern func puts(s: *u8) -> i32
 
-pub record Node:
+pub record Node {
     k: i64
 
     pub func make(k: i64) -> Node = Node { k: k }
-    pub func get(in self) -> i64 = self.k
 
-pub func greet():
+    pub func get(in self) -> i64 = self.k
+}
+
+pub func greet() {
     _ := puts("ok".ptr)
+}
 )STAG"},
         };
 
@@ -317,32 +351,42 @@ use other
 
 extern func puts(s: *u8) -> i32
 
-record Node:
+record Node {
     a: i64
     b: i64
+}
 
-func complex_defer(flag: bool) -> i64:
+func complex_defer(flag: bool) -> i64 {
     var x: i64 = 0
-    defer:
-        defer:
+    defer {
+        defer {
             x += 1
+        }
         x += 2
-    defer if flag then x += 10
-    @outer: loop:
-        defer:
+    }
+    defer if flag { x += 10 }
+    @outer: loop {
+        defer {
             x += 100
-        if flag:
-            break @outer do:
-                defer:
+        }
+        if flag {
+            break @outer do {
+                defer {
                     x += 5
+                }
                 other.Node.make(7).get()
+            }
+        }
         return 42
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     other.greet()
     _ := puts("root".ptr)
     n := Node { a: 1, b: 2 }
     (complex_defer(true) + complex_defer(false) + n.a + n.b) as i32
+}
 )";
 
         llvm::LLVMContext ctx;
@@ -360,41 +404,45 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase6_multi_abi_c_lowering) {
     const std::string src = R"(
-extern record S3:
+extern record S3 {
     a: u8
     b: u8
     c: u8
+}
 
-extern record S8F:
+extern record S8F {
     x: f32
     y: f32
+}
 
-extern record S16Mix:
+extern record S16Mix {
     a: i64
     b: f64
+}
 
-extern record S24:
+extern record S24 {
     x: i64
     y: i64
     z: i64
+}
 
 extern func pass_s3(v: S3) -> S3 = v
 extern func pass_s8f(v: S8F) -> S8F = v
 extern func pass_s16(v: S16Mix) -> S16Mix = v
 extern func pass_s24(v: S24) -> S24 = v
 
-func main() -> i32:
+func main() -> i32 {
     r3 := pass_s3(S3 { a: 1, b: 2, c: 3 })
     r8 := pass_s8f(S8F { x: 1.0, y: 2.0 })
     r16 := pass_s16(S16Mix { a: 7, b: 3.5 })
     r24 := pass_s24(S24 { x: 1, y: 2, z: 3 })
     r3.a as i32 + r8.x as i32 + r16.a as i32 + r24.z as i32
+}
 )";
 
     auto emitForTriple = [&](const std::string &triple, OptLevel opt, std::string &irOut) -> bool {
         Driver driver;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.targetTriple = triple;
@@ -467,10 +515,11 @@ STAG_TEST(codegen_phase6_fn_pointers_variadic_and_globals) {
     const std::string src = R"(
 extern record Handle
 
-extern record Big:
+extern record Big {
     a: i64
     b: i64
     c: i64
+}
 
 extern const g_ro: i32
 extern var g_rw: i64
@@ -478,14 +527,15 @@ extern var g_rw: i64
 extern func var_log(fmt: *u8, ...) -> i32
 extern func big_echo(x: Big) -> Big = x
 
-record Dispatch:
+record Dispatch {
     op: func(i64, i64) -> i64
+}
 
 func add(a: i64, b: i64) -> i64 = a + b
 
 func mul(a: i64, b: i64) -> i64 = a * b
 
-func main() -> i32:
+func main() -> i32 {
     tbl: [2]func(i64, i64) -> i64 := [add, mul]
     d := Dispatch { op: tbl[1] }
     f_var: extern func(*u8, ...) -> i32 := var_log
@@ -495,6 +545,7 @@ func main() -> i32:
     g_rw += g_ro as i64 + b_res.c
     _ := f_var("%d %f".ptr, 1i8, 2.5f32)
     (tbl[0](3, 4) + d.op(5, 6)) as i32
+}
 )";
 
     std::string ir;
@@ -507,106 +558,131 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase6_5_all_seven_c_abis_and_object_emission) {
     const std::string src = R"(
-extern record S3:
+extern record S3 {
     a: u8
     b: u8
     c: u8
+}
 
-extern record S4F:
+extern record S4F {
     x: f32
+}
 
-extern record WrapS4F:
+extern record WrapS4F {
     inner: S4F
+}
 
-extern record S8I:
+extern record S8I {
     a: i32
     b: i32
+}
 
-extern record S8IF:
+extern record S8IF {
     a: i32
     b: f32
+}
 
-extern record S8F:
+extern record S8F {
     x: f32
     y: f32
+}
 
-extern record S8D:
+extern record S8D {
     x: f64
+}
 
-extern record S16ID:
+extern record S16ID {
     a: i64
     b: f64
+}
 
-extern record S16FD:
+extern record S16FD {
     a: f32
     b: f64
+}
 
-extern record S16DF:
+extern record S16DF {
     a: f64
     b: f32
+}
 
-extern record S16II:
+extern record S16II {
     a: i64
     b: i64
+}
 
-extern record S16I8I4:
+extern record S16I8I4 {
     a: i64
     b: i32
+}
 
-extern record S16I4I8:
+extern record S16I4I8 {
     a: i32
     b: i64
+}
 
-extern record S16PI:
+extern record S16PI {
     p: *i32
     b: i64
+}
 
-extern record S16D2:
+extern record S16D2 {
     a: f64
     b: f64
+}
 
-extern record S24:
+extern record S24 {
     x: i64
     y: i64
     z: i64
+}
 
-extern record S32D4:
+extern record S32D4 {
     a: f64
     b: f64
     c: f64
     d: f64
+}
 
-extern packed record S9Packed:
+extern packed record S9Packed {
     tag: u8
     val: i64
+}
 
-extern packed record P9Float:
+extern packed record P9Float {
     tag: u8
     val: f64
+}
 
-extern packed record S8IFPacked:
+extern packed record S8IFPacked {
     a: i32
     b: f32
+}
 
-extern union U4IF:
+extern union U4IF {
     i: i32
     f: f32
+}
 
-extern union U8ID:
+extern union U8ID {
     i: i64
     d: f64
+}
 
-extern union U16ID:
+extern union U16ID {
     a: S16II
     b: S16D2
+}
 
-extern union U24:
+extern union U24 {
     a: S24
     b: i64
+}
 
-extern union U8F2:
+extern union U8F2 {
     v: S8F
     arr: [2]f32
+}
 
 extern func f_scalars(a: i8, b: u8, c: i16, d: u16, e: bool, f: i32, g: u32) -> i8 = a
 extern func f_u16(x: u16) -> u16 = x
@@ -641,7 +717,7 @@ extern func f_exhaust_fp8_s8f(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g:
 extern func f_sret_exhaust(a: i64, b: i64, c: i64, d: i64, s: S16II) -> S24 = S24 { x: a + s.a, y: b + s.b, z: c + d }
 extern func f_var_exhaust(a: i64, b: i64, c: i64, d: i64, e: i64, ...) -> i64
 
-func main() -> i32:
+func main() -> i32 {
     _ := f_scalars(1, 2, 3, 4, true, 5, 6)
     _ := f_u16(7)
     _ := f_bool(false)
@@ -675,13 +751,13 @@ func main() -> i32:
     _ := f_sret_exhaust(1, 2, 3, 4, S16II { a: 5, b: 6 })
     _ := f_var_exhaust(1, 2, 3, 4, 5, S16II { a: 6, b: 7 })
     p9.tag as i32 + u4.i + sizeof(S16ID) as i32 + alignof(S16ID) as i32
+}
 )";
 
     auto compileTarget = [&](const std::string &triple, std::string &irOut,
                              bool emitAsm = false) -> bool {
         Driver driver;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O0;
         opts.targetTriple = triple;
@@ -840,22 +916,23 @@ func main() -> i32:
     {
         Driver driver;
         const std::string ccSrc64 = R"(
-extern record S16ID:
+extern record S16ID {
     a: i64
     b: f64
+}
 
 extern "win64" func w_fn(v: S16ID) -> S16ID = v
 extern "sysv64" func s_fn(v: S16ID) -> S16ID = v
 
-func main() -> i32:
+func main() -> i32 {
     a := w_fn(S16ID { a: 1, b: 2.0 })
     b := s_fn(a)
     b.a as i32
+}
 )";
         for (const std::string &t : {std::string("x86_64-w64-windows-gnu"),
                                      std::string("x86_64-unknown-linux-gnu")}) {
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.targetTriple = t;
             llvm::LLVMContext ctx;
@@ -873,12 +950,14 @@ func main() -> i32:
         }
 
         const std::string ccSrc32 = R"(
-extern record S4:
+extern record S4 {
     a: i32
+}
 
-extern record S8I:
+extern record S8I {
     a: i32
     b: i32
+}
 
 extern "stdcall" func sc_add(a: i32, b: i32) -> i32 = a + b
 extern "fastcall" func fc_add(a: i32, b: i32, c: i32) -> i32 = a + b + c
@@ -889,7 +968,6 @@ func main() -> i32 = sc_add(1, 2) + fc_add(3, 4, 5) + fc_s4(S4 { a: 6 }, 7, 8) +
 )";
         {
             CompileOptions optsGnu;
-            optsGnu.allowLegacyBlocks = true;
             optsGnu.emit = EmitKind::LlvmIr;
             optsGnu.targetTriple = "i686-pc-windows-gnu";
             llvm::LLVMContext ctxGnu;
@@ -906,7 +984,6 @@ func main() -> i32 = sc_add(1, 2) + fc_add(3, 4, 5) + fc_s4(S4 { a: 6 }, 7, 8) +
         }
         {
             CompileOptions optsMsvc;
-            optsMsvc.allowLegacyBlocks = true;
             optsMsvc.emit = EmitKind::LlvmIr;
             optsMsvc.targetTriple = "i686-pc-windows-msvc";
             llvm::LLVMContext ctxMsvc;
@@ -923,21 +1000,27 @@ func main() -> i32 = sc_add(1, 2) + fc_add(3, 4, 5) + fc_s4(S4 { a: 6 }, 7, 8) +
 
 STAG_TEST(codegen_phase7_generics_const_fn_and_static) {
     const std::string src = R"(
-choice Option[T]:
+choice Option[T] {
     None
     Some(T)
+}
 
-attach[T] Option[T]:
-    func map[U](in self, f: func(T) -> U) -> Option[U]:
-        match *self:
+attach[T] Option[T] {
+    func map[U](in self, f: func(T) -> U) -> Option[U] {
+        match *self {
             case Option.None: Option.None
             case Option.Some(v): Option.Some(f(v))
+        }
+    }
+}
 
-const func fib(n: i64) -> i64:
-    if n <= 1:
+const func fib(n: i64) -> i64 {
+    if n <= 1 {
         n
-    else:
+    } else {
         fib(n - 1) + fib(n - 2)
+    }
+}
 
 func dbl(x: i64) -> i64 = x * 2
 
@@ -945,23 +1028,25 @@ static MSG_OPT: Option[str] = Option.Some("stag")
 static FN_TBL: [2]func(i64) -> i64 = [dbl, dbl]
 static var ACC: i64 = fib(6)
 
-func main() -> i32:
+func main() -> i32 {
     arr: [fib(5)]i64 := [1; fib(5)]
     o: Option[i64] := Option.Some(arr[0] + ACC)
     mapped := o.map(dbl)
-    s_len := match MSG_OPT:
+    s_len := match MSG_OPT {
         case Option.Some(s): s.len
         case Option.None: 0
-    v := match mapped:
+    }
+    v := match mapped {
         case Option.Some(n): FN_TBL[0](n)
         case Option.None: 0
+    }
     (v + s_len) as i32
+}
 )";
 
     Driver driver;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         llvm::LLVMContext ctx;
@@ -984,7 +1069,6 @@ func main() -> i32:
     // Verify HIR dump prints Static, StaticMut, and ConstFn cleanly.
     {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hir;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -999,33 +1083,40 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase8_debug_info_and_runtime_checks) {
     const std::string src = R"(
-record Node:
+record Node {
     val: i64
     next: *Node
+}
 
-choice Opt[T]:
+choice Opt[T] {
     None
     Some(T)
+}
 
-trait Score:
+trait Score {
     func score(in self) -> i64
+}
 
-attach i64 : Score:
+attach i64 : Score {
     func score(in self) -> i64 = *self * 2
+}
 
-func eval[T: Score](x: T, a: [4]i64, idx: i64, d: i64) -> i64:
+func eval[T: Score](x: T, a: [4]i64, idx: i64, d: i64) -> i64 {
     s := a[0..idx]
     v := s[0] / d
     x.score() + v
+}
 
-func main() -> i32:
+func main() -> i32 {
     n := Node { val: 7, next: null }
     o: Opt[i64] := Opt.Some(n.val)
-    k := match o:
+    k := match o {
         case Opt.Some(v): v
         case Opt.None: 0
+    }
     arr: [4]i64 := [10, 20, 30, 40]
     eval(k, arr, 2, 2) as i32
+}
 )";
 
     Driver driver;
@@ -1036,7 +1127,6 @@ func main() -> i32:
                                       std::string("x86_64-pc-windows-msvc")}) {
         for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.optLevel = opt;
             opts.targetTriple = triple;
@@ -1072,7 +1162,6 @@ func main() -> i32:
     // 2. Runtime safety checks ON by default vs OFF under --unchecked.
     {
         CompileOptions checkedOpts;
-        checkedOpts.allowLegacyBlocks = true;
         checkedOpts.emit = EmitKind::LlvmIr;
         checkedOpts.optLevel = OptLevel::O0;
         checkedOpts.runtimeChecks = true;
@@ -1089,7 +1178,6 @@ func main() -> i32:
     }
     {
         CompileOptions uncheckedOpts;
-        uncheckedOpts.allowLegacyBlocks = true;
         uncheckedOpts.emit = EmitKind::LlvmIr;
         uncheckedOpts.optLevel = OptLevel::O0;
         uncheckedOpts.runtimeChecks = false;
@@ -1107,22 +1195,28 @@ STAG_TEST(codegen_phase9_drop_glue_for_and_closures) {
     const std::string src = R"(
 static var LOG: i64 = 0
 
-record Res:
+record Res {
     id: i64
+}
 
-attach Res : Drop:
-    func drop(mut self):
+attach Res : Drop {
+    func drop(mut self) {
         LOG += self.id
+    }
+}
 
-record Wrap:
+record Wrap {
     a: Res
     b: Res
+}
 
-func apply[F](xs: []i64, f: F):
-    for x in xs:
+func apply[F](xs: []i64, f: F) {
+    for x in xs {
         f(x)
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     w := Wrap { a: Res { id: 1 }, b: Res { id: 2 } }
     arr := [10, 20, 12]
     var sum = 0
@@ -1130,12 +1224,12 @@ func main() -> i32:
     cb: extern func(i32) -> i32 := func(n) = n + 1
     _ := cb(w.a.id as i32)
     sum as i32
+}
 )";
 
     Driver driver;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.debugInfo = true;
@@ -1155,28 +1249,33 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase10_ops_try_ptr_math_and_intrinsics) {
     const std::string src = R"(
-choice Option[T]:
+choice Option[T] {
     None
     Some(T)
+}
 
-record Vec2:
+record Vec2 {
     x: i64
     y: i64
+}
 
-attach Vec2 : Add:
+attach Vec2 : Add {
     type Output = Vec2
 
     func add(in self, rhs: Self) -> Self.Output = Vec2 { x: self.x + rhs.x, y: self.y + rhs.y }
+}
 
-attach Vec2 : Eq:
+attach Vec2 : Eq {
     func eq(in self, other: *Self) -> bool = self.x == other.x && self.y == other.y
+}
 
-func try_add(a: Option[Vec2], b: Option[Vec2]) -> Option[Vec2]:
+func try_add(a: Option[Vec2], b: Option[Vec2]) -> Option[Vec2] {
     v1 := a?
     v2 := b?
     Option.Some(v1 + v2)
+}
 
-func mem_ops(dst: *mut i64, src: *i64, buf: *mut u8) -> []i64:
+func mem_ops(dst: *mut i64, src: *i64, buf: *mut u8) -> []i64 {
     p2 := dst.add(1)
     ptr_write(p2, ptr_read(src))
     mem_copy(dst, src, 1)
@@ -1184,21 +1283,23 @@ func mem_ops(dst: *mut i64, src: *i64, buf: *mut u8) -> []i64:
     mem_set(buf, 0u8, 4)
     s: []mut i64 := slice_from_raw(dst, 2)
     s
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a = [1, 2]
     var b = [0u8; 4]
     sl := mem_ops(&mut a[0], &a[1], &mut b[0])
     r := try_add(Option.Some(Vec2 { x: 10, y: 20 }), Option.Some(Vec2 { x: 30, y: 2 }))
-    match r:
+    match r {
         case Option.Some(v): (v.x + sl.len) as i32
         case Option.None: 0i32
+    }
+}
 )";
 
     Driver driver;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.debugInfo = true;
@@ -1219,23 +1320,28 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase14_zone_llvm23_attrs_drop_elision_and_parallel_loop) {
     const std::string src = R"STAG(
-record Guard:
+record Guard {
     id: i64
+}
 
-attach Guard : Drop:
-    func drop(mut self):
-        pass
+attach Guard : Drop {
+    func drop(mut self) {
+    }
+}
 
 func pure_mul(a: i64, b: i64) -> i64 = a * b
 
-func add_into(dst: *mut i64, a: *i64, b: *i64):
+func add_into(dst: *mut i64, a: *i64, b: *i64) {
     *dst = *a + *b
+}
 
-func par_scale(dst: []mut i64, src: []i64):
-    for i in 0..dst.len:
+func par_scale(dst: []mut i64, src: []i64) {
+    for i in 0..dst.len {
         dst[i] = src[i] * 2
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     g := Guard { id: 1 }
     var x: i64 = 10
     y: i64 := 20
@@ -1244,14 +1350,15 @@ func main() -> i32:
     var a: [4]i64 = [1, 2, 3, 4]
     var b: [4]i64 = [0; 4]
     par_scale(b[..], a[..])
-    zval := zone scratch:
+    zval := zone scratch {
         p := scratch.new(pure_mul(g.id, 42))
         *p
+    }
     (out + b[0] + zval) as i32
+}
 )STAG";
     Driver driver;
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::LlvmIr;
     opts.optLevel = OptLevel::O0;
     opts.enableEmbeddedKit = false;
@@ -1295,33 +1402,43 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase15_auto_parallel_outlining_and_cost_model) {
     const std::string src = R"STAG(
-func heavy_map(dst: []mut i64, src: []i64):
-    for i in 0..dst.len:
+func heavy_map(dst: []mut i64, src: []i64) {
+    for i in 0..dst.len {
         dst[i] = src[i] * 3 + i
+    }
+}
 
-func sum_reduce(s: []i64) -> i64:
+func sum_reduce(s: []i64) -> i64 {
     var total: i64 = 0
     var xacc: i64 = 0
-    for i in 0..s.len:
+    for i in 0..s.len {
         total += s[i]
         xacc ^= s[i]
+    }
     total ^ xacc
+}
 
-func tiny_const(dst: []mut i64):
-    for i in 0..8:
+func tiny_const(dst: []mut i64) {
+    for i in 0..8 {
         dst[i] = i + 1
+    }
+}
 
-func seq_prefix(s: []mut i64):
-    for i in 1..s.len:
+func seq_prefix(s: []mut i64) {
+    for i in 1..s.len {
         s[i] = s[i] + s[i - 1]
+    }
+}
 
-func seq_float(n: i64) -> f64:
+func seq_float(n: i64) -> f64 {
     var acc: f64 = 0.0
-    for i in 0..n:
-        acc += (i as f64) * 0.5
+    for i in 0..n {
+        acc += i as f64 * 0.5
+    }
     acc
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a: [16]i64 = [1; 16]
     var b: [16]i64 = [0; 16]
     heavy_map(b[..], a[..])
@@ -1330,12 +1447,12 @@ func main() -> i32:
     seq_prefix(b[..])
     _f := seq_float(16)
     r as i32
+}
 )STAG";
 
     Driver driver;
     auto compileIr = [&](hir::ParMode mode, int32_t threads, OptLevel opt, bool dbg) -> std::string {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.debugInfo = dbg;
@@ -1394,58 +1511,69 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase16_guided_strides_minmax_aos_and_traps) {
     const std::string src = R"STAG(
-record Particle:
+record Particle {
     x: i64
     vx: i64
+}
 
-func guided_primes(n: i64) -> i64:
+func guided_primes(n: i64) -> i64 {
     var count: i64 = 0
-    for i in 2..n:
+    for i in 2..n {
         var ok = true
         var d: i64 = 2
-        while d * d <= i:
-            if i % d == 0:
+        while d * d <= i {
+            if i % d == 0 {
                 ok = false
                 break
+            }
             d += 1
-        if ok:
+        }
+        if ok {
             count += 1
+        }
+    }
     count
+}
 
-func stride3_minmax(src: []i64, dst: []mut i64) -> i64:
+func stride3_minmax(src: []i64, dst: []mut i64) -> i64 {
     var lo: i32 = 100000i32
     var hi: u32 = 0u32
     var i: i64 = 0
-    while i < dst.len:
+    while i < dst.len {
         v := src[i]
         dst[i] = v * 2
         v32 := v as i32
-        if v32 < lo:
+        if v32 < lo {
             lo = v32
+        }
         u32v := (v & 65535) as u32
         hi = if u32v > hi then u32v else hi
         i += 3
-    (lo as i64) + (hi as i64)
+    }
+    lo as i64 + hi as i64
+}
 
-func trap_outer_field(n: i64) -> i64:
+func trap_outer_field(n: i64) -> i64 {
     var p = Particle { x: 0, vx: 1 }
-    for i in 0..n:
+    for i in 0..n {
         p.x = i
+    }
     p.x
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a: [16]i64 = [1; 16]
     var b: [16]i64 = [0; 16]
     _p := guided_primes(50)
     _m := stride3_minmax(a[..], b[..])
     _t := trap_outer_field(16)
     0i32
+}
 )STAG";
 
     Driver driver;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.debugInfo = true;
@@ -1476,43 +1604,50 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase17_tuples_drop_and_borrowed_zone_param) {
     const std::string src = R"STAG(
-record Tracked:
+record Tracked {
     id: i64
+}
 
-attach Tracked : Drop:
-    func drop(mut self):
-        pass
+attach Tracked : Drop {
+    func drop(mut self) {
+    }
+}
 
-choice Opt[T]:
+choice Opt[T] {
     None
     Some(T)
+}
 
-func fill_in_zone(in z: zone, n: i64) -> []mut i64:
+func fill_in_zone(z: zone, n: i64) -> []mut i64 {
     buf := z.alloc[i64](n)
     var i: i64 = 0
-    while i < n:
+    while i < n {
         buf[i] = i
         i += 1
+    }
     buf
+}
 
 func make_pair(a: i64, b: i64 = 7) -> (Tracked, i64) = (Tracked { id: a }, b)
 
-func main() -> i32:
+func main() -> i32 {
     (t, v) := make_pair(b=10, a=3)
     o := Opt.Some(v)
     po := &o
-    x := match po:
+    x := match po {
         case Opt.Some(*n): n
         case Opt.None: 0
-    zRes := zone scratch:
+    }
+    zRes := zone scratch {
         xs := fill_in_zone(scratch, 4)
         xs[3]
+    }
     (t.id + x + zRes) as i32
+}
 )STAG";
     Driver driver;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.debugInfo = true;
@@ -1534,32 +1669,41 @@ func main() -> i32:
 
 STAG_TEST(codegen_phase18_countdown_typed_iv_bool_sub_red_and_collapse2d) {
     const std::string src = R"STAG(
-func countdown_i32(dst: []mut i64, n: i32) -> i64:
+func countdown_i32(dst: []mut i64, n: i32) -> i64 {
     var found: bool = false
     var net: i64 = 500
     var i: i32 = n - 1i32
-    while i >= 0i32:
-        dst[i as i64] = (i as i64) * 3
-        if i == 7i32:
+    while i >= 0i32 {
+        dst[i as i64] = i as i64 * 3
+        if i == 7i32 {
             found = true
+        }
         net -= i as i64
         i -= 1i32
+    }
     net + (if found then 1 else 0)
+}
 
-func collapse_grid(g: []mut i64) -> i64:
+func collapse_grid(g: []mut i64) -> i64 {
     var total: i64 = 0
-    for i in 0..4:
-        for j in 0..256:
+    for i in 0..4 {
+        for j in 0..256 {
             g[i * 256 + j] = i * 1000 + j
             total += i + j
+        }
+    }
     total
+}
 
-func trap_transpose(a: *mut [8][8]i64):
-    for i in 0..8:
-        for j in 0..8:
+func trap_transpose(a: *mut [8][8]i64) {
+    for i in 0..8 {
+        for j in 0..8 {
             a[j][i] = a[i][j]
+        }
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var d: [16]i64 = [0; 16]
     var g: [1024]i64 = [0; 1024]
     var m: [8][8]i64 = [[0; 8]; 8]
@@ -1567,11 +1711,11 @@ func main() -> i32:
     _b := collapse_grid(g[..])
     trap_transpose(&mut m)
     0i32
+}
 )STAG";
     Driver drv;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.debugInfo = true;
@@ -1610,31 +1754,36 @@ func add_scaled(a: f64, b: f64) -> f64 = a + b * 2.0
 func cold_path(x: i64) -> i64 = x + 1
 
 @hot
-func vec_sqrt_kernel(dst: []mut f64, src: []f64, n: i64):
-    for i in 0..n:
+func vec_sqrt_kernel(dst: []mut f64, src: []f64, n: i64) {
+    for i in 0..n {
         dst[i] = math.sqrt(add_scaled(src[i], 1.0))
+    }
+}
 
-func guarded_stencil(dst: []mut f64, src: []mut f64):
-    for i in 1..dst.len - 1:
+func guarded_stencil(dst: []mut f64, src: []mut f64) {
+    for i in 1..dst.len - 1 {
         dst[i] = 0.5 * (src[i - 1] + src[i + 1])
+    }
+}
 
-func hint_branch_and_loop(xs: []mut i64, flag: bool) -> i64:
-    @unlikely
-    if flag:
+func hint_branch_and_loop(xs: []mut i64, flag: bool) -> i64 {
+    @unlikely if flag {
         return cold_path(10)
+    }
     var s: i64 = 0
-    @novectorize
-    @unroll(4)
-    for i in 0..xs.len:
+    @novectorize @unroll(4) for i in 0..xs.len {
         s += xs[i]
+    }
     s
+}
 
-func call_dyn_stencil(buf: []mut f64, lo: i64, hi: i64):
+func call_dyn_stencil(buf: []mut f64, lo: i64, hi: i64) {
     s1 := buf[lo..buf.len]
     s2 := buf[0..hi]
     guarded_stencil(s1, s2)
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a: [64]f64 = [4.0; 64]
     var b: [64]f64 = [4.0; 64]
     var xi: [16]i64 = [1; 16]
@@ -1643,13 +1792,13 @@ func main() -> i32:
     call_dyn_stencil(a[..], 1, 63)
     _r := hint_branch_and_loop(xi[..], false)
     0i32
+}
 )STAG";
 
     // 1. O0 IR: verify hints, LLVM math intrinsic, and runtime alias guard blocks
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O0;
         opts.parMode = hir::ParMode::Force;
@@ -1696,7 +1845,6 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O3;
         opts.runtimeChecks = false;
@@ -1723,29 +1871,36 @@ func main() -> i32:
     //    into SSA registers and auto-vectorize inner matmul & jacobi loops!
     {
         const std::string parSrc = R"STAG(
-func matmul_ikj(c: []mut f64, a: []f64, b: []f64, n: i64):
-    for i in 0..n:
-        for k in 0..n:
+func matmul_ikj(c: []mut f64, a: []f64, b: []f64, n: i64) {
+    for i in 0..n {
+        for k in 0..n {
             aik := a[i * n + k]
-            for j in 0..n:
+            for j in 0..n {
                 c[i * n + j] += aik * b[k * n + j]
+            }
+        }
+    }
+}
 
-func jacobi_2d(dst: []mut f64, src: []f64, h: i64, w: i64):
-    for i in 1..h - 1:
-        for j in 1..w - 1:
+func jacobi_2d(dst: []mut f64, src: []f64, h: i64, w: i64) {
+    for i in 1..h - 1 {
+        for j in 1..w - 1 {
             dst[i * w + j] = 0.25 * (src[(i - 1) * w + j] + src[(i + 1) * w + j] + src[i * w + j - 1] + src[i * w + j + 1])
+        }
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a: [16]f64 = [1.0; 16]
     var b: [16]f64 = [2.0; 16]
     var c: [16]f64 = [0.0; 16]
     matmul_ikj(c[..], a[..], b[..], 4)
     jacobi_2d(c[..], a[..], 4, 4)
     0i32
+}
 )STAG";
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O3;
         opts.runtimeChecks = false;
@@ -1797,19 +1952,22 @@ STAG_TEST(build_cache_sha256_nist_vectors) {
 
 STAG_TEST(codegen_large_aggregate_sret_and_indirect_params) {
     const std::string src = R"STAG(
-record Big:
+record Big {
     tag: i64
     regs: [1024]i64
+}
 
-func make_big(t: i64) -> Big:
+func make_big(t: i64) -> Big {
     Big { tag: t, regs: [0; 1024] }
+}
 
 func read_big(b: Big) -> i64 = b.tag + b.regs[1023]
 
-func main() -> i32:
+func main() -> i32 {
     var b = make_big(42)
     b.regs[1023] = 7
     read_big(b) as i32
+}
 )STAG";
 
     std::string ir;
@@ -1831,7 +1989,6 @@ STAG_TEST(codegen_lowlevel_gate_and_static_safety_invariants) {
                                 const std::string &expectedCode) -> bool {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O0;
         opts.allowUnsafeLowLevel = allowLowLevel;
@@ -1853,22 +2010,22 @@ STAG_TEST(codegen_lowlevel_gate_and_static_safety_invariants) {
     };
 
     const std::vector<std::string> gatedSnippets = {
-        "func main() -> i32:\n    var v: vec[4]f32 = simd_splat[vec[4]f32](1.0f32)\n    v[0] as i32\n",
-        "func main() -> i32:\n    dispatch 0 in [@a]:\n        @a:\n            break 0i32\n",
-        "func f(@noalias p: *mut i64):\n    *p = 1\nfunc main() -> i32 = 0i32\n",
-        "func f(n: i64) -> i64:\n    if n <= 0:\n        return 0\n    @musttail return f(n - 1)\nfunc main() -> i32 = 0i32\n",
-        "func main() -> i32:\n    x: u32 := 16u32\n    bit_clz(x) as i32\n",
-        "func main() -> i32:\n    x: f32 := 1.0f32\n    bit_cast[u32](x) as i32\n",
-        "func main() -> i32:\n    var x: i64 = 1\n    ptr_read_unaligned(&x) as i32\n",
-        "func main() -> i32:\n    var x: i64 = 1\n    prefetch_read(&x, 3)\n    0i32\n",
-        "func main() -> i32:\n    assume(true)\n    0i32\n",
-        "func main() -> i32:\n    select_branchless(true, 1i32, 2i32)\n",
-        "func main() -> i32:\n    ct_select(true, 1i32, 2i32)\n",
-        "func main() -> i32:\n    black_box(42i32)\n",
-        "func main() -> i32:\n    var buf: [8]u8 = [1u8; 8]\n    mem_zero_secure(&mut buf[0], 8)\n    0i32\n",
-        "func main() -> i32:\n    var x: i64 = 0\n    atomic_load(&x) as i32\n",
-        "func main() -> i32:\n    var x: u64 = 5u64\n    r := asm { \"add $0, $1\" } inout(\"+r\"(x)) in(\"r\"(1u64))\n    r as i32\n",
-        "func main() -> i32:\n    r := asm pure { \"mov $0, $1\" } out(\"=r\": u64) in(\"r\"(1u64))\n    r as i32\n",
+        "func main() -> i32 {\n    var v: vec[4]f32 = simd_splat[vec[4]f32](1.0f32)\n    v[0] as i32\n}\n",
+        "func main() -> i32 {\n    dispatch 0 in [@a] {\n        @a {\n            break 0i32\n        }\n    }\n}\n",
+        "func f(@noalias p: *mut i64) {\n    *p = 1\n}\nfunc main() -> i32 = 0i32\n",
+        "func f(n: i64) -> i64 {\n    if n <= 0 {\n        return 0\n    }\n    @musttail return f(n - 1)\n}\nfunc main() -> i32 = 0i32\n",
+        "func main() -> i32 {\n    x: u32 := 16u32\n    bit_clz(x) as i32\n}\n",
+        "func main() -> i32 {\n    x: f32 := 1.0f32\n    bit_cast[u32](x) as i32\n}\n",
+        "func main() -> i32 {\n    var x: i64 = 1\n    ptr_read_unaligned(&x) as i32\n}\n",
+        "func main() -> i32 {\n    var x: i64 = 1\n    prefetch_read(&x, 3)\n    0i32\n}\n",
+        "func main() -> i32 {\n    assume(true)\n    0i32\n}\n",
+        "func main() -> i32 {\n    select_branchless(true, 1i32, 2i32)\n}\n",
+        "func main() -> i32 {\n    ct_select(true, 1i32, 2i32)\n}\n",
+        "func main() -> i32 {\n    black_box(42i32)\n}\n",
+        "func main() -> i32 {\n    var buf: [8]u8 = [1u8; 8]\n    mem_zero_secure(&mut buf[0], 8)\n    0i32\n}\n",
+        "func main() -> i32 {\n    var x: i64 = 0\n    atomic_load(&x) as i32\n}\n",
+        "func main() -> i32 {\n    var x: u64 = 5u64\n    r := asm { \"add $0, $1\" } inout(\"+r\"(x)) in(\"r\"(1u64))\n    r as i32\n}\n",
+        "func main() -> i32 {\n    r := asm pure { \"mov $0, $1\" } out(\"=r\": u64) in(\"r\"(1u64))\n    r as i32\n}\n",
     };
     for (const auto &snip : gatedSnippets) {
         STAG_CHECK(compileExpectDiag(snip, false, "E7001"));
@@ -1877,90 +2034,119 @@ STAG_TEST(codegen_lowlevel_gate_and_static_safety_invariants) {
     STAG_CHECK(compileExpectDiag("func f(@noalias x: i64) -> i64 = x\nfunc main() -> i32 = 0i32\n",
                                  true, "E7002"));
     STAG_CHECK(compileExpectDiag(R"STAG(
-func saxpy(@noalias dst: *mut i64, @noalias src: *i64):
+func saxpy(@noalias dst: *mut i64, @noalias src: *i64) {
     *dst = *dst + *src
-func main() -> i32:
+}
+
+func main() -> i32 {
     var x: i64 = 1
     saxpy(&mut x, &x)
     0i32
+}
 )STAG",
                                  true, "E7003"));
     STAG_CHECK(compileExpectDiag(R"STAG(
 func g(a: i64, b: i64) -> i64 = a + b
-func f(a: i64) -> i64:
+
+func f(a: i64) -> i64 {
     @musttail return g(a, 1)
+}
+
 func main() -> i32 = 0i32
 )STAG",
                                  true, "E7004"));
     STAG_CHECK(compileExpectDiag(R"STAG(
-func f(n: i64) -> i64:
+func f(n: i64) -> i64 {
     var k: i64 = 0
-    defer: k += 1
-    if n <= 0:
+    defer {
+        k += 1
+    }
+    if n <= 0 {
         return k
+    }
     @musttail return f(n - 1)
+}
+
 func main() -> i32 = 0i32
 )STAG",
                                  true, "E7004"));
     STAG_CHECK(compileExpectDiag(R"STAG(
-record Guard:
+record Guard {
     v: i64
-attach Guard : Drop:
-    func drop(mut self):
+}
+
+attach Guard : Drop {
+    func drop(mut self) {
         _ := self.v
-func f(n: i64) -> i64:
+    }
+}
+
+func f(n: i64) -> i64 {
     g := Guard { v: n }
-    if n <= 0:
+    if n <= 0 {
         return g.v
+    }
     @musttail return f(n - 1)
+}
+
 func main() -> i32 = 0i32
 )STAG",
                                  true, "E7004"));
-    STAG_CHECK(compileExpectDiag("func main() -> i32:\n    bit_cast[u64](1.0f32) as i32\n", true,
+    STAG_CHECK(compileExpectDiag("func main() -> i32 {\n    bit_cast[u64](1.0f32) as i32\n}\n", true,
                                  "E7005"));
     STAG_CHECK(compileExpectDiag(
-        "func main() -> i32:\n    var v: vec[3]f32 = simd_splat[vec[3]f32](1.0f32)\n    0i32\n",
+        "func main() -> i32 {\n    var v: vec[3]f32 = simd_splat[vec[3]f32](1.0f32)\n    0i32\n}\n",
         true, "E7005"));
     STAG_CHECK(compileExpectDiag(
-        "func main() -> i32:\n    var x: i64 = 0\n    prefetch_read(&x, 9)\n    0i32\n", true,
+        "func main() -> i32 {\n    var x: i64 = 0\n    prefetch_read(&x, 9)\n    0i32\n}\n", true,
         "E7005"));
     STAG_CHECK(compileExpectDiag(
-        "func main() -> i32:\n    var x: i64 = 0\n    _ := assume_aligned(&x, 3)\n    0i32\n",
+        "func main() -> i32 {\n    var x: i64 = 0\n    _ := assume_aligned(&x, 3)\n    0i32\n}\n",
         true, "E7005"));
     STAG_CHECK(compileExpectDiag(R"STAG(
-func main() -> i32:
-    dispatch 0 in [@a, @b]:
-        @a:
+func main() -> i32 {
+    dispatch 0 in [@a, @b] {
+        @a {
             break 0i32
+        }
+    }
+}
 )STAG",
                                  true, "E7006"));
 }
 
 STAG_TEST(codegen_lowlevel_llvm_ir_lowering) {
     const std::string src = R"STAG(
-func kernel_noalias(@noalias dst: *mut f32, @noalias src: *f32):
+func kernel_noalias(@noalias dst: *mut f32, @noalias src: *f32) {
     p := assume_aligned(src, 16)
     prefetch_read(p, 3)
     a := simd_load[vec[4]f32](p)
     b := simd_splat[vec[4]f32](2.0f32)
     c := simd_fma(a, b, a)
     simd_store_nontemporal(dst, c)
+}
 
-func tail_loop(n: i64, acc: i64) -> i64:
-    if unlikely(n <= 0):
+func tail_loop(n: i64, acc: i64) -> i64 {
+    if unlikely(n <= 0) {
         return acc
+    }
     @musttail return tail_loop(n - 1, acc + n)
+}
 
-func vm_ir(op: i64) -> i64:
+func vm_ir(op: i64) -> i64 {
     var x: i64 = op
-    dispatch x in [@done, @step]:
-        @done:
+    dispatch x in [@done, @step] {
+        @done {
             break x
-        @step:
+        }
+        @step {
             x = x - 1
             jump x
+        }
+    }
+}
 
-func lowlevel_ir(p: *mut i64, buf: *mut u8, idx: vec[4]i32, base: *mut i32) -> i64:
+func lowlevel_ir(p: *mut i64, buf: *mut u8, idx: vec[4]i32, base: *mut i32) -> i64 {
     assume(*p >= 0)
     assume_range(*p, 0, 1000)
     u := ptr_read_unaligned(p)
@@ -1991,9 +2177,10 @@ func lowlevel_ir(p: *mut i64, buf: *mut u8, idx: vec[4]i32, base: *mut i32) -> i
     (prev, ok) := atomic_cas(p, old + 1, old + 2)
     al := atomic_load_acquire(p)
     atomic_store_release(p, al + prev)
-    black_box(b1 as i64 + (if ok: 1 else: 0))
+    black_box(b1 as i64 + (if ok then 1 else 0))
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a: [4]f32 = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
     var b: [4]f32 = [0.0f32; 4]
     kernel_noalias(&mut b[0], &a[0])
@@ -2003,12 +2190,12 @@ func main() -> i32:
     iv := simd_from_array([0i32, 1i32, 2i32, 3i32])
     r := lowlevel_ir(&mut val, &mut zbuf[0], iv, &mut arr[0])
     (tail_loop(10, 0) + vm_ir(1) + r) as i32
+}
 )STAG";
 
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.allowUnsafeLowLevel = true;
@@ -2060,40 +2247,46 @@ func main() -> i32:
 
 STAG_TEST(lowlevel_formatter_roundtrip_all_styles) {
     const std::string src = R"STAG(
-func kernel(@noalias dst: *mut f32, @restrict src: *f32):
+func kernel(@noalias dst: *mut f32, @noalias src: *f32) {
     v := simd_load[vec[4]f32](src)
     simd_store(dst, v)
+}
 
-func tail_step(n: i64, acc: i64) -> i64:
-    if n <= 0:
+func tail_step(n: i64, acc: i64) -> i64 {
+    if n <= 0 {
         return acc
+    }
     @musttail return tail_step(n - 1, acc + n)
+}
 
-func vm_run(start: i64) -> i64:
+func vm_run(start: i64) -> i64 {
     var acc: i64 = 0
-    return dispatch start in [@a, @b, @done]:
-        @a:
+    return dispatch start in [@a, @b, @done] {
+        @a {
             acc += 10
             jump 1
-        @b:
+        }
+        @b {
             next := dispatch_addr(@done)
             jump_addr(next)
-        @done:
+        }
+        @done {
             break acc
+        }
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     x: u64 := 7u64
     y: u64 := 3u64
-    r := asm intel pure { "add {acc}, {inc}" } inout(acc: "+r"(x)) in(inc: "r"(y)) clobber("cc")
+    r := asm pure intel { "add {acc}, {inc}" } in(inc: "r"(y)) inout(acc: "+r"(x)) clobber("cc")
     (tail_step(4, vm_run(0)) + r as i64) as i32
+}
 )STAG";
 
-    for (BlockStylePolicy style :
-         {BlockStylePolicy::Indent, BlockStylePolicy::Braces, BlockStylePolicy::End}) {
+    {
         DiagnosticEngine d1;
-        FormatOptions opts;
-        opts.blockStyle = style;
-        auto f1 = formatSource(src, "<ll_fmt.stag>", d1, opts);
+        auto f1 = formatSource(src, "<ll_fmt.stag>", d1);
         STAG_REQUIRE(f1.success && !d1.hasErrors());
         STAG_CHECK(f1.formatted.find("{ ... }") == std::string::npos);
         STAG_CHECK(f1.formatted.find("@noalias") != std::string::npos);
@@ -2103,14 +2296,13 @@ func main() -> i32:
 
         // Strict idempotence: fmt(fmt(src)) == fmt(src)
         DiagnosticEngine d2;
-        auto f2 = formatSource(f1.formatted, "<ll_fmt2.stag>", d2, opts);
+        auto f2 = formatSource(f1.formatted, "<ll_fmt2.stag>", d2);
         STAG_REQUIRE(f2.success && !d2.hasErrors());
         STAG_CHECK_EQ(f2.formatted, f1.formatted);
 
         // Semantic equivalence: formatted output compiles cleanly under --unsafe!
         Driver drv;
         CompileOptions cOpts;
-        cOpts.allowLegacyBlocks = true;
         cOpts.emit = EmitKind::LlvmIr;
         cOpts.optLevel = OptLevel::O0;
         cOpts.allowUnsafeLowLevel = true;
@@ -2128,31 +2320,38 @@ func main() -> i32:
 
 STAG_TEST(codegen_whole_program_tree_shaking) {
     const std::string src = R"STAG(
-record Guard:
+record Guard {
     id: i64
+}
 
-attach Guard : Drop:
-    func drop(mut self):
+attach Guard : Drop {
+    func drop(mut self) {
         _ := keep_from_drop(self.id)
+    }
+}
 
 func keep_from_drop(v: i64) -> i64 = v + 1
+
 func keep_via_fnptr(x: i64) -> i64 = x * 2
+
 func dead_helper_a(x: i64) -> i64 = x + 100
+
 func dead_helper_b(x: i64) -> i64 = dead_helper_a(x) * 3
 
 static CALLBACK: func(i64) -> i64 = keep_via_fnptr
 
-extern "C" func exported_symbol(x: i64) -> i64 = x + 7
+extern func exported_symbol(x: i64) -> i64 = x + 7
 
-func main() -> i32:
+func main() -> i32 {
     g := Guard { id: 5 }
     f := CALLBACK
     return (f(g.id) & 127) as i32
+}
 )STAG";
 
     SourceManager sm;
     DiagnosticEngine diags;
-    ModuleLoader loader(sm, diags, {}, {}, "", /*enableEmbeddedKit=*/false, CImportOptions{}, true);
+    ModuleLoader loader(sm, diags, {}, {}, "", /*enableEmbeddedKit=*/false, CImportOptions{});
     ModuleGraph graph = loader.loadFromRootBuffer("<tree_shake.stag>", src);
     STAG_REQUIRE(!diags.hasErrors());
     SemanticAnalyzer sema(diags);
@@ -2181,7 +2380,6 @@ STAG_TEST(lowlevel_adversarial_negative_diagnostics) {
     auto expectDiagCode = [](const std::string &src, const std::string &expectedCode) -> bool {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O0;
         opts.allowUnsafeLowLevel = true;
@@ -2202,23 +2400,31 @@ STAG_TEST(lowlevel_adversarial_negative_diagnostics) {
 
     // 1. @musttail with >64-byte aggregate parameter by value -> E7004
     STAG_CHECK(expectDiagCode(R"STAG(
-record Big128:
+record Big128 {
     data: [16]i64
-func f(n: i64, x: Big128) -> i64:
-    if n <= 0:
+}
+
+func f(n: i64, x: Big128) -> i64 {
+    if n <= 0 {
         return x.data[0]
+    }
     @musttail return f(n - 1, x)
+}
+
 func main() -> i32 = 0
 )STAG",
                               "E7004"));
 
     // 2. @musttail passing address of caller local -> E7004
     STAG_CHECK(expectDiagCode(R"STAG(
-func g(p: *i64) -> i64:
+func g(p: *i64) -> i64 {
     x: i64 := 42
-    if *p > 0:
+    if *p > 0 {
         return *p
+    }
     @musttail return g(&x)
+}
+
 func main() -> i32 = 0
 )STAG",
                               "E7004"));
@@ -2226,114 +2432,139 @@ func main() -> i32 = 0
     // 3. @musttail indirect fn-ptr signature mismatch -> E7004
     STAG_CHECK(expectDiagCode(R"STAG(
 func h(x: i64) -> i64 = x
-func f(a: i64, b: i64) -> i64:
+
+func f(a: i64, b: i64) -> i64 {
     fp: func(i64) -> i64 := h
     @musttail return fp(a + b)
+}
+
 func main() -> i32 = 0
 )STAG",
                               "E7004"));
 
     // 4. jump inside defer -> E2087
     STAG_CHECK(expectDiagCode(R"STAG(
-func main() -> i32:
-    dispatch 0 in [@a, @b]:
-        @a:
+func main() -> i32 {
+    dispatch 0 in [@a, @b] {
+        @a {
             defer jump 1
             break
-        @b:
+        }
+        @b {
             break
+        }
+    }
     0
+}
 )STAG",
                               "E2087"));
 
     // 5. dispatch_addr unknown label -> E7006
     STAG_CHECK(expectDiagCode(R"STAG(
-func main() -> i32:
-    dispatch 0 in [@a]:
-        @a:
+func main() -> i32 {
+    dispatch 0 in [@a] {
+        @a {
             _ := dispatch_addr(@missing)
             break
+        }
+    }
     0
+}
 )STAG",
                               "E7006"));
 
     // 6. @noalias aliasing through ptr_offset -> E7003
     STAG_CHECK(expectDiagCode(R"STAG(
-func touch(@noalias a: *mut i64, @noalias b: *i64):
+func touch(@noalias a: *mut i64, @noalias b: *i64) {
     *a = *b
-func main() -> i32:
+}
+
+func main() -> i32 {
     var arr: [4]i64 = [1, 2, 3, 4]
     p := &mut arr[0]
     touch(p, ptr_offset(p, 1))
     0
+}
 )STAG",
                               "E7003"));
 
     // 7. simd_shuffle out-of-range lane index -> E7005
     STAG_CHECK(expectDiagCode(R"STAG(
-func main() -> i32:
+func main() -> i32 {
     a := simd_splat[vec[4]i32](1i32)
     b := simd_splat[vec[4]i32](2i32)
     _ := simd_shuffle(a, b, [0, 1, 2, 9])
     0
+}
 )STAG",
                               "E7005"));
 
     // 8. simd_shuffle non-power-of-2 mask length -> E7005
     STAG_CHECK(expectDiagCode(R"STAG(
-func main() -> i32:
+func main() -> i32 {
     a := simd_splat[vec[4]i32](1i32)
     b := simd_splat[vec[4]i32](2i32)
     _ := simd_shuffle(a, b, [0, 1, 2])
     0
+}
 )STAG",
                               "E7005"));
 
     // 9. bit_bswap on 8-bit integer -> E7005
     STAG_CHECK(expectDiagCode(R"STAG(
-func main() -> i32:
+func main() -> i32 {
     _ := bit_bswap(7u8)
     0
+}
 )STAG",
                               "E7005"));
 
     // 10. bit_cast on Drop record -> E7005
     STAG_CHECK(expectDiagCode(R"STAG(
-record Owned:
+record Owned {
     v: i64
-attach Owned : Drop:
-    func drop(mut self):
+}
+
+attach Owned : Drop {
+    func drop(mut self) {
         _ := self.v
-func main() -> i32:
+    }
+}
+
+func main() -> i32 {
     o := Owned { v: 1 }
     _ := bit_cast[i64](o)
     0
+}
 )STAG",
                               "E7005"));
 
     // 11. Address of SIMD vector lane -> E7005
     STAG_CHECK(expectDiagCode(R"STAG(
-func main() -> i32:
+func main() -> i32 {
     v := simd_splat[vec[4]i32](1i32)
     _ := &v[0]
     0
+}
 )STAG",
                               "E7005"));
 
     // 12. asm pure with "memory" clobber -> E2053
     STAG_CHECK(expectDiagCode(R"STAG(
-func main() -> i32:
+func main() -> i32 {
     asm pure { "nop" } clobber("memory")
     0
+}
 )STAG",
                               "E2053"));
 
     // 13. asm duplicate named operand -> E2055
     STAG_CHECK(expectDiagCode(R"STAG(
-func main() -> i32:
+func main() -> i32 {
     x: u64 := 1u64
-    _ := asm pure { "mov {a}, {a}" } out(a: "=r": u64) in(a: "r"(x))
+    _ := asm pure { "mov {a}, {a}" } in(a: "r"(x)) out(a: "=r": u64)
     0
+}
 )STAG",
                               "E2055"));
 }
@@ -2349,7 +2580,6 @@ func main() -> i32 {
     if (findZ3Executable().has_value()) {
         Driver driver;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.verifyMemoryZ3 = true;
         opts.allowUnsafeLowLevel = true;
         opts.emit = EmitKind::Mem;
@@ -2365,7 +2595,6 @@ func main() -> i32 {
     if (findZ3Executable().has_value()) {
         Driver driver;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Smt;
         opts.allowUnsafeLowLevel = true;
         opts.enableEmbeddedKit = false;
@@ -2380,7 +2609,6 @@ func main() -> i32 {
     {
         Driver driver;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.verifyMemoryZ3 = true;
         opts.z3Path = "/nonexistent_stag_dir/definitely_missing_z3_binary";
         opts.emit = EmitKind::Mem;
@@ -2408,7 +2636,6 @@ STAG_TEST(z3_memory_formal_verification_comprehensive) {
                      DiagnosticEngine &diags) -> bool {
         Driver driver;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.verifyMemoryZ3 = true;
         opts.emit = emitKind;
         opts.optLevel = OptLevel::O0;
@@ -2447,96 +2674,128 @@ STAG_TEST(z3_memory_formal_verification_comprehensive) {
 
     // --- PART A: Complex provably-safe program covering all 6 memory domains ---
     const std::string safeSrc = R"STAG(
-record Resource:
+record Resource {
     id: i64
+}
 
-attach Resource : Drop:
-    func drop(mut self):
+attach Resource : Drop {
+    func drop(mut self) {
         _ := self.id
+    }
+}
 
-func clamp_idx(i: i64, n: i64) -> i64:
-    if i < 0:
+func clamp_idx(i: i64, n: i64) -> i64 {
+    if i < 0 {
         return 0
-    if i >= n:
+    }
+    if i >= n {
         return n - 1
+    }
     return i
+}
 
-func safe_deref(p: *i64) -> i64:
-    if p == null:
+func safe_deref(p: *i64) -> i64 {
+    if p == null {
         return 0
+    }
     return *p
+}
 
-func safe_short_circuit(p: *i64) -> i64:
-    if p != null && *p > 0:
+func safe_short_circuit(p: *i64) -> i64 {
+    if p != null && *p > 0 {
         return *p
+    }
     return 0
+}
 
-func binary_search(a: []i64, target: i64) -> i64:
+func binary_search(a: []i64, target: i64) -> i64 {
     var lo: i64 = 0
     var hi: i64 = a.len
-    while lo < hi:
+    while lo < hi {
         mid := lo + (hi - lo) / 2
         v := a[mid]
-        if v == target:
+        if v == target {
             return mid
-        if v < target:
+        }
+        if v < target {
             lo = mid + 1
-        else:
+        } else {
             hi = mid
+        }
+    }
     return -1
+}
 
-func matrix_sum(data: []i64, rows: i64, cols: i64) -> i64:
-    if rows <= 0 || cols <= 0 || data.len != rows * cols:
+func matrix_sum(data: []i64, rows: i64, cols: i64) -> i64 {
+    if rows <= 0 || cols <= 0 || data.len != rows * cols {
         return 0
+    }
     var acc: i64 = 0
-    for r in 0..rows:
-        for c in 0..cols:
+    for r in 0..rows {
+        for c in 0..cols {
             acc += data[r * cols + c]
+        }
+    }
     return acc
+}
 
-func filter_positive(src: []i64, dst: []mut i64) -> i64:
-    if dst.len < src.len:
+func filter_positive(src: []i64, dst: []mut i64) -> i64 {
+    if dst.len < src.len {
         return 0
+    }
     var out_len: i64 = 0
-    for i in 0..src.len:
+    for i in 0..src.len {
         v := src[i]
-        if v > 0:
+        if v > 0 {
             dst[out_len] = v
             out_len += 1
+        }
+    }
     return out_len
+}
 
-func add_halves(left: []mut i64, right: []mut i64) -> i64:
+func add_halves(left: []mut i64, right: []mut i64) -> i64 {
     var s: i64 = 0
-    for i in 0..left.len:
+    for i in 0..left.len {
         left[i] += 1
         s += left[i]
-    for j in 0..right.len:
+    }
+    for j in 0..right.len {
         right[j] += 2
         s += right[j]
+    }
     return s
+}
 
-func safe_zone_work(n: i64) -> i64:
-    if n <= 0:
+func safe_zone_work(n: i64) -> i64 {
+    if n <= 0 {
         return 0
-    zone scratch:
+    }
+    zone scratch {
         buf := scratch.alloc[i64](n)
-        for i in 0..n:
+        for i in 0..n {
             buf[i] = i * 3
+        }
         var sum: i64 = 0
-        for i in 0..=(n - 1):
+        for i in 0..=n - 1 {
             sum += buf[i]
+        }
         return sum
+    }
+}
 
-func safe_drop_elision(flag: bool) -> i64:
+func safe_drop_elision(flag: bool) -> i64 {
     a := Resource { id: 1 }
     b := Resource { id: 2 }
     var c = Resource { id: 3 }
     forget(b)
-    if flag:
+    if flag {
         forget(c)
+    }
     return a.id
+}
 
-func main() -> i32:
+func main() -> i32 {
     var arr: [6]i64 = [1, 2, 3, 4, 5, 6]
     s := arr[..]
     idx := clamp_idx(99, s.len)
@@ -2546,9 +2805,11 @@ func main() -> i32:
     bs := binary_search(arr[..], 4)
     z := safe_zone_work(4)
     d := safe_drop_elision(true)
-    if v0 + h + bs + z + d > 0:
+    if v0 + h + bs + z + d > 0 {
         return 0i32
+    }
     return 0i32
+}
 )STAG";
 
     {
@@ -2584,108 +2845,131 @@ func main() -> i32:
 
     // 1. E4012: Stack pointer escape on return
     STAG_CHECK(expectZ3Code(R"STAG(
-func leak_stack() -> *i64:
+func leak_stack() -> *i64 {
     x: i64 := 42
     return &x
+}
 )STAG",
                             "E4012"));
 
     // 2. E4012: Zone slice escape
     STAG_CHECK(expectZ3Code(R"STAG(
-func leak_zone() -> []mut i64:
-    zone z:
+func leak_zone() -> []mut i64 {
+    zone z {
         s := z.alloc[i64](4)
         return s
+    }
+}
 )STAG",
                             "E4012"));
 
     // 3. E4013: Unguarded nullable pointer dereference
     STAG_CHECK(expectZ3Code(R"STAG(
-func bad_deref(p: *i64) -> i64:
+func bad_deref(p: *i64) -> i64 {
     return *p
+}
 )STAG",
                             "E4013"));
 
     // 4. E4014: Off-by-one slice index (`<=` instead of `<`)
     STAG_CHECK(expectZ3Code(R"STAG(
-func off_by_one(a: []i64, i: i64) -> i64:
-    if i >= 0 && i <= a.len:
+func off_by_one(a: []i64, i: i64) -> i64 {
+    if i >= 0 && i <= a.len {
         return a[i]
+    }
     return 0
+}
 )STAG",
                             "E4014"));
 
     // 5. E4014: Negative index allowed
     STAG_CHECK(expectZ3Code(R"STAG(
-func neg_idx(a: []i64, i: i64) -> i64:
-    if i < a.len:
+func neg_idx(a: []i64, i: i64) -> i64 {
+    if i < a.len {
         return a[i]
+    }
     return 0
+}
 )STAG",
                             "E4014"));
 
     // 6. E4014: Invalid slice bounds (`lo > hi` possible)
     STAG_CHECK(expectZ3Code(R"STAG(
-func bad_slice(a: []i64, lo: i64, hi: i64) -> []i64:
-    if lo >= 0 && hi <= a.len:
+func bad_slice(a: []i64, lo: i64, hi: i64) -> []i64 {
+    if lo >= 0 && hi <= a.len {
         return a[lo..hi]
+    }
     return a[0..0]
+}
 )STAG",
                             "E4014"));
 
     // 7. E4015: Overlapping mutable sub-slices passed to a function
     STAG_CHECK(expectZ3Code(R"STAG(
-func mutate_two(a: []mut i64, b: []mut i64):
-    if a.len > 0 && b.len > 0:
+func mutate_two(a: []mut i64, b: []mut i64) {
+    if a.len > 0 && b.len > 0 {
         a[0] = 1
         b[0] = 2
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var arr: [6]i64 = [0, 0, 0, 0, 0, 0]
     mutate_two(arr[0..4], arr[3..6])
     0i32
+}
 )STAG",
                             "E4015"));
 
     // 8. E4015: Overlapping `mem_copy` on the same buffer
     STAG_CHECK(expectZ3Code(R"STAG(
-func main() -> i32:
+func main() -> i32 {
     var arr: [8]i64 = [1, 2, 3, 4, 5, 6, 7, 8]
     s: []mut i64 := arr[..]
     dst := ptr_offset(s.ptr, 2)
     mem_copy(dst, s.ptr, 4)
     0i32
+}
 )STAG",
                             "E4015"));
 
     // 9. E4016: Path-sensitive double-drop via `drop_in_place`
     STAG_CHECK(expectZ3Code(R"STAG(
-record Owned:
+record Owned {
     x: i64
-attach Owned : Drop:
-    func drop(mut self):
+}
+
+attach Owned : Drop {
+    func drop(mut self) {
         _ := self.x
-func main() -> i32:
+    }
+}
+
+func main() -> i32 {
     var o = Owned { x: 7 }
     drop_in_place(&mut o)
     drop_in_place(&mut o)
     0i32
+}
 )STAG",
                             "E4016"));
 
     // 10. E4017: Unchecked integer division by zero
     STAG_CHECK(expectZ3Code(R"STAG(
-func div_unchecked(a: i64, d: i64) -> i64:
+func div_unchecked(a: i64, d: i64) -> i64 {
     return a / d
+}
 )STAG",
                             "E4017"));
 
     // 11. E4017: 64-bit signed integer overflow in index midpoint `(lo + hi) / 2`
     STAG_CHECK(expectZ3Code(R"STAG(
-func bad_midpoint(a: []i64, lo: i64, hi: i64) -> i64:
-    if lo >= 0 && lo < hi && hi <= a.len:
+func bad_midpoint(a: []i64, lo: i64, hi: i64) -> i64 {
+    if lo >= 0 && lo < hi && hi <= a.len {
         return a[(lo + hi) / 2]
+    }
     return 0
+}
 )STAG",
                             "E4017"));
 }
@@ -2710,7 +2994,6 @@ STAG_TEST(z3_memory_advanced_theories_and_edge_cases) {
     auto expectCode = [&](const std::string &src, const std::string &code,
                           bool strictOverflow = false, bool proveTerm = false) -> bool {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.z3StrictOverflow = strictOverflow;
         opts.z3ProveTermination = proveTerm;
@@ -2735,7 +3018,6 @@ STAG_TEST(z3_memory_advanced_theories_and_edge_cases) {
                           bool strictOverflow = false, bool proveTerm = false,
                           hir::ParMode parMode = hir::ParMode::Off) -> bool {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.z3StrictOverflow = strictOverflow;
         opts.z3ProveTermination = proveTerm;
@@ -2755,170 +3037,199 @@ STAG_TEST(z3_memory_advanced_theories_and_edge_cases) {
 
     // 1. Theory of Arrays (`QF_ALIA` select/store + path-sensitive array merge + zone.alloc zeroed)
     STAG_CHECK(expectSafe(R"STAG(
-func array_theory_safe(flag: bool) -> i64:
+func array_theory_safe(flag: bool) -> i64 {
     var data: [4]i64 = [10, 20, 30, 40]
     var lut: [4]i64 = [2, 0, 3, 1]
     v0 := data[lut[0]]
     var idx: [2]i64 = [0, 0]
-    if flag:
+    if flag {
         idx[0] = 1
-    else:
+    } else {
         idx[0] = 2
+    }
     v1 := data[idx[0]]
-    zone z:
+    zone z {
         zb := z.alloc[i64](4)
         zb[2] = 3
         v2 := data[zb[0]] + data[zb[2]]
         return v0 + v1 + v2
+    }
+}
 )STAG"));
 
     STAG_CHECK(expectCode(R"STAG(
-func array_theory_oob(flag: bool) -> i64:
+func array_theory_oob(flag: bool) -> i64 {
     var data: [3]i64 = [10, 20, 30]
     var idx: [2]i64 = [0, 0]
-    if flag:
+    if flag {
         idx[0] = 5
+    }
     return data[idx[0]]
+}
 )STAG",
                           "E4014"));
 
     // 2. Real Heap (`malloc` / `realloc` / `free`) + path-sensitive `mergeStates`
     STAG_CHECK(expectSafe(R"STAG(
-extern "C":
-    func malloc(sz: i64) -> *mut u8
-    func realloc(p: *mut u8, sz: i64) -> *mut u8
-    func free(p: *mut u8)
+extern func malloc(sz: i64) -> *mut u8
+extern func realloc(p: *mut u8, sz: i64) -> *mut u8
+extern func free(p: *mut u8)
 
-func heap_realloc_and_cond_free(flag: bool) -> i64:
+func heap_realloc_and_cond_free(flag: bool) -> i64 {
     p := malloc(16)
-    if p == null:
+    if p == null {
         return 0
+    }
     q := realloc(p, 32)
-    if q != null:
+    if q != null {
         *q = 1u8
         free(q)
         return 1
-    else:
+    } else {
         // C11: realloc failure leaves old `p` live!
         *p = 2u8
-        if flag:
+        if flag {
             free(p)
-        if !flag:
+        }
+        if !flag {
             *p = 3u8
             free(p)
+        }
         return 2
+    }
+}
 )STAG"));
 
     // Use-after-realloc must be caught (E4012)
     STAG_CHECK(expectCode(R"STAG(
-extern "C":
-    func malloc(sz: i64) -> *mut u8
-    func realloc(p: *mut u8, sz: i64) -> *mut u8
-    func free(p: *mut u8)
+extern func malloc(sz: i64) -> *mut u8
+extern func realloc(p: *mut u8, sz: i64) -> *mut u8
+extern func free(p: *mut u8)
 
-func use_after_realloc() -> i64:
+func use_after_realloc() -> i64 {
     p := malloc(16)
-    if p == null:
+    if p == null {
         return 0
+    }
     q := realloc(p, 32)
-    if q != null:
+    if q != null {
         *p = 9u8
         free(q)
-    else:
+    } else {
         free(p)
+    }
     return 0
+}
 )STAG",
                           "E4012"));
 
     // Conditional double-free must be caught (E4012)
     STAG_CHECK(expectCode(R"STAG(
-extern "C":
-    func malloc(sz: i64) -> *mut u8
-    func free(p: *mut u8)
+extern func malloc(sz: i64) -> *mut u8
+extern func free(p: *mut u8)
 
-func cond_double_free(flag: bool):
+func cond_double_free(flag: bool) {
     p := malloc(8)
-    if p != null:
-        if flag:
+    if p != null {
+        if flag {
             free(p)
+        }
         free(p)
+    }
+}
 )STAG",
                           "E4012"));
 
     // 3. Exact Truncation-Toward-Zero Negative `%` and `INT64_MIN / -1`
     STAG_CHECK(expectCode(R"STAG(
-func neg_mod_oob(a: []i64, x: i64) -> i64:
-    if a.len == 4:
+func neg_mod_oob(a: []i64, x: i64) -> i64 {
+    if a.len == 4 {
         return a[x % 4]
+    }
     return 0
+}
 )STAG",
                           "E4014"));
 
     STAG_CHECK(expectSafe(R"STAG(
-func pos_mod_safe(a: []i64, x: i64) -> i64:
-    if x >= 0 && a.len == 4:
+func pos_mod_safe(a: []i64, x: i64) -> i64 {
+    if x >= 0 && a.len == 4 {
         return a[x % 4]
+    }
     return 0
+}
 )STAG"));
 
     STAG_CHECK(expectCode(R"STAG(
-func int_min_div_neg1(a: i64, b: i64) -> i64:
-    if b != 0:
+func int_min_div_neg1(a: i64, b: i64) -> i64 {
+    if b != 0 {
         return a / b
+    }
     return 0
+}
 )STAG",
                           "E4017"));
 
     // 4. Targeted Bitwise + `QF_BV` Fallback + Shift-Count Bounds
     STAG_CHECK(expectSafe(R"STAG(
-func bitwise_bv_safe(a: []i64, x: i64, y: i64, s: i64) -> i64:
+func bitwise_bv_safe(a: []i64, x: i64, y: i64, s: i64) -> i64 {
     var acc: i64 = 0
-    if a.len >= 16:
+    if a.len >= 16 {
         acc += a[(x & 7) + (y & 7)]
-        acc += a[((x & 15) | 1)]
+        acc += a[x & 15 | 1]
         acc += a[(x ^ y) & 15]
-    if s >= 0 && s < 64:
-        acc += (x >> s) & 1
+    }
+    if s >= 0 && s < 64 {
+        acc += x >> s & 1
+    }
     return acc
+}
 )STAG"));
 
     STAG_CHECK(expectCode(R"STAG(
-func bad_shift(x: i64, s: i64) -> i64:
+func bad_shift(x: i64, s: i64) -> i64 {
     return x << s
+}
 )STAG",
                           "E4017"));
 
     // 5. `extern union` Byte Overlap & Type-Punned Pointer Check
     STAG_CHECK(expectCode(R"STAG(
-extern union RawVal:
+extern union RawVal {
     raw: i64
     ptr: *mut i64
+}
 
-func bad_union_pun() -> i64:
+func bad_union_pun() -> i64 {
     var u = RawVal { raw: 123 }
     return *u.ptr
+}
 )STAG",
                           "E4013"));
 
     STAG_CHECK(expectCode(R"STAG(
-extern union RawPair:
+extern union RawPair {
     a: i64
     b: i64
+}
 
-func touch(x: *mut i64, y: *mut i64):
+func touch(x: *mut i64, y: *mut i64) {
     *x = 1
     *y = 2
+}
 
-func bad_union_alias():
+func bad_union_alias() {
     var u = RawPair { a: 0 }
     touch(&mut u.a, &mut u.b)
+}
 )STAG",
                           "E4015"));
 
     // 6. Strict All-Arithmetic Overflow (`--z3-strict-overflow`) vs default
     const std::string addSrc = R"STAG(
-func add_pair(a: i64, b: i64) -> i64:
+func add_pair(a: i64, b: i64) -> i64 {
     return a + b
+}
 )STAG";
     STAG_CHECK(expectSafe(addSrc, nullptr, /*strictOverflow=*/false));
     STAG_CHECK(expectCode(addSrc, "E4017", /*strictOverflow=*/true));
@@ -2927,25 +3238,30 @@ func add_pair(a: i64, b: i64) -> i64:
     {
         std::string cert;
         STAG_CHECK(expectSafe(R"STAG(
-func reverse_two_ptr(a: []mut i64):
-    if a.len <= 1:
+func reverse_two_ptr(a: []mut i64) {
+    if a.len <= 1 {
         return
+    }
     var l: i64 = 0
     var r: i64 = a.len - 1
-    while l < r:
+    while l < r {
         tmp := a[l]
         a[l] = a[r]
         a[r] = tmp
         l += 1
         r -= 1
+    }
+}
 
-func strided_sum(a: []i64) -> i64:
+func strided_sum(a: []i64) -> i64 {
     var i: i64 = 0
     var s: i64 = 0
-    while i + 1 < a.len:
+    while i + 1 < a.len {
         s += a[i] + a[i + 1]
         i += 2
+    }
     return s
+}
 )STAG",
                               &cert, /*strictOverflow=*/false, /*proveTerm=*/true));
         STAG_CHECK(cert.find("termination=PROVED") != std::string::npos);
@@ -2953,11 +3269,13 @@ func strided_sum(a: []i64) -> i64:
 
     // Non-terminating loop rejected under `--z3-prove-termination`
     STAG_CHECK(expectCode(R"STAG(
-func infinite_loop(n: i64) -> i64:
+func infinite_loop(n: i64) -> i64 {
     var x: i64 = n
-    while x > 0:
+    while x > 0 {
         x += 1
+    }
     return x
+}
 )STAG",
                           "E4018", /*strictOverflow=*/false, /*proveTerm=*/true));
 
@@ -2965,46 +3283,56 @@ func infinite_loop(n: i64) -> i64:
     {
         std::string cert;
         STAG_CHECK(expectSafe(R"STAG(
-func par_disjoint_stride(a: []mut i64, n: i64):
-    if n <= 0 || a.len < 2 * n:
+func par_disjoint_stride(a: []mut i64, n: i64) {
+    if n <= 0 || a.len < 2 * n {
         return
-    @parallel
-    for i in 0..n:
+    }
+    @parallel for i in 0..n {
         a[2 * i] = i
         a[2 * i + 1] = i + 1
+    }
+}
 )STAG",
                               &cert, false, false, hir::ParMode::Auto));
         STAG_CHECK(cert.find("data-race=FREE (Z3-proved)") != std::string::npos);
     }
 
     STAG_CHECK(expectCode(R"STAG(
-func par_data_race(a: []mut i64, n: i64):
-    if n <= 1 || a.len < n:
+func par_data_race(a: []mut i64, n: i64) {
+    if n <= 1 || a.len < n {
         return
-    @parallel
-    for i in 1..n:
+    }
+    @parallel for i in 1..n {
         a[i] = a[i - 1] + 1
+    }
+}
 )STAG",
                           "E4015"));
 
     // 9. Interprocedural Recursive Fixed-Point (SCC Kleene Iteration: recursive binary search)
     STAG_CHECK(expectSafe(R"STAG(
-func bsearch_rec(a: []i64, lo: i64, hi: i64, target: i64) -> i64:
-    if lo < 0 || hi > a.len || lo >= hi:
+func bsearch_rec(a: []i64, lo: i64, hi: i64, target: i64) -> i64 {
+    if lo < 0 || hi > a.len || lo >= hi {
         return -1
+    }
     mid := lo + (hi - lo) / 2
     v := a[mid]
-    if v == target:
+    if v == target {
         return mid
-    if v < target:
+    }
+    if v < target {
         return bsearch_rec(a, mid + 1, hi, target)
+    }
     return bsearch_rec(a, lo, mid, target)
+}
 
-func lookup_rec(a: []i64, key: i64) -> i64:
+func lookup_rec(a: []i64, key: i64) -> i64 {
     idx := bsearch_rec(a, 0, a.len, key)
-    if idx >= 0:
+    if idx >= 0 {
         return a[idx]
+    }
     return 0
+}
 )STAG"));
 }
 
@@ -3019,7 +3347,6 @@ STAG_TEST(z3_v3_arrays_races_termination_shape_and_contracts) {
                      std::vector<std::string> *outCodes = nullptr) -> bool {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.verifyMemoryZ3 = true;
         opts.z3ProveTermination = proveTerm;
@@ -3061,9 +3388,10 @@ STAG_TEST(z3_v3_arrays_races_termination_shape_and_contracts) {
 
     // 1. Alias-aware Theory of Arrays (disjoint Int arrays, Bool arrays, pointer arrays)
     STAG_CHECK(runZ3(R"STAG(
-func test_arrays(s: []i64) -> i64:
-    if s.len < 4:
+func test_arrays(s: []i64) -> i64 {
+    if s.len < 4 {
         return 0
+    }
     var a: [4]i64 = [0, 1, 2, 3]
     var b: [4]i64 = [10, 20, 30, 40]
     a[0] = 2
@@ -3073,140 +3401,173 @@ func test_arrays(s: []i64) -> i64:
     var x: i64 = 7
     var y: i64 = 11
     ptrs: [2]*i64 := [&x, &y]
-    if flags[0]:
+    if flags[0] {
         return s[a[0]] + *ptrs[1]
+    }
     return 0
+}
 )STAG",
                      false, false, false, hir::ParMode::Off));
 
     // 2. Upgraded Data-Race Prover: guarded conditional write & nested 2D @parallel loop
     STAG_CHECK(runZ3(R"STAG(
-func guarded_par(a: []mut i64) -> i64:
-    @parallel
-    for i in 0..a.len:
-        if i % 2 == 0:
+func guarded_par(a: []mut i64) -> i64 {
+    @parallel for i in 0..a.len {
+        if i % 2 == 0 {
             a[i / 2] = i
+        }
+    }
     return 0
+}
 
-func nested_2d_par(mat: []mut i64) -> i64:
-    if mat.len < 16:
+func nested_2d_par(mat: []mut i64) -> i64 {
+    if mat.len < 16 {
         return 0
-    @parallel
-    for r in 0..4:
-        for c in 0..4:
+    }
+    @parallel for r in 0..4 {
+        for c in 0..4 {
             mat[r * 4 + c] = r + c
+        }
+    }
     return 0
+}
 )STAG",
                      false, false, false, hir::ParMode::Auto));
 
     // 2b. Nested 2D race (`r + c` collides between `(r1=0,c1=1)` and `(r2=1,c2=0)`) -> E4015
     STAG_CHECK(expectCode(R"STAG(
-func nested_2d_race(mat: []mut i64) -> i64:
-    if mat.len < 16:
+func nested_2d_race(mat: []mut i64) -> i64 {
+    if mat.len < 16 {
         return 0
-    @parallel
-    for r in 0..4:
-        for c in 0..4:
+    }
+    @parallel for r in 0..4 {
+        for c in 0..4 {
             mat[r + c] = r
+        }
+    }
     return 0
+}
 )STAG",
                           "E4015", false, false, hir::ParMode::Auto));
 
     // 3. Upgraded Termination Prover: halving (>> 1, / 2), Euclidean gcd (% y), and 2-comp lex
     STAG_CHECK(runZ3(R"STAG(
-func log2_shift(mut_n: i64) -> i64:
+func log2_shift(mut_n: i64) -> i64 {
     var n: i64 = mut_n
-    if n < 0:
+    if n < 0 {
         return 0
+    }
     var c: i64 = 0
-    while n > 0:
+    while n > 0 {
         n = n >> 1
         c = c + 1
+    }
     return c
+}
 
-func log2_div(mut_n: i64) -> i64:
+func log2_div(mut_n: i64) -> i64 {
     var n: i64 = mut_n
-    if n < 0:
+    if n < 0 {
         return 0
+    }
     var c: i64 = 0
-    while n > 0:
+    while n > 0 {
         n = n / 2
         c = c + 1
+    }
     return c
+}
 
-func gcd_euclid(a0: i64, b0: i64) -> i64:
+func gcd_euclid(a0: i64, b0: i64) -> i64 {
     var x: i64 = a0
     var y: i64 = b0
-    if x == -9223372036854775807 - 1 || y == -9223372036854775807 - 1:
+    if x == -9223372036854775807 - 1 || y == -9223372036854775807 - 1 {
         return 0
-    while y != 0:
+    }
+    while y != 0 {
         t := x % y
         x = y
         y = t
+    }
     return x
+}
 
-func lex_pair(m: i64) -> i64:
-    if m < 0:
+func lex_pair(m: i64) -> i64 {
+    if m < 0 {
         return 0
+    }
     var i: i64 = m
     var j: i64 = 4
     var acc: i64 = 0
-    while i > 0 || j > 0:
-        if j > 0:
+    while i > 0 || j > 0 {
+        if j > 0 {
             j = j - 1
-        else:
+        } else {
             i = i - 1
             j = 4
+        }
         acc = acc + 1
+    }
     return acc
+}
 )STAG",
                      /*proveTerm=*/true, false, false, hir::ParMode::Off));
 
     // 4. Bounded Acyclic Recursive Shape Analysis: safe zone linked-list traversal + termination
     STAG_CHECK(runZ3(R"STAG(
-record Node:
+record Node {
     val: i64
     next: *mut Node
+}
 
-func sum_zone_list() -> i64:
+func sum_zone_list() -> i64 {
     var total: i64 = 0
-    zone z:
+    zone z {
         n1 := z.new(Node { val: 10, next: null })
         n2 := z.new(Node { val: 20, next: n1 })
         n3 := z.new(Node { val: 12, next: n2 })
         var cur: *mut Node = n3
-        while cur != null:
+        while cur != null {
             total = total + cur.val
             cur = cur.next
+        }
+    }
     return total
+}
 )STAG",
                      /*proveTerm=*/true, false, false, hir::ParMode::Off));
 
     // 4b. Linked-list null deref caught -> E4013
     STAG_CHECK(expectCode(R"STAG(
-record Node:
+record Node {
     val: i64
     next: *mut Node
+}
 
-func bad_null_node() -> i64:
-    zone z:
+func bad_null_node() -> i64 {
+    zone z {
         var cur: *mut Node = null
         return cur.val
+    }
     return 0
+}
 )STAG",
                           "E4013"));
 
     // 4c. Linked-list zone escape caught -> E4012
     STAG_CHECK(expectCode(R"STAG(
-record Node:
+record Node {
     val: i64
     next: *mut Node
+}
 
-func bad_escape_node() -> *mut Node:
-    zone z:
+func bad_escape_node() -> *mut Node {
+    zone z {
         n1 := z.new(Node { val: 1, next: null })
         return n1
+    }
     return null
+}
 )STAG",
                           "E4012"));
 
@@ -3214,90 +3575,103 @@ func bad_escape_node() -> *mut Node:
     STAG_CHECK(runZ3(R"STAG(
 @requires(n > 0)
 @ensures(result >= 0 && result < n)
-func clamp_idx(x: i64, n: i64) -> i64:
-    if x < 0:
+func clamp_idx(x: i64, n: i64) -> i64 {
+    if x < 0 {
         return 0
-    if x >= n:
+    }
+    if x >= n {
         return n - 1
+    }
     return x
+}
 
-func use_contract(a: []i64, raw: i64) -> i64:
-    if a.len == 0:
+func use_contract(a: []i64, raw: i64) -> i64 {
+    if a.len == 0 {
         return 0
+    }
     idx := clamp_idx(raw, a.len)
     var i: i64 = 0
     var sum: i64 = 0
-    @invariant(i >= 0 && i <= a.len)
-    @decreases(a.len - i)
-    while i < a.len:
+    @invariant(i >= 0 && i <= a.len) @decreases(a.len - i) while i < a.len {
         sum = sum + a[i]
         i = i + 1
+    }
     return sum + a[idx]
+}
 )STAG",
                      /*proveTerm=*/true, false, false, hir::ParMode::Off));
 
     // 5b. Violating @requires at call site -> E4014
     STAG_CHECK(expectCode(R"STAG(
 @requires(n > 0)
-func need_pos(n: i64) -> i64:
+func need_pos(n: i64) -> i64 {
     return n
+}
 
-func bad_caller() -> i64:
+func bad_caller() -> i64 {
     return need_pos(0)
+}
 )STAG",
                           "E4014"));
 
     // 5c. Violating @ensures at return -> E4014
     STAG_CHECK(expectCode(R"STAG(
 @ensures(result > 0)
-func bad_post(x: i64) -> i64:
+func bad_post(x: i64) -> i64 {
     return x
+}
 )STAG",
                           "E4014"));
 
     // 5d. Unsound @invariant failing initiation -> E4014
     STAG_CHECK(expectCode(R"STAG(
-func bad_inv_init(n: i64) -> i64:
+func bad_inv_init(n: i64) -> i64 {
     var i: i64 = -1
-    @invariant(i >= 0)
-    while i < n:
+    @invariant(i >= 0) while i < n {
         i = i + 1
+    }
     return i
+}
 )STAG",
                           "E4014"));
 
     // 5e. Unsound @invariant failing consecution -> E4014
     STAG_CHECK(expectCode(R"STAG(
-func bad_inv_cons(n: i64) -> i64:
+func bad_inv_cons(n: i64) -> i64 {
     var i: i64 = 0
-    @invariant(i == 0)
-    while i < n:
+    @invariant(i == 0) while i < n {
         i = i + 1
+    }
     return i
+}
 )STAG",
                           "E4014"));
 
     // 5f. Non-decreasing @decreases -> E4018
     STAG_CHECK(expectCode(R"STAG(
-func bad_dec(n: i64) -> i64:
-    if n < 0:
+func bad_dec(n: i64) -> i64 {
+    if n < 0 {
         return 0
+    }
     var i: i64 = 0
-    @decreases(n + i)
-    while i < n:
+    @decreases(n + i) while i < n {
         i = i + 1
+    }
     return i
+}
 )STAG",
                           "E4018"));
 
     // 5g. Impure contract rejected by Sema -> E6009
     STAG_CHECK(expectCode(R"STAG(
-func side_fn() -> bool:
+func side_fn() -> bool {
     return true
+}
 
 @requires(side_fn())
-func bad_impure(x: i64) -> i64:
+func bad_impure(x: i64) -> i64 {
     return x
+}
 )STAG",
                           "E6009"));
 
@@ -3307,17 +3681,21 @@ func bad_impure(x: i64) -> i64:
 @trusted
 @requires(n > 0)
 @ensures(result >= 0 && result < n)
-func trusted_slot(x: i64, n: i64) -> i64:
+func trusted_slot(x: i64, n: i64) -> i64 {
     return 0
+}
 
-func caller_with_trusted_block(a: []i64, x: i64) -> i64:
-    if a.len == 0:
+func caller_with_trusted_block(a: []i64, x: i64) -> i64 {
+    if a.len == 0 {
         return 0
+    }
     slot := trusted_slot(x, a.len)
     var out: i64 = a[slot]
-    @trusted:
+    @trusted {
         out = out + a[0]
+    }
     return out
+}
 )STAG",
                      false, false, false, hir::ParMode::Off, &memReport));
     STAG_CHECK(memReport.find("Trusted:      2 audited") != std::string::npos);
@@ -3329,11 +3707,13 @@ func caller_with_trusted_block(a: []i64, x: i64) -> i64:
     STAG_CHECK(expectCode(R"STAG(
 @trusted
 @requires(n > 0)
-func trusted_req(n: i64) -> i64:
+func trusted_req(n: i64) -> i64 {
     return n
+}
 
-func bad_trusted_call() -> i64:
+func bad_trusted_call() -> i64 {
     return trusted_req(0)
+}
 )STAG",
                           "E4014"));
 
@@ -3388,7 +3768,6 @@ func main() -> i32 {
     // Compile with -O3, --par=force, --Werror: must succeed with 0 warnings!
     {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O3;
         opts.parMode = hir::ParMode::Force;
@@ -3435,7 +3814,6 @@ func main() -> i32 {
     // 2. Verify `--emit=hints` logs `@critical` suppression and emits NO auto-hints for `crit_fn`
     {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hints;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -3452,11 +3830,11 @@ func main() -> i32 {
         const std::string conflictSrc = R"STAG(
 @critical
 @inline
-func conflict_fn(x: i64) -> i64:
+func conflict_fn(x: i64) -> i64 {
     return x + 1
+}
 )STAG";
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hir;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -3475,33 +3853,33 @@ func conflict_fn(x: i64) -> i64:
     const std::string fmtSrc = R"STAG(
 @requires(n >= 0)
 @ensures(result >= 0)
-func demo_contracts(n: i64) -> i64:
+func demo_contracts(n: i64) -> i64 {
     var i: i64 = 0
-    @invariant(i >= 0 && i <= n)
-    @decreases(n - i)
-    while i < n:
+    @invariant(i >= 0 && i <= n) @decreases(n - i) while i < n {
         i = i + 1
-    @trusted:
+    }
+    @trusted {
         i = i + 1
-    @critical:
+    }
+    @critical {
         var pad: i64 = i
         i = pad
-    @trusted @critical:
+    }
+    @trusted @critical {
         i = i + 0
+    }
     return i
+}
 )STAG";
-    for (BlockStylePolicy bs :
-         {BlockStylePolicy::Indent, BlockStylePolicy::Braces, BlockStylePolicy::End}) {
-        FormatOptions fo;
-        fo.blockStyle = bs;
+    {
         DiagnosticEngine d1;
-        FormatResult r1 = formatSource(fmtSrc, "<fmt_v3.stag>", d1, fo);
+        FormatResult r1 = formatSource(fmtSrc, "<fmt_v3.stag>", d1);
         if (!r1.success || d1.hasErrors()) {
             std::cerr << "Formatter pass 1 failed:\n" << d1.diagnostics().size() << "\n";
         }
         STAG_REQUIRE(r1.success && !d1.hasErrors());
         DiagnosticEngine d2;
-        FormatResult r2 = formatSource(r1.formatted, "<fmt_v3.stag>", d2, fo);
+        FormatResult r2 = formatSource(r1.formatted, "<fmt_v3.stag>", d2);
         STAG_REQUIRE(r2.success && !d2.hasErrors());
         STAG_CHECK_EQ(r1.formatted, r2.formatted);
         STAG_CHECK(r1.formatted.find("@requires(") != std::string::npos);
@@ -3522,7 +3900,6 @@ STAG_TEST(z3_v4_deep_inference_edge_cases) {
                      std::vector<std::string> *outCodes = nullptr) -> bool {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.verifyMemoryZ3 = true;
         opts.z3ProveTermination = proveTerm;
@@ -3559,115 +3936,138 @@ STAG_TEST(z3_v4_deep_inference_edge_cases) {
 
     // 1. Choice ADT tag + payload inference + unreachable arm pruning + record variant payload
     STAG_CHECK(runZ3(R"STAG(
-choice Opt[T]:
+choice Opt[T] {
     None
     Some(T)
+}
 
-choice Entry:
+choice Entry {
     Empty
     Slot { idx: i64, ok: bool }
+}
 
-func test_choice_inference(a: []i64, raw: i64) -> i64:
-    if a.len == 0:
+func test_choice_inference(a: []i64, raw: i64) -> i64 {
+    if a.len == 0 {
         return 0
+    }
     safe_i := if raw >= 0 && raw < a.len then raw else 0
     o := Opt[i64].Some(safe_i)
-    v1 := match o:
+    v1 := match o {
         case Opt.Some(k): a[k]
-        case Opt.None:
+        case Opt.None {
             var p: *i64 = null
             *p
+        }
+    }
     e := Entry.Slot { idx: safe_i, ok: true }
-    v2 := match e:
-        case Entry.Slot { idx, ok }:
-            if ok then a[idx] else 0
+    v2 := match e {
+        case Entry.Slot { idx, ok }: if ok then a[idx] else 0
         case Entry.Empty: 0
+    }
     return v1 + v2
+}
 )STAG",
                      true));
 
     // 2. Iterative Binary Search (0 <= lo <= hi <= a.len, lo <= mid < hi, termination hi - lo)
     STAG_CHECK(runZ3(R"STAG(
-func bsearch_iter(a: []i64, target: i64) -> i64:
+func bsearch_iter(a: []i64, target: i64) -> i64 {
     var lo: i64 = 0
     var hi: i64 = a.len
-    while lo < hi:
+    while lo < hi {
         mid := lo + (hi - lo) / 2
         v := a[mid]
-        if v == target:
+        if v == target {
             return mid
-        if v < target:
+        }
+        if v < target {
             lo = mid + 1
-        else:
+        } else {
             hi = mid
+        }
+    }
     return -1
+}
 )STAG",
                      true));
 
     // 3. Early-`break` sentinel search (`found == -1 || (0 <= found < a.len)`) + value-returning loop
     STAG_CHECK(runZ3(R"STAG(
-func find_and_read(a: []i64, key: i64) -> i64:
+func find_and_read(a: []i64, key: i64) -> i64 {
     var found: i64 = -1
-    for i in 0..a.len:
-        if a[i] == key:
+    for i in 0..a.len {
+        if a[i] == key {
             found = i
             break
-    if found >= 0:
+        }
+    }
+    if found >= 0 {
         return a[found]
+    }
     return 0
+}
 
-func value_loop_pick(a: []i64) -> i64:
-    if a.len == 0:
+func value_loop_pick(a: []i64) -> i64 {
+    if a.len == 0 {
         return 0
-    idx := loop:
+    }
+    idx := loop {
         break 0
+    }
     return a[idx]
+}
 )STAG",
                      false));
 
     // 4. Symbolic power-of-2 ring-buffer masking `h & (cap - 1)` + in-range narrowing cast
     STAG_CHECK(runZ3(R"STAG(
-func ring_lookup(buf: []i64, h: i64, cap: i64) -> i64:
-    if cap <= 0 || cap > buf.len:
+func ring_lookup(buf: []i64, h: i64, cap: i64) -> i64 {
+    if cap <= 0 || cap > buf.len {
         return 0
-    slot := h & (cap - 1)
+    }
+    slot := h & cap - 1
     return buf[slot]
+}
 
-func narrow_cast_idx(x: i64) -> i64:
+func narrow_cast_idx(x: i64) -> i64 {
     arr: [4]i64 := [10, 20, 30, 40]
     b: u8 := (x & 3) as u8
     return arr[b as i64]
+}
 )STAG",
                      true));
 
     // 5. `ptr_read`/`ptr_write`, `z.copy_slice`, and `mem_set` soundness verification!
     STAG_CHECK(runZ3(R"STAG(
-func ptr_rw_and_copy() -> i64:
+func ptr_rw_and_copy() -> i64 {
     arr: [4]i64 := [1, 2, 3, 0]
     var x: i64 = 0
     ptr_write(&mut x, 2)
     v := ptr_read(&x)
     var out: i64 = arr[v]
-    zone z:
+    zone z {
         cp := z.copy_slice(arr[..])
         out = out + arr[cp[0]]
+    }
     return out
+}
 )STAG",
                      true));
 
     // 5b. `mem_set` MUST havoc array memory (soundness regression check -> E4014!)
     STAG_CHECK(expectCode(R"STAG(
-func memset_must_havoc() -> i64:
+func memset_must_havoc() -> i64 {
     var a: [2]i64 = [0, 0]
     mem_set(&mut a[0] as *mut u8, 1u8, 1)
     return a[a[0]]
+}
 )STAG",
                           "E4014"));
 }
 
 STAG_TEST(unsafe_exhaustive_matrix_all_features_and_gates) {
     const std::string fullUnsafeSrc = R"STAG(
-func noalias_pair(@noalias dst: *mut i64, @restrict src: *i64) -> i64:
+func noalias_pair(@noalias dst: *mut i64, @noalias src: *i64) -> i64 {
     assume(*src >= 0)
     assume_aligned(src, 8)
     assume_range(*src, 0, 1000)
@@ -3679,16 +4079,19 @@ func noalias_pair(@noalias dst: *mut i64, @restrict src: *i64) -> i64:
     r1 := ptr_read_volatile(dst)
     ptr_write_nontemporal(dst, r1)
     return ptr_read_nontemporal(dst)
+}
 
-func tail_sum(n: i64, acc: i64) -> i64:
-    if unlikely(n <= 0):
+func tail_sum(n: i64, acc: i64) -> i64 {
+    if unlikely(n <= 0) {
         return acc
+    }
     @musttail return tail_sum(n - 1, acc + n)
+}
 
-func simd_all_ops(buf: *mut i32, fbuf: *mut f32, idx: *i32) -> i64:
+func simd_all_ops(buf: *mut i32, fbuf: *mut f32, idx: *i32) -> i64 {
     a := simd_splat[vec[4]i32](5i32)
     b := simd_from_array([1i32, 2i32, 3i32, 4i32])
-    c := (a + b) - (a * b)
+    c := a + b - a * b
     s_add := simd_add_sat(a, b)
     s_sub := simd_sub_sat(s_add, b)
     sh := simd_shuffle(s_sub, c, [0, 4, 1, 5])
@@ -3716,12 +4119,13 @@ func simd_all_ops(buf: *mut i32, fbuf: *mut f32, idx: *i32) -> i64:
     simd_store_unaligned(fbuf, fs)
     bc := simd_bitcast[vec[4]i32](fs)
     red := simd_reduce_add(bc) + simd_reduce_mul(b) + simd_reduce_min(sel) + simd_reduce_max(sel) + simd_reduce_and(sel) + simd_reduce_or(sel) + simd_reduce_xor(sel)
-    return (red as i64) + (bm as i64) + (arr4[0] as i64) + (if any_m || all_m then 1 else 0)
+    return red as i64 + bm as i64 + arr4[0] as i64 + (if any_m || all_m then 1 else 0)
+}
 
-func bits_and_atomics(x: u64, cond: bool) -> i64:
+func bits_and_atomics(x: u64, cond: bool) -> i64 {
     b1 := bit_clz(x) + bit_ctz(x) + bit_popcnt(x)
     b2 := bit_bswap(x) ^ bit_reverse(x) ^ bit_rotl(x, 7u64) ^ bit_rotr(x, 3u64)
-    b3 := bit_pdep(x, 0x5555u64) ^ bit_pext(x, 0xAAAAu64)
+    b3 := bit_pdep(x, 21845u64) ^ bit_pext(x, 43690u64)
     f := bit_cast[f64](x)
     u := bit_cast[u64](f)
     s1 := ct_select(cond, b1 ^ b2, b3 ^ u)
@@ -3737,7 +4141,7 @@ func bits_and_atomics(x: u64, cond: bool) -> i64:
     _ := atomic_xchg(&mut cell, 60)
     _ := atomic_fetch_add(&mut cell, 5)
     _ := atomic_fetch_sub(&mut cell, 2)
-    _ := atomic_fetch_and(&mut cell, 0xFF)
+    _ := atomic_fetch_and(&mut cell, 255)
     _ := atomic_fetch_or(&mut cell, 1)
     _ := atomic_fetch_xor(&mut cell, 3)
     memory_fence()
@@ -3745,36 +4149,42 @@ func bits_and_atomics(x: u64, cond: bool) -> i64:
     cpu_pause()
     var sec: [8]u8 = [7u8; 8]
     mem_zero_secure(&mut sec[0], 8)
-    return (black_box(s2) as i64) + old_c + (if ok_c then 1 else 0)
+    return black_box(s2) as i64 + old_c + (if ok_c then 1 else 0)
+}
 
-func vm_dispatch(op: i64) -> i64:
+func vm_dispatch(op: i64) -> i64 {
     var acc: i64 = 0
-    return dispatch op in [@s0, @s1, @done]:
-        @s0:
+    return dispatch op in [@s0, @s1, @done] {
+        @s0 {
             acc = acc + 10
             jump 1
-        @s1:
+        }
+        @s1 {
             addr := dispatch_addr(@done)
             acc = acc + 32
             jump_addr(addr)
-        @done:
+        }
+        @done {
             break acc
+        }
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var dst: i64 = 0
     src: i64 := 5
     var ibuf: [4]i32 = [0i32; 4]
     var fbuf: [4]f32 = [0.0f32; 4]
     var idxs: [4]i32 = [0i32, 1i32, 2i32, 3i32]
-    r := noalias_pair(&mut dst, &src) + tail_sum(10, 0) + simd_all_ops(&mut ibuf[0], &mut fbuf[0], &idxs[0]) + bits_and_atomics(0x12345678u64, true) + vm_dispatch(0)
+    r := noalias_pair(&mut dst, &src) + tail_sum(10, 0) + simd_all_ops(&mut ibuf[0], &mut fbuf[0], &idxs[0]) + bits_and_atomics(305419896u64, true) + vm_dispatch(0)
     return (r - r) as i32
+}
 )STAG";
 
     Driver drv;
     // 1. Must compile & pass LLVM IR verification cleanly at both -O0 and -O3 under `--unsafe`
     for (OptLevel opt : {OptLevel::O0, OptLevel::O3}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.allowUnsafeLowLevel = true;
@@ -3794,7 +4204,6 @@ func main() -> i32:
     // 2. Without `--unsafe`, gate MUST reject with E7001
     {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.allowUnsafeLowLevel = false;
         opts.verifyOnly = true;
@@ -3813,16 +4222,18 @@ func main() -> i32:
     // 3. Call-site `@noalias` violation caught (E7003) & `@musttail` defer violation caught (E7004)
     {
         const std::string badNoAlias = R"STAG(
-func f(@noalias a: *mut i64, @noalias b: *i64) -> i64:
+func f(@noalias a: *mut i64, @noalias b: *i64) -> i64 {
     *a = *b + 1
     return *a
-func main() -> i32:
+}
+
+func main() -> i32 {
     var x: i64 = 1
     _ := f(&mut x, &x)
     0i32
+}
 )STAG";
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hir;
         opts.allowUnsafeLowLevel = true;
         opts.enableEmbeddedKit = false;
@@ -3838,15 +4249,16 @@ func main() -> i32:
     }
     {
         const std::string badTail = R"STAG(
-func f(n: i64) -> i64:
+func f(n: i64) -> i64 {
     var dummy: i64 = 0
     defer dummy = n
-    if n <= 0:
+    if n <= 0 {
         return 0
+    }
     @musttail return f(n - 1)
+}
 )STAG";
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hir;
         opts.allowUnsafeLowLevel = true;
         opts.enableEmbeddedKit = false;
@@ -3868,43 +4280,46 @@ STAG_TEST(hints_exhaustive_matrix_ir_and_contradictions) {
 @inline
 @hot
 @pure
-func hot_inline(x: i64) -> i64:
-    @likely if x > 0:
+func hot_inline(x: i64) -> i64 {
+    @likely if x > 0 {
         return x + 1
+    }
     return 0
+}
 
 @noinline
 @cold
-func cold_noinline(x: i64) -> i64:
-    @unlikely if x < 0:
+func cold_noinline(x: i64) -> i64 {
+    @unlikely if x < 0 {
         return -x
+    }
     return x
+}
 
-@hint(noinline, hot)
-func grouped_hint(a: []mut i64) -> i64:
+@noinline
+@hot
+func grouped_hint(a: []mut i64) -> i64 {
     var s: i64 = 0
-    @vectorize
-    @unroll(4)
-    @noparallel
-    for i in 0..a.len:
+    @vectorize @unroll(4) @noparallel for i in 0..a.len {
         a[i] = i
         s = s + i
-    @novectorize
-    @nounroll
-    for j in 0..a.len:
+    }
+    @novectorize @nounroll for j in 0..a.len {
         s = s + a[j]
+    }
     return s
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a: [8]i64 = [0; 8]
     r := hot_inline(3) + cold_noinline(-2) + grouped_hint(a[..])
     return (r - r) as i32
+}
 )STAG";
 
     Driver drv;
     {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O0;
         opts.enableEmbeddedKit = false;
@@ -3928,7 +4343,6 @@ func main() -> i32:
     // 2. Contradiction & semantic hint warnings W6001..W6008 & error codes E6001/E6002/E6003
     auto hasDiag = [&](const std::string &src, const char *code) -> bool {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hints;
         opts.parMode = hir::ParMode::Auto;
         opts.enableEmbeddedKit = false;
@@ -3945,18 +4359,18 @@ func main() -> i32:
     // Direct conflicting hint pairs -> W6008
     STAG_CHECK(hasDiag("@inline\n@noinline\nfunc f() -> i64 = 1\n", "W6008"));
     STAG_CHECK(hasDiag("@hot\n@cold\nfunc f() -> i64 = 1\n", "W6008"));
-    STAG_CHECK(hasDiag("func f(b: bool) -> i64:\n    @likely @unlikely if b:\n        return 1\n    return 0\n", "W6008"));
-    STAG_CHECK(hasDiag("func f() -> i64:\n    @vectorize @novectorize for i in 0..4:\n        _ := i\n    return 0\n", "W6008"));
-    STAG_CHECK(hasDiag("func f() -> i64:\n    @unroll(4) @nounroll for i in 0..4:\n        _ := i\n    return 0\n", "W6008"));
-    STAG_CHECK(hasDiag("func f() -> i64:\n    @parallel @noparallel for i in 0..4:\n        _ := i\n    return 0\n", "W6008"));
+    STAG_CHECK(hasDiag("func f(b: bool) -> i64 {\n    @likely @unlikely if b {\n        return 1\n    }\n    return 0\n}\n", "W6008"));
+    STAG_CHECK(hasDiag("func f() -> i64 {\n    @vectorize @novectorize for i in 0..4 {\n        _ := i\n    }\n    return 0\n}\n", "W6008"));
+    STAG_CHECK(hasDiag("func f() -> i64 {\n    @unroll(4) @nounroll for i in 0..4 {\n        _ := i\n    }\n    return 0\n}\n", "W6008"));
+    STAG_CHECK(hasDiag("func f() -> i64 {\n    @parallel @noparallel for i in 0..4 {\n        _ := i\n    }\n    return 0\n}\n", "W6008"));
     STAG_CHECK(hasDiag("@critical\n@hot\nfunc f() -> i64 = 1\n", "W6008"));
     // Semantic HintAnalysis warnings W6001..W6006
-    STAG_CHECK(hasDiag("@inline\nfunc rec(n: i64) -> i64:\n    if n <= 0:\n        return 0\n    return rec(n - 1)\n", "W6001"));
-    STAG_CHECK(hasDiag("@cold\nfunc cfn() -> i64 = 1\nfunc caller() -> i64:\n    var s: i64 = 0\n    for i in 0..8:\n        s = s + cfn()\n    return s\n", "W6002"));
-    STAG_CHECK(hasDiag("func f(b: bool) -> i64:\n    @likely if b:\n        trap()\n    return 0\n", "W6003"));
-    STAG_CHECK(hasDiag("@pure\nfunc mutp(p: *mut i64):\n    *p = 1\n", "W6004"));
-    STAG_CHECK(hasDiag("func f(n: i64) -> i64:\n    var x: i64 = n\n    @unroll(4) loop:\n        if x <= 0:\n            break\n        x = x - 1\n    return x\n", "W6006"));
-    STAG_CHECK(hasDiag("func f() -> i64:\n    @unroll(128) for i in 0..4:\n        _ := i\n    return 0\n", "W6006"));
+    STAG_CHECK(hasDiag("@inline\nfunc rec(n: i64) -> i64 {\n    if n <= 0 {\n        return 0\n    }\n    return rec(n - 1)\n}\n", "W6001"));
+    STAG_CHECK(hasDiag("@cold\nfunc cfn() -> i64 = 1\nfunc caller() -> i64 {\n    var s: i64 = 0\n    for i in 0..8 {\n        s = s + cfn()\n    }\n    return s\n}\n", "W6002"));
+    STAG_CHECK(hasDiag("func f(b: bool) -> i64 {\n    @likely if b {\n        trap()\n    }\n    return 0\n}\n", "W6003"));
+    STAG_CHECK(hasDiag("@pure\nfunc mutp(p: *mut i64) {\n    *p = 1\n}\n", "W6004"));
+    STAG_CHECK(hasDiag("func f(n: i64) -> i64 {\n    var x: i64 = n\n    @unroll(4) loop {\n        if x <= 0 {\n            break\n        }\n        x = x - 1\n    }\n    return x\n}\n", "W6006"));
+    STAG_CHECK(hasDiag("func f() -> i64 {\n    @unroll(128) for i in 0..4 {\n        _ := i\n    }\n    return 0\n}\n", "W6006"));
     // Hint error codes E6001/E6002/E6003
     STAG_CHECK(hasDiag("@nonexistent_hint\nfunc f() -> i64 = 1\n", "E6001"));
     STAG_CHECK(hasDiag("@vectorize\nfunc f() -> i64 = 1\n", "E6002"));
@@ -4066,7 +4480,6 @@ func main() -> i32 {
 )STAG";
 
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Mem;
     opts.verifyMemoryZ3 = true;
     opts.z3ProveTermination = true;
@@ -4085,7 +4498,6 @@ STAG_TEST(z3_deep_mode_and_soundness_rejections) {
     auto expectZ3Code = [&](const std::string &src, const char *code, bool deep = false,
                             bool checkOverflow = false) -> bool {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.verifyMemoryZ3 = true;
         opts.z3Deep = deep;
@@ -4201,7 +4613,6 @@ func main() -> i32 {
 }
 )STAG";
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.verifyMemoryZ3 = true;
         opts.z3Deep = true;
@@ -4230,7 +4641,6 @@ func main() -> i32 { return 0 }
 )STAG";
 
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Mem;
     opts.verifyMemoryZ3 = true;
     opts.enableEmbeddedKit = false;
@@ -4273,7 +4683,6 @@ STAG_TEST(z3_unified_unsafe_tier1_contracts_tier2_and_fallback_tier3) {
     auto compileZ3 = [&](const std::string &name, const std::string &src, bool allowUnsafe,
                          bool fallbackSzsm, DiagnosticEngine &diags, std::string *memOut = nullptr) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.verifyMemoryZ3 = true;
         opts.allowUnsafeLowLevel = allowUnsafe;
@@ -4612,7 +5021,6 @@ STAG_TEST(z3_verifier_v5_strengthened_models) {
         llvm::LLVMContext ctx;
         SourceManager sm;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.verifyMemoryZ3 = true;
         opts.z3TimeoutMs = 4000;
@@ -4905,7 +5313,6 @@ func main() -> i32 {
     SourceManager sm;
     DiagnosticEngine diags;
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::LlvmIr;
     opts.optLevel = OptLevel::O2;
     opts.enableEmbeddedKit = false;
@@ -4954,7 +5361,7 @@ func main() -> i32 {
     const FileId fid = smFmt.addBuffer("fmt_c.stag", fmtSrc);
     Lexer lex(fid, fmtSrc, dFmt);
     auto toks = lex.tokenize();
-    Parser par(toks, dFmt, 0, true);
+    Parser par(toks, dFmt);
     auto prog = par.parseProgram();
     STAG_REQUIRE(!dFmt.hasErrors());
     const std::string formatted = formatProgram(prog, {}, fmtSrc);
@@ -4974,7 +5381,6 @@ STAG_TEST(z3_verifier_heavy_stress_suite) {
         llvm::LLVMContext ctx;
         SourceManager sm;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.verifyMemoryZ3 = true;
         opts.z3TimeoutMs = 5000;
@@ -5308,7 +5714,6 @@ func main() -> i32 {
         SourceManager sm;
         DiagnosticEngine diags;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O2;
         opts.enableEmbeddedKit = false;
@@ -5384,7 +5789,6 @@ func main() -> i32 {
         SourceManager sm;
         DiagnosticEngine diags;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O1;
         opts.enableEmbeddedKit = false;
@@ -5437,7 +5841,6 @@ func main() -> i32 {
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.enableEmbeddedKit = false;
         opts.virtualFiles["broken.h"] = "struct Broken { int x ; ; ;";
@@ -5510,7 +5913,6 @@ func main() -> i32 {
         SourceManager sm;
         DiagnosticEngine diags;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O1;
         opts.enableEmbeddedKit = false;
@@ -5534,7 +5936,6 @@ func main() -> i32 {
             llvm::LLVMContext ctx;
             SourceManager sm;
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Mem;
             opts.verifyMemoryZ3 = true;
             opts.z3TimeoutMs = 5000;
@@ -5718,7 +6119,6 @@ extern "C" func wire_crc(m: WireMsg) -> u32 {
         SourceManager sm;
         DiagnosticEngine diags;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::CHeader;
         opts.cHeaderPrefix = "MY_LIB";
         opts.cHeaderNamespace = "mylib";
@@ -5750,5 +6150,994 @@ extern "C" func bad_fn(z: zone) -> i32 {
             if (dg.code == "E2095" || dg.code == "E2098") sawCAbiReject = true;
         }
         STAG_CHECK(sawCAbiReject);
+    }
+}
+
+STAG_TEST(consteval_hardened_cycles_memo_slicing_intrinsics_and_folding) {
+    auto compileIr = [](const std::string &src, DiagnosticEngine &diags,
+                        bool allowUnsafe = false, std::string *irOut = nullptr) -> bool {
+        Driver drv;
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.enableEmbeddedKit = false;
+        opts.allowUnsafeLowLevel = allowUnsafe;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        CompileResult res = drv.compileBuffer("ce_test.stag", src, opts, ctx, sm, diags);
+        if (irOut) *irOut = res.textOutput;
+        return res.success;
+    };
+    auto hasCode = [](const DiagnosticEngine &diags, std::string_view code) -> bool {
+        for (const auto &d : diags.diagnostics()) {
+            if (d.code == code) return true;
+        }
+        return false;
+    };
+
+    // 1. Exact finite-state loop cycle detection (period 1 & period 2 oscillation -> instant E2079!)
+    {
+        DiagnosticEngine d1, d2;
+        STAG_CHECK(!compileIr(R"STAG(
+const func loop_trap() -> i64 {
+    var x: i64 = 0
+    while true {
+        x = 1 - x
+    }
+    return x
+}
+const V: i64 = loop_trap()
+func main() -> i32 { return V as i32 }
+)STAG",
+                              d1));
+        STAG_CHECK(hasCode(d1, "E2079"));
+
+        STAG_CHECK(!compileIr(R"STAG(
+const func swap_trap() -> i64 {
+    var a: i64 = 1
+    var b: i64 = 2
+    while a != 99 {
+        tmp := a
+        a = b
+        b = tmp
+    }
+    return a
+}
+const V: i64 = swap_trap()
+func main() -> i32 { return V as i32 }
+)STAG",
+                              d2));
+        STAG_CHECK(hasCode(d2, "E2079"));
+    }
+
+    // 2. Exact direct & mutual infinite recursion cycle detection -> instant E2079!
+    {
+        DiagnosticEngine d1, d2;
+        STAG_CHECK(!compileIr(R"STAG(
+const func spin(n: i64) -> i64 { return spin(n) }
+const V: i64 = spin(7)
+func main() -> i32 { return V as i32 }
+)STAG",
+                              d1));
+        STAG_CHECK(hasCode(d1, "E2079"));
+
+        STAG_CHECK(!compileIr(R"STAG(
+const func ping(n: i64) -> i64 { return pong(n) }
+const func pong(n: i64) -> i64 { return ping(n) }
+const V: i64 = ping(3)
+func main() -> i32 { return V as i32 }
+)STAG",
+                              d2));
+        STAG_CHECK(hasCode(d2, "E2079"));
+    }
+
+    // 3. Pure `const func` memoization: `fib(45)` evaluates in O(N) microseconds (not 2^45!)
+    {
+        DiagnosticEngine d;
+        STAG_CHECK(compileIr(R"STAG(
+const func fib(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+const F45: i64 = fib(45)
+func main() -> i32 {
+    if F45 == 1134903170 { return 0 }
+    return 1
+}
+)STAG",
+                             d));
+        STAG_CHECK(!d.hasErrors());
+    }
+
+    // 4. Compile-time slicing, structural aggregate equality, str ordering, pure math/bit intrinsics,
+    //    plus opportunistic HIR constant folding (respecting `@critical` untouched)!
+    {
+        DiagnosticEngine d;
+        std::string irText;
+        STAG_CHECK(compileIr(R"STAG(
+const func fib_small(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib_small(n - 1) + fib_small(n - 2)
+}
+
+const func check_const_features() -> i64 {
+    arr := [10, 20, 30, 40, 50]
+    sl := arr[1..4]
+    sl2 := arr[1..=2]
+    eq_str := ("alpha" == "alpha" && "alpha" != "beta")
+    bits := (bit_popcnt(0xF0F0u64) + bit_clz(0x00FFu64)) as i64
+    sel := select_branchless(eq_str, sl.len + sl2[1] + bits, 0)
+    return sel
+}
+
+const FEAT_VAL: i64 = check_const_features()
+
+func normal_folded() -> i64 {
+    return fib_small(10) + 1
+}
+
+@critical
+func critical_unfolded() -> i64 {
+    return fib_small(10) + 1
+}
+
+func main() -> i32 {
+    return (FEAT_VAL + normal_folded() + critical_unfolded()) as i32
+}
+)STAG",
+                             d, /*allowUnsafe=*/true, &irText));
+        STAG_CHECK(!d.hasErrors());
+        // `normal_folded` folded `fib_small(10) + 1` -> `ret i64 56` with zero call!
+        const size_t nfPos = irText.find("define i64 @normal_folded(");
+        const size_t cfPos = irText.find("define i64 @critical_unfolded(");
+        const size_t mPos = irText.find("define i32 @main(");
+        STAG_CHECK(nfPos != std::string::npos);
+        STAG_CHECK(cfPos != std::string::npos);
+        STAG_CHECK(mPos != std::string::npos);
+        if (nfPos != std::string::npos && cfPos != std::string::npos && mPos != std::string::npos &&
+            nfPos < cfPos && cfPos < mPos) {
+            const std::string nfBody = irText.substr(nfPos, cfPos - nfPos);
+            STAG_CHECK(nfBody.find("ret i64 56") != std::string::npos);
+            STAG_CHECK(nfBody.find("call i64 @fib_small") == std::string::npos);
+            // `critical_unfolded` preserved untouched!
+            const std::string cfBody = irText.substr(cfPos, mPos - cfPos);
+            STAG_CHECK(cfBody.find("call i64 @fib_small") != std::string::npos);
+        }
+    }
+}
+
+STAG_TEST(szsm_upgraded_cimport_null_uaf_bounds_overlap_and_traps) {
+    auto compileSzsm = [](const std::string &src, DiagnosticEngine &diags,
+                          bool allowUnsafe = false,
+                          const std::unordered_map<std::string, std::string> &vfiles = {}) -> bool {
+        Driver drv;
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.enableEmbeddedKit = false;
+        opts.allowUnsafeLowLevel = allowUnsafe;
+        opts.virtualFiles = vfiles;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        return drv.compileBuffer("szsm_upg.stag", src, opts, ctx, sm, diags).success;
+    };
+    auto hasCode = [](const DiagnosticEngine &diags, std::string_view code) -> bool {
+        for (const auto &d : diags.diagnostics()) {
+            if (d.code == code) return true;
+        }
+        return false;
+    };
+
+    const std::unordered_map<std::string, std::string> cHdrs = {
+        {"memapi.h", R"C(
+#include <stddef.h>
+#include <stdint.h>
+void *malloc(size_t n);
+void *calloc(size_t nmemb, size_t size);
+void free(void *p);
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+size_t strlen(const char *s);
+int need_nonnull(const int *p) __attribute__((nonnull(1)));
+struct BitRec {
+    unsigned int tag : 3;
+    unsigned int flags : 5;
+};
+)C"},
+    };
+
+    // 1. E4007: Definite null deref, C __attribute__((nonnull)), C stdlib memcpy/strlen null,
+    //    and --unsafe ptr_read_unaligned/atomic null
+    {
+        DiagnosticEngine d1, d2, d3, d4;
+        STAG_CHECK(!compileSzsm(R"STAG(
+func main() -> i32 {
+    p: *i64 := null
+    return (*p) as i32
+}
+)STAG",
+                                d1));
+        STAG_CHECK(hasCode(d1, "E4007"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+use c "memapi.h" as c
+func main() -> i32 {
+    p: *i32 := null
+    return c.need_nonnull(p)
+}
+)STAG",
+                                d2, false, cHdrs));
+        STAG_CHECK(hasCode(d2, "E4007"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+use c "memapi.h" as c
+func main() -> i32 {
+    var buf: [8]u8 = [0u8; 8]
+    s: *u8 := null
+    _ := c.memcpy(&mut buf[0], s, 4u64)
+    return 0
+}
+)STAG",
+                                d3, false, cHdrs));
+        STAG_CHECK(hasCode(d3, "E4007"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+func main() -> i32 {
+    p: *u64 := null
+    return ptr_read_unaligned(p) as i32
+}
+)STAG",
+                                d4, /*allowUnsafe=*/true));
+        STAG_CHECK(hasCode(d4, "E4007"));
+    }
+
+    // 2. Path-sensitive null refinement + early return + valid C bitfield indexing -> CLEAN PASS!
+    {
+        DiagnosticEngine d;
+        STAG_CHECK(compileSzsm(R"STAG(
+use c "memapi.h" as c
+func safe_read(p: *i32, b: c.BitRec) -> i32 {
+    var lut: [8]i32 = [1, 2, 3, 4, 5, 6, 7, 8]
+    if p == null {
+        return lut[b.tag as i64]
+    }
+    return c.need_nonnull(p) + *p
+}
+func main() -> i32 {
+    x: i32 := 10
+    b := c.BitRec { tag: 3u32, flags: 1u32 }
+    return safe_read(&x, b)
+}
+)STAG",
+                               d, false, cHdrs));
+        STAG_CHECK(!d.hasErrors());
+    }
+
+    // 3. E4008: Definite heap UAF, alias UAF, double-free, and freeing stack pointer!
+    {
+        DiagnosticEngine d1, d2, d3;
+        STAG_CHECK(!compileSzsm(R"STAG(
+use c "memapi.h" as c
+func main() -> i32 {
+    p := c.malloc(16u64) as *mut i32
+    if p == null { return 0 }
+    q := p
+    c.free(p)
+    return *q
+}
+)STAG",
+                                d1, false, cHdrs));
+        STAG_CHECK(hasCode(d1, "E4008"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+use c "memapi.h" as c
+func main() -> i32 {
+    p := c.malloc(16u64)
+    if p == null { return 0 }
+    c.free(p)
+    c.free(p)
+    return 0
+}
+)STAG",
+                                d2, false, cHdrs));
+        STAG_CHECK(hasCode(d2, "E4008"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+use c "memapi.h" as c
+func main() -> i32 {
+    var local_x: i32 = 7
+    c.free(&mut local_x)
+    return 0
+}
+)STAG",
+                                d3, false, cHdrs));
+        STAG_CHECK(hasCode(d3, "E4008"));
+    }
+
+    // 4. E4009 & E4004: Definite array OOB, C memcpy overflow, mem_copy overlap, C memcpy overlap!
+    {
+        DiagnosticEngine d1, d2, d3, d4;
+        STAG_CHECK(!compileSzsm(R"STAG(
+func main() -> i32 {
+    arr := [10, 20, 30]
+    var idx: i64 = 5
+    return arr[idx] as i32
+}
+)STAG",
+                                d1));
+        STAG_CHECK(hasCode(d1, "E4009"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+use c "memapi.h" as c
+func main() -> i32 {
+    var dst: [8]u8 = [0u8; 8]
+    var src: [16]u8 = [1u8; 16]
+    _ := c.memcpy(&mut dst[0], &src[0], 16u64)
+    return 0
+}
+)STAG",
+                                d2, false, cHdrs));
+        STAG_CHECK(hasCode(d2, "E4009"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+use c "memapi.h" as c
+func main() -> i32 {
+    var buf: [16]u8 = [0u8; 16]
+    _ := c.memcpy(&mut buf[0], &buf[0], 8u64)
+    return 0
+}
+)STAG",
+                                d3, false, cHdrs));
+        STAG_CHECK(hasCode(d3, "E4004"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+func main() -> i32 {
+    var buf: [8]i64 = [0; 8]
+    mem_copy(&mut buf[0], &buf[0], 4)
+    return 0
+}
+)STAG",
+                                d4));
+        STAG_CHECK(hasCode(d4, "E4004"));
+    }
+
+    // 5. E4010: Definite div-by-zero, invalid shift, contradicted @assert, and @trusted exemption!
+    {
+        DiagnosticEngine d1, d2, d3, d4;
+        STAG_CHECK(!compileSzsm(R"STAG(
+func f(x: i64) -> i64 { return x / 0 }
+func main() -> i32 { return f(5) as i32 }
+)STAG",
+                                d1));
+        STAG_CHECK(hasCode(d1, "E4010"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+func f() -> i32 {
+    var lo: i32 = -2147483648i32
+    var neg1: i32 = -1i32
+    return lo / neg1
+}
+func main() -> i32 { return f() }
+)STAG",
+                                d2));
+        STAG_CHECK(hasCode(d2, "E4010"));
+
+        STAG_CHECK(!compileSzsm(R"STAG(
+func main() -> i32 {
+    @assert(1 == 2)
+    return 0
+}
+)STAG",
+                                d3));
+        STAG_CHECK(hasCode(d3, "E4010"));
+
+        // Inside @trusted, raw low-level code bypasses SZSM path-sensitive checks cleanly
+        STAG_CHECK(compileSzsm(R"STAG(
+func main() -> i32 {
+    var out: i32 = 0
+    @trusted {
+        p: *i32 := null
+        if false { out = *p }
+    }
+    return out
+}
+)STAG",
+                               d4));
+        STAG_CHECK(!d4.hasErrors());
+    }
+}
+
+STAG_TEST(z3_verbose_progress_and_fast_predischarge) {
+    if (!findZ3Executable().has_value()) return;
+    const std::string src = R"STAG(
+func lookup_masked(idx: u64) -> i64 {
+    tbl := [10, 20, 30, 40, 50, 60, 70, 80]
+    return tbl[(idx & 7u64) as i64]
+}
+
+func sum_slice(xs: []i64) -> i64 {
+    var acc: i64 = 0
+    for i in 0..xs.len {
+        acc += xs[i]
+    }
+    return acc
+}
+
+func main() -> i32 {
+    a := [1, 2, 3, 4]
+    return (lookup_masked(42u64) + sum_slice(a[..])) as i32
+}
+)STAG";
+    std::ostringstream verboseLog;
+    Driver drv;
+    CompileOptions opts;
+    opts.emit = EmitKind::Mem;
+    opts.verifyMemoryZ3 = true;
+    opts.verbose = true;
+    opts.verboseStream = &verboseLog;
+    opts.enableEmbeddedKit = false;
+    llvm::LLVMContext ctx;
+    SourceManager sm;
+    DiagnosticEngine diags;
+    auto res = drv.compileBuffer("z3_verbose.stag", src, opts, ctx, sm, diags);
+    STAG_CHECK(res.success);
+    STAG_CHECK(!diags.hasErrors());
+    const std::string log = verboseLog.str();
+    STAG_CHECK(log.find("[z3] solver:") != std::string::npos);
+    STAG_CHECK(log.find("[z3] pass 2/2:") != std::string::npos);
+    STAG_CHECK(log.find("lookup_masked -> VERIFIED") != std::string::npos);
+    STAG_CHECK(log.find("sum_slice -> VERIFIED") != std::string::npos);
+    STAG_CHECK(log.find("[z3] summary:") != std::string::npos);
+}
+
+STAG_TEST(autopar_strict_safety_guards_cimport_trusted_unsafe) {
+    const std::string src = R"STAG(
+extern func sqrt(x: f64) -> f64
+extern func strlen(s: *u8) -> u64
+extern func memcpy(dst: *mut u8, src: *u8, n: u64) -> *mut u8
+
+@trusted
+func trusted_helper(x: i64) -> i64 {
+    return x + 1
+}
+
+@trusted
+func loop_inside_trusted_fn(dst: []mut i64, src: []i64) {
+    for i in 0..dst.len {
+        dst[i] = src[i] + 1
+    }
+}
+
+func loop_with_trusted_block(dst: []mut i64, src: []i64) {
+    for i in 0..dst.len {
+        @trusted {
+            dst[i] = src[i] + 2
+        }
+    }
+}
+
+func loop_calling_trusted_fn(dst: []mut i64, src: []i64) {
+    for i in 0..dst.len {
+        dst[i] = trusted_helper(src[i])
+    }
+}
+
+func loop_calling_c_strlen(dst: []mut i64, s: str) {
+    for i in 0..dst.len {
+        dst[i] = strlen(s.ptr) as i64
+    }
+}
+
+func loop_calling_c_memcpy(dst: []mut u8, src: []u8) {
+    for i in 0..dst.len {
+        _ := memcpy(&mut dst[i], &src[i], 1u64)
+    }
+}
+
+func loop_with_unsafe_atomic(dst: []mut i64, ctr: *mut i64) {
+    for i in 0..dst.len {
+        dst[i] = atomic_fetch_add(ctr, 1)
+    }
+}
+
+func loop_with_unsafe_volatile(dst: []mut i64, src: []i64) {
+    for i in 0..dst.len {
+        ptr_write_volatile(&mut dst[i], src[i])
+    }
+}
+
+func loop_with_unsafe_dispatch(dst: []mut i64) {
+    for i in 0..dst.len {
+        var acc: i64 = i
+        dispatch 0 in [@a] {
+            @a {
+                acc += 1
+                break
+            }
+        }
+        dst[i] = acc
+    }
+}
+
+func loop_pure_scalar_libm(dst: []mut f64, src: []f64) {
+    for i in 0..dst.len {
+        dst[i] = sqrt(src[i]) + 1.0
+    }
+}
+
+func main() -> i32 = 0i32
+)STAG";
+
+    Driver drv;
+    CompileOptions opts;
+    opts.emit = EmitKind::Par;
+    opts.parMode = hir::ParMode::Force;
+    opts.allowUnsafeLowLevel = true;
+    opts.enableEmbeddedKit = false;
+    llvm::LLVMContext ctx;
+    SourceManager sm;
+    DiagnosticEngine diags;
+    auto res = drv.compileBuffer("autopar_guards.stag", src, opts, ctx, sm, diags);
+    STAG_REQUIRE(res.success && !diags.hasErrors());
+    const std::string &par = res.textOutput;
+
+    auto fnParLine = [&](const std::string &fnName) -> std::string {
+        const size_t p = par.find("func " + fnName);
+        if (p == std::string::npos) return "";
+        const size_t nextFn = par.find("\nfunc ", p + 1);
+        return par.substr(p, (nextFn == std::string::npos) ? std::string::npos : (nextFn - p));
+    };
+
+    STAG_CHECK(fnParLine("loop_inside_trusted_fn").find("PARALLEL") == std::string::npos);
+    STAG_CHECK(fnParLine("loop_with_trusted_block").find("PARALLEL") == std::string::npos);
+    STAG_CHECK(fnParLine("loop_calling_trusted_fn").find("PARALLEL") == std::string::npos);
+    STAG_CHECK(fnParLine("loop_calling_c_strlen").find("PARALLEL") == std::string::npos);
+    STAG_CHECK(fnParLine("loop_calling_c_memcpy").find("PARALLEL") == std::string::npos);
+    STAG_CHECK(fnParLine("loop_with_unsafe_atomic").find("PARALLEL") == std::string::npos);
+    STAG_CHECK(fnParLine("loop_with_unsafe_volatile").find("PARALLEL") == std::string::npos);
+    STAG_CHECK(fnParLine("loop_with_unsafe_dispatch").find("PARALLEL") == std::string::npos);
+    STAG_CHECK(fnParLine("loop_pure_scalar_libm").find("PARALLEL") != std::string::npos);
+}
+
+STAG_TEST(z3_only_filter_shorthand_contracts_and_timeout_fallback) {
+    if (!findZ3Executable().has_value()) return;
+
+    // 1. Shorthand contracts @nonnull, @bounds, @disjoint + --z3-only scoping
+    {
+        const std::string src = R"STAG(
+@nonnull(p)
+func read_one(p: *i64) -> i64 {
+    return *p
+}
+
+@bounds(buf, n)
+func read_last(buf: *i64, n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    return *ptr_offset(buf, n - 1)
+}
+
+@bounds(dst, n)
+@bounds(src, n)
+@disjoint(dst, n, src, n)
+func copy_disjoint(dst: *mut i64, src: *i64, n: i64) {
+    if n > 0 {
+        mem_copy(dst, src, n)
+    }
+}
+
+func unchecked_helper(x: i64) -> i64 {
+    return x * 2
+}
+
+func main() -> i32 {
+    var a: [4]i64 = [1, 2, 3, 4]
+    var b: [4]i64 = [0; 4]
+    copy_disjoint(&mut b[0], &a[0], 4)
+    return (read_one(&b[0]) + read_last(&b[0], 4) + unchecked_helper(1)) as i32
+}
+)STAG";
+        Driver drv;
+        CompileOptions opts;
+        opts.emit = EmitKind::Mem;
+        opts.verifyMemoryZ3 = true;
+        opts.z3OnlyFilters = {"read_one", "read_last", "copy_disjoint"};
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("z3_shorthand.stag", src, opts, ctx, sm, diags);
+        if (!res.success || diags.hasErrors()) {
+            std::cerr << diags.renderToString(sm, false);
+        }
+        STAG_CHECK(res.success && !diags.hasErrors());
+        STAG_CHECK(res.textOutput.find("read_one") != std::string::npos);
+        STAG_CHECK(res.textOutput.find("copy_disjoint") != std::string::npos);
+    }
+
+    // 2. Real disproved bug MUST still fail with E4014 even in standard mode (never silently downgraded!)
+    {
+        const std::string badSrc = R"STAG(
+func oob_bug(a: []i64) -> i64 {
+    return a[0]
+}
+func main() -> i32 = 0i32
+)STAG";
+        Driver drv;
+        CompileOptions opts;
+        opts.emit = EmitKind::Mem;
+        opts.verifyMemoryZ3 = true;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("z3_real_bug.stag", badSrc, opts, ctx, sm, diags);
+        STAG_CHECK(!res.success && diags.hasErrors());
+        bool sawE4014 = false;
+        for (const auto &d : diags.diagnostics()) {
+            if (d.code == "E4014") sawE4014 = true;
+        }
+        STAG_CHECK(sawE4014);
+    }
+
+    // 3. Standard mode automatic SZSM fallback (W4001) on solver Unknown/rlimit vs --z3-strict-unknown (E4018)
+    {
+        const std::string hardNlSrc = R"STAG(
+func nonlinear_hard(a: []i64, x: i64, y: i64, z: i64) -> i64 {
+    if a.len < 64 {
+        return 0
+    }
+    if x >= 0 && x < 4 && y >= 0 && y < 4 && z >= 0 && z < 4 {
+        idx := (x * y * z) % 64
+        if idx >= 0 {
+            return a[idx]
+        }
+    }
+    return 0
+}
+func main() -> i32 = 0i32
+)STAG";
+        auto runMemOpts = [&](bool strictUnknown, DiagnosticEngine &outDiags) {
+            SourceManager sm;
+            ModuleLoader loader(sm, outDiags, {}, {}, "", false);
+            ModuleGraph g = loader.loadFromRootBuffer("z3_unknown.stag", hardNlSrc);
+            STAG_REQUIRE(!outDiags.hasErrors());
+            SemanticAnalyzer sema(outDiags);
+            hir::Program hirProg = sema.analyze(g);
+            STAG_REQUIRE(!outDiags.hasErrors());
+            MemoryAnalysisOptions mOpts;
+            mOpts.mode = MemoryVerifyMode::Z3;
+            mOpts.z3.vcTimeoutMs = 50U;
+            mOpts.z3.vcRlimit = 10U; // Force immediate deterministic Unknown
+            mOpts.z3.autoFallbackOnUnknown = !strictUnknown;
+            MemoryAnalyzer mem(outDiags);
+            mem.analyze(hirProg, hir::ParMode::Off, mOpts, &sm);
+        };
+
+        DiagnosticEngine d1;
+        runMemOpts(false, d1);
+        STAG_CHECK(!d1.hasErrors());
+        bool sawW4001 = false;
+        for (const auto &d : d1.diagnostics()) {
+            if (d.code == "W4001") sawW4001 = true;
+        }
+        STAG_CHECK(sawW4001);
+
+        DiagnosticEngine d2;
+        runMemOpts(true, d2);
+        STAG_CHECK(d2.hasErrors());
+        bool sawE4018 = false;
+        for (const auto &d : d2.diagnostics()) {
+            if (d.code == "E4018") sawE4018 = true;
+        }
+        STAG_CHECK(sawE4018);
+    }
+}
+
+STAG_TEST(error_handling_prof_weights_tls_trace_w2009_and_error_unions) {
+    // 1. IR checks: !prof branch_weights, TLS error trace buffer (present by default, omitted under --unchecked)
+    const std::string src = R"STAG(
+use kit.outcome (Outcome)
+
+record IoErr { code: i32 }
+record ParseErr { line: i32 }
+
+func step1(x: i64) -> Outcome[i64, IoErr] {
+    if x < 0 { return Outcome.Err(IoErr { code: 1i32 }) }
+    Outcome.Ok(x + 1)
+}
+
+func step2(x: i64) -> Outcome[i64, ParseErr] {
+    if x == 0 { return Outcome.Err(ParseErr { line: 9i32 }) }
+    Outcome.Ok(x * 2)
+}
+
+func run_both(x: i64) -> Outcome[i64, IoErr | ParseErr] {
+    var cleaned: i64 = 0
+    errdefer { cleaned += 1 }
+    a := step1(x)?
+    b := step2(a)?
+    Outcome.Ok(b + cleaned)
+}
+
+func main() -> i32 {
+    v := run_both(5) ?? 0
+    v as i32
+}
+)STAG";
+
+    Driver drv;
+    {
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.optLevel = OptLevel::O0;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("err_ir.stag", src, opts, ctx, sm, diags);
+        if (!res.success || diags.hasErrors()) {
+            std::cerr << diags.renderToString(sm, false);
+        }
+        STAG_REQUIRE(res.success && !diags.hasErrors());
+        STAG_CHECK(res.textOutput.find("branch_weights") != std::string::npos);
+        STAG_CHECK(res.textOutput.find("__stag_err_trace_buf") != std::string::npos);
+    }
+    {
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.optLevel = OptLevel::O0;
+        opts.runtimeChecks = false; // --unchecked disables TLS trace recording
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("err_ir_unchk.stag", src, opts, ctx, sm, diags);
+        STAG_REQUIRE(res.success && !diags.hasErrors());
+        STAG_CHECK(res.textOutput.find("__stag_err_trace_buf") == std::string::npos);
+    }
+
+    // 2. W2009 must-use warning on silently discarded Outcome, silenced by `_ = ...`
+    {
+        const std::string discardSrc = R"STAG(
+use kit.outcome (Outcome)
+func make_res() -> Outcome[i64, i32] = Outcome.Ok(1)
+func main() -> i32 {
+    make_res()
+    _ := make_res()
+    0i32
+}
+)STAG";
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("w2009.stag", discardSrc, opts, ctx, sm, diags);
+        STAG_REQUIRE(res.success && !diags.hasErrors());
+        size_t w2009Count = 0;
+        for (const auto &d : diags.diagnostics()) {
+            if (d.code == "W2009") ++w2009Count;
+        }
+        STAG_CHECK_EQ(w2009Count, 1u);
+    }
+
+    // 3. Structural error union canonical deduplication + non-exhaustive match rejection
+    {
+        const std::string badMatch = R"STAG(
+record E1 { a: i32 }
+record E2 { b: i32 }
+func f(e: E1 | E2) -> i32 {
+    match e {
+        case E1(x): x.a
+    }
+}
+func main() -> i32 = 0i32
+)STAG";
+        CompileOptions opts;
+        opts.emit = EmitKind::Hir;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("eu_inexh.stag", badMatch, opts, ctx, sm, diags);
+        STAG_CHECK(!res.success && diags.hasErrors());
+    }
+}
+
+STAG_TEST(metaprogramming_static_assert_if_const_and_reflection_checks) {
+    Driver drv;
+
+    // 1. Failing static_assert (top-level & statement-level) emits E2080 with custom message
+    {
+        const std::string badTop = R"STAG(
+static_assert(sizeof(i64) == 4, "i64 is not 4 bytes")
+func main() -> i32 = 0i32
+)STAG";
+        CompileOptions opts;
+        opts.emit = EmitKind::Hir;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("sa_top.stag", badTop, opts, ctx, sm, diags);
+        STAG_CHECK(!res.success && diags.hasErrors());
+        bool sawE2080 = false;
+        for (const auto &d : diags.diagnostics()) {
+            if (d.code == "E2080" && d.message.find("i64 is not 4 bytes") != std::string::npos) {
+                sawE2080 = true;
+            }
+        }
+        STAG_CHECK(sawE2080);
+    }
+
+    // 2. `if const` skips untaken ill-typed branch inside generic function
+    {
+        const std::string ifConstSrc = R"STAG(
+func safe_generic[T](x: T) -> i64 {
+    if const is_int[T]() {
+        x as i64
+    } elif const is_bool[T]() {
+        if x { 1 } else { 0 }
+    } else {
+        // Would fail type-checking if T == i64 or bool, or if untaken branch were checked!
+        x.nonexistent_field_that_does_not_exist + "impossible"
+    }
+}
+func main() -> i32 = (safe_generic(41) + safe_generic(true)) as i32
+)STAG";
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("if_const_skip.stag", ifConstSrc, opts, ctx, sm, diags);
+        if (!res.success || diags.hasErrors()) {
+            std::cerr << diags.renderToString(sm, false);
+        }
+        STAG_CHECK(res.success && !diags.hasErrors());
+    }
+}
+
+STAG_TEST(v021_hardening_edge_cases_error_unions_metaprog_cimport_formatter) {
+    Driver drv;
+
+    // 1. Array index with bitwise OR (`arr[flags | mask].val`) must not misparse as error-union type arg,
+    //    while `type_name[IoErr | ParseErr]()` and `From` conversion into error union `IoErr | ParseErr`
+    //    via `?`, plus closure capture of `&mut obj.(f)`, must all work cleanly.
+    {
+        const std::string src = R"STAG(
+choice Outcome[T, E] { Ok(T); Err(E) }
+record Cell { val: i64 }
+record IoErr { code: i64 }
+record ParseErr { line: i64 }
+record LowErr { raw: i64 }
+
+attach IoErr {
+    func from(e: LowErr) -> IoErr { return IoErr { code: e.raw + 10 } }
+}
+
+func fail_low(x: i64) -> Outcome[i64, LowErr] {
+    if x < 0 { return Outcome.Err(LowErr { raw: x }) }
+    return Outcome.Ok(x)
+}
+
+func lift_into_union(x: i64) -> Outcome[i64, IoErr | ParseErr] {
+    v := fail_low(x)?
+    return Outcome.Ok(v)
+}
+
+func mutate_fields_via_closure(c: *mut Cell) {
+    const for f in fields_of[Cell] {
+        if const is_int[f.type]() {
+            fn_mut := func() { c.(f) += 5 }
+            fn_mut()
+        }
+    }
+}
+
+func main() -> i32 {
+    cells: [4]Cell := [Cell { val: 1 }, Cell { val: 2 }, Cell { val: 3 }, Cell { val: 4 }]
+    f1 := 1
+    f2 := 2
+    indexed := cells[f1 | f2].val
+    _ := type_name[IoErr | ParseErr]()
+    var c = Cell { val: indexed }
+    mutate_fields_via_closure(&mut c)
+    r := lift_into_union(-3) or |e| {
+        match e {
+            case IoErr(ie): ie.code
+            case ParseErr(pe): pe.line
+        }
+    }
+    return ((c.val + r) & 127) as i32
+}
+)STAG";
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("v021_edge.stag", src, opts, ctx, sm, diags);
+        if (!res.success || diags.hasErrors()) {
+            std::cerr << diags.renderToString(sm, false);
+        }
+        STAG_CHECK(res.success && !diags.hasErrors());
+
+        // Formatter must succeed and be strictly idempotent on the full snippet.
+        DiagnosticEngine fDiags1, fDiags2;
+        FormatOptions fOpts;
+        auto fmt1 = formatSource(src, "v021_edge.stag", fDiags1, fOpts);
+        STAG_REQUIRE(fmt1.success && !fDiags1.hasErrors());
+        auto fmt2 = formatSource(fmt1.formatted, "v021_edge.stag", fDiags2, fOpts);
+        STAG_REQUIRE(fmt2.success && !fDiags2.hasErrors());
+        STAG_CHECK_EQ(fmt1.formatted, fmt2.formatted);
+    }
+
+    // 2. Formatter preserves parentheses on `*(E1 | E2)`, `[]mut (E1 | E2)`, `(a != 0) != false`,
+    //    and preserves `const` on inline `if const ... then ... elif const ... else ...`.
+    {
+        const std::string fmtSrc = R"STAG(
+record E1 { a: i64 }
+record E2 { b: i64 }
+
+func check_ptr(p: *(E1 | E2), s: []mut (E1 | E2)) -> i64 {
+    _ := s.len
+    w := if const TARGET_PTR_BITS == 64 then 8 elif const TARGET_PTR_BITS == 32 then 4 else 0
+    v := *p
+    cond := (w != 0) != false
+    r := match v {
+        case E1(e): e.a
+        case E2(e): e.b
+    }
+    return if cond then r + w else 0
+}
+)STAG";
+        DiagnosticEngine d1, d2;
+        FormatOptions fOpts;
+        auto r1 = formatSource(fmtSrc, "fmt_edge.stag", d1, fOpts);
+        STAG_REQUIRE(r1.success && !d1.hasErrors());
+        STAG_CHECK(r1.formatted.find("*(E1 | E2)") != std::string::npos);
+        STAG_CHECK(r1.formatted.find("[]mut (E1 | E2)") != std::string::npos);
+        STAG_CHECK(r1.formatted.find("if const ") != std::string::npos);
+        STAG_CHECK(r1.formatted.find("elif const ") != std::string::npos);
+        STAG_CHECK(r1.formatted.find("(w != 0) != false") != std::string::npos);
+        auto r2 = formatSource(r1.formatted, "fmt_edge.stag", d2, fOpts);
+        STAG_REQUIRE(r2.success && !d2.hasErrors());
+        STAG_CHECK_EQ(r1.formatted, r2.formatted);
+    }
+
+    // 3. CImport: wchar_t, __int128 struct field, cast-wrapping function-like macro, chained aliases
+    {
+        const std::string hdr =
+            "#include <stdint.h>\n"
+            "#include <wchar.h>\n"
+            "#define BASE_VAL 77\n"
+            "#define ALIAS_1 ALIAS_2\n"
+            "#define ALIAS_2 BASE_VAL\n"
+            "struct WideRec { wchar_t w; __int128 big; };\n"
+            "extern int raw_add(int a, int b);\n"
+            "#define CAST_ADD(x, y) ((int)raw_add((int)(x), (int)(y)))\n";
+        const std::string src = R"STAG(
+use c "v021_ci.h" as ci
+
+func main() -> i32 {
+    _ := sizeof(ci.WideRec)
+    v := ci.CAST_ADD(ci.ALIAS_1, 3i32)
+    return v
+}
+)STAG";
+        CompileOptions opts;
+        opts.emit = EmitKind::LlvmIr;
+        opts.enableEmbeddedKit = false;
+        opts.virtualFiles["v021_ci.h"] = hdr;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = drv.compileBuffer("v021_ci.stag", src, opts, ctx, sm, diags);
+        if (!res.success || diags.hasErrors()) {
+            std::cerr << diags.renderToString(sm, false);
+        }
+        STAG_CHECK(res.success && !diags.hasErrors());
     }
 }

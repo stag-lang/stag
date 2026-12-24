@@ -185,21 +185,22 @@ STAG_TEST(lsp_live_diagnostics_hover_definition_completion_symbols_and_format) {
         "use kit.json (Json)\n"
         "use kit.text (Text)\n"
         "\n"
-        "record Point:\n"
+        "record Point {\n"
         "    x: i64\n"
         "    y: i64\n"
-        "\n"
-        "attach Point:\n"
+        "}\n"
+        "attach Point {\n"
         "    func sum(in self) -> i64 = self.x + self.y\n"
-        "\n"
+        "}\n"
         "func helper(a: i64, b: i64) -> i64 = a + b\n"
         "\n"
-        "func main() -> i32:\n"
+        "func main() -> i32 {\n"
         "    pt := Point { x: 10, y: 32 }\n"
         "    pt.\n"
         "    json.\n"
         "    Json.\n"
-        "    0i32\n";
+        "    0i32\n"
+        "}\n";
     sent.clear();
     LspJson chTd = LspJson::makeObject();
     chTd.set("uri", LspJson::makeString(uri));
@@ -237,7 +238,7 @@ STAG_TEST(lsp_live_diagnostics_hover_definition_completion_symbols_and_format) {
     STAG_CHECK(completionHasLabel(sent.back(), "object"));
 
     // 10. Formatting on unformatted buffer
-    const std::string uglySrc = "func main()->i32:\n    x:=1+2\n    x as i32\n";
+    const std::string uglySrc = "func main()->i32{\n    x:=1+2\n    x as i32\n}\n";
     LspJson fmtTd = LspJson::makeObject();
     fmtTd.set("uri", LspJson::makeString(uri));
     fmtTd.set("version", LspJson::makeInt(3));
@@ -263,9 +264,10 @@ STAG_TEST(lsp_live_diagnostics_hover_definition_completion_symbols_and_format) {
     // 10b. Optimization hint live warning (W6001), `@` completion, and `@inline` hover
     const std::string hintSrc =
         "@inline\n"
-        "func rec(n: i64) -> i64:\n"
-        "    if n <= 0: return 0\n"
+        "func rec(n: i64) -> i64 {\n"
+        "    if n <= 0 { return 0 }\n"
         "    rec(n - 1)\n"
+        "}\n"
         "@par\n"
         "func main() -> i32 = rec(3) as i32\n";
     {
@@ -289,16 +291,19 @@ STAG_TEST(lsp_live_diagnostics_hover_definition_completion_symbols_and_format) {
             sent.back().get("result")->get("contents")->get("value")->asString();
         STAG_CHECK(hVal.find("@inline") != std::string::npos);
 
-        // Completion on `@par` (line 4, col 4)
+        // Completion on `@par` (line 5, col 4)
         sent.clear();
         STAG_CHECK(
-            srv.handleMessage(makeReq(14, "textDocument/completion", makeTextDocPos(uri, 4, 4))));
+            srv.handleMessage(makeReq(14, "textDocument/completion", makeTextDocPos(uri, 5, 4))));
         STAG_CHECK(completionHasLabel(sent.back(), "parallel"));
         STAG_CHECK(completionHasLabel(sent.back(), "inline"));
         STAG_CHECK(completionHasLabel(sent.back(), "vectorize"));
         STAG_CHECK(completionHasLabel(sent.back(), "trusted"));
         STAG_CHECK(completionHasLabel(sent.back(), "critical"));
         STAG_CHECK(completionHasLabel(sent.back(), "assert"));
+        STAG_CHECK(completionHasLabel(sent.back(), "nonnull"));
+        STAG_CHECK(completionHasLabel(sent.back(), "bounds"));
+        STAG_CHECK(completionHasLabel(sent.back(), "disjoint"));
     }
     // Live W6001 diagnostic when file parses cleanly with suspicious `@inline` on recursive fn
     {

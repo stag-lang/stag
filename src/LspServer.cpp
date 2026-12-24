@@ -18,7 +18,6 @@
 #include "stag/Ast.hpp"
 #include "stag/Diagnostics.hpp"
 #include "stag/EmbeddedKit.hpp"
-#include "stag/FormatConfig.hpp"
 #include "stag/Formatter.hpp"
 #include "stag/HintAnalysis.hpp"
 #include "stag/Hir.hpp"
@@ -1267,6 +1266,30 @@ std::string primitiveHoverDoc(std::string_view word) {
     if (word == "atomic_fetch_and") return "intrinsic func atomic_fetch_and[I](ptr: *mut I, val: I) -> I";
     if (word == "atomic_fetch_or") return "intrinsic func atomic_fetch_or[I](ptr: *mut I, val: I) -> I";
     if (word == "atomic_fetch_xor") return "intrinsic func atomic_fetch_xor[I](ptr: *mut I, val: I) -> I";
+    if (word == "errdefer") return "errdefer [|e|] { ... } — run cleanup statements in LIFO order only on Outcome.Err / Maybe.None return exits";
+    if (word == "static_assert") return "static_assert(cond [, msg]) — compile-time assertion (E2080 on failure)";
+    if (word == "fields_of") return "const for f in fields_of[T] { ... } — compile-time unrolled iteration over record fields (f.name, f.index, f.is_bitfield, f.type, obj.(f))";
+    if (word == "variants_of") return "const for v in variants_of[T] { ... } — compile-time unrolled iteration over choice variants (v.name, v.index, v.has_payload, v.payload_type)";
+    if (word == "TARGET_OS") return "const TARGET_OS: str — compile-time target OS identifier (\"windows\", \"linux\", \"macos\", ...)";
+    if (word == "TARGET_ARCH") return "const TARGET_ARCH: str — compile-time target CPU architecture (\"x86_64\", \"aarch64\", ...)";
+    if (word == "TARGET_PTR_BITS") return "const TARGET_PTR_BITS: i64 — compile-time pointer bit width (64 or 32)";
+    if (word == "type_name") return "const intrinsic func type_name[T]() -> str — canonical compile-time name of type T";
+    if (word == "field_count") return "const intrinsic func field_count[T]() -> i64 — number of fields in record T";
+    if (word == "variant_count") return "const intrinsic func variant_count[T]() -> i64 — number of variants in choice T";
+    if (word == "is_int") return "const intrinsic func is_int[T]() -> bool — true if T is a signed or unsigned integer type";
+    if (word == "is_signed") return "const intrinsic func is_signed[T]() -> bool — true if T is a signed integer type";
+    if (word == "is_unsigned") return "const intrinsic func is_unsigned[T]() -> bool — true if T is an unsigned integer type";
+    if (word == "is_float") return "const intrinsic func is_float[T]() -> bool — true if T is f32 or f64";
+    if (word == "is_bool") return "const intrinsic func is_bool[T]() -> bool — true if T is bool";
+    if (word == "is_ptr") return "const intrinsic func is_ptr[T]() -> bool — true if T is *U or *mut U";
+    if (word == "is_slice") return "const intrinsic func is_slice[T]() -> bool — true if T is []U or []mut U";
+    if (word == "is_array") return "const intrinsic func is_array[T]() -> bool — true if T is [N]U";
+    if (word == "is_record") return "const intrinsic func is_record[T]() -> bool — true if T is a record";
+    if (word == "is_choice") return "const intrinsic func is_choice[T]() -> bool — true if T is a choice or error union";
+    if (word == "is_str") return "const intrinsic func is_str[T]() -> bool — true if T is str";
+    if (word == "is_tuple") return "const intrinsic func is_tuple[T]() -> bool — true if T is a tuple";
+    if (word == "has_field") return "const intrinsic func has_field[T](name: const str) -> bool — true if record T has field `name`";
+    if (word == "has_method") return "const intrinsic func has_method[T](name: const str) -> bool — true if type T has attached method `name`";
     return "";
 }
 
@@ -1295,6 +1318,9 @@ std::string hintHoverDoc(std::string_view name) {
     if (name == "invariant") return "@invariant(expr) — pure boolean loop invariant verified by Z3 for both initiation and consecution";
     if (name == "decreases") return "@decreases(expr) — pure integer loop termination measure proved >= 0 and strictly decreasing by Z3";
     if (name == "assert") return "@assert(expr) — formal proof assertion checked by Z3 under --verify-memory=z3";
+    if (name == "nonnull") return "@nonnull(p) — shorthand precondition desugaring to @requires(valid_ptr(p))";
+    if (name == "bounds") return "@bounds(p, n) — shorthand precondition desugaring to @requires(valid_range(p, n))";
+    if (name == "disjoint") return "@disjoint(p1, n1, p2, n2) — shorthand precondition desugaring to @requires(disjoint(p1, n1, p2, n2))";
     return "";
 }
 
@@ -1327,7 +1353,6 @@ struct LspServer::Impl {
     std::unordered_map<std::string, OpenDocument> docs;
     std::vector<std::string> workspaceRoots;
     bool allowUnsafeLowLevel = false;
-    bool allowLegacyBlocks = false;
     bool shutdownRequested = false;
 
     void send(const LspJson &msg) {
@@ -1375,26 +1400,10 @@ struct LspServer::Impl {
         CImportOptions cImportOpts;
         cImportOpts.includeDirs = importPaths;
         ModuleLoader loader(snap->sources, snap->diags, importPaths, buildVirtualFiles(doc.path),
-                            "", /*enableEmbeddedKit=*/true, std::move(cImportOpts),
-                            allowLegacyBlocks);
+                            "", /*enableEmbeddedKit=*/true, std::move(cImportOpts));
         snap->graph = loader.loadFromRootBuffer(doc.path, doc.text);
         if (!snap->graph.modules.empty()) {
             snap->rootFileId = snap->graph.modules[0].fileId;
-        }
-
-        // Apply sibling format.json policy diagnostics if present and enforced.
-        if (!snap->diags.hasErrors() && !snap->graph.modules.empty()) {
-            if (auto cfgPath = discoverFormatConfig(doc.path)) {
-                FormatConfig cfg;
-                DiagnosticEngine cfgDiags;
-                if (loadFormatConfigFile(*cfgPath, cfg, cfgDiags) && cfg.enforce) {
-                    const auto &rootMod = snap->graph.modules[0];
-                    if (const SourceFile *rf = snap->sources.getFile(rootMod.fileId)) {
-                        validateProgramStyle(rootMod.ast, rf->content, rootMod.fileId, cfg, true,
-                                             snap->diags);
-                    }
-                }
-            }
         }
 
         if (!snap->diags.hasErrors() && !snap->graph.modules.empty()) {
@@ -2024,7 +2033,7 @@ struct LspServer::Impl {
                     "nounroll",  "parallel", "noparallel", "hint",
                     "noalias",   "restrict", "musttail",
                     "trusted",   "critical", "requires",  "ensures",    "invariant", "decreases",
-                    "assert",
+                    "assert",    "nonnull",  "bounds",    "disjoint",
                 };
                 for (const char *h : kHints) {
                     if (seen.insert(h).second) {
@@ -2215,11 +2224,12 @@ struct LspServer::Impl {
 
         static constexpr const char *kKeywords[] = {
             "func",   "record", "union",   "choice", "trait",  "attach", "use",   "pub",
-            "var",    "mut",    "in",      "const",  "static", "extern", "packed", "if",
-            "elif",   "then",   "else",    "match",  "case",   "while",  "for",   "loop",
-            "do",     "zone",   "defer",   "return", "break",  "continue", "pass", "test",
-            "true",   "false",  "null",    "as",     "sizeof", "alignof", "asm",
-            "forall", "old",    "result",
+            "var",    "mut",    "in",      "const",  "static", "static_assert", "extern", "packed",
+            "if",     "elif",   "then",    "else",   "match",  "case",   "while",  "for",   "loop",
+            "do",     "zone",   "defer",   "errdefer", "or",   "return", "break",  "continue",
+            "pass",   "test",   "true",    "false",  "null",   "as",     "sizeof", "alignof",
+            "asm",    "fields_of", "variants_of", "forall", "old", "result",
+            "TARGET_OS", "TARGET_ARCH", "TARGET_PTR_BITS",
             "dispatch", "jump", "jump_addr", "dispatch_addr", "inout", "pure",
         };
         for (const char *kw : kKeywords) {
@@ -2239,6 +2249,9 @@ struct LspServer::Impl {
         static constexpr const char *kIntrinsics[] = {
             "ptr_offset", "ptr_read", "ptr_write", "mem_copy", "mem_move",
             "mem_set", "str_from_raw", "slice_from_raw", "drop_in_place", "forget", "trap",
+            "type_name", "field_count", "variant_count", "is_int", "is_signed", "is_unsigned",
+            "is_float", "is_bool", "is_ptr", "is_slice", "is_array", "is_record", "is_choice",
+            "is_str", "is_tuple", "has_field", "has_method",
         };
         for (const char *in : kIntrinsics) {
             if (seen.insert(in).second) {
@@ -2468,13 +2481,6 @@ struct LspServer::Impl {
     // ---- Formatting ----
     LspJson handleFormatting(const OpenDocument &doc) {
         FormatOptions opts;
-        if (auto cfgPath = discoverFormatConfig(doc.path)) {
-            FormatConfig cfg;
-            DiagnosticEngine cfgDiags;
-            if (loadFormatConfigFile(*cfgPath, cfg, cfgDiags)) {
-                opts = FormatOptions::fromConfig(cfg);
-            }
-        }
         DiagnosticEngine fmtDiags;
         const FormatResult res = formatSource(doc.text, doc.path, fmtDiags, opts);
         if (!res.success || res.formatted == doc.text) {
@@ -2517,10 +2523,6 @@ void LspServer::setSendCallback(SendCallback cb) {
 
 void LspServer::setAllowUnsafeLowLevel(bool allow) noexcept {
     impl_->allowUnsafeLowLevel = allow;
-}
-
-void LspServer::setAllowLegacyBlocks(bool allow) noexcept {
-    impl_->allowLegacyBlocks = allow;
 }
 
 std::string LspServer::pathToUri(const std::string &path) {

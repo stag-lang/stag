@@ -15,6 +15,7 @@
 
 #include "stag/Type.hpp"
 
+#include <algorithm>
 #include <limits>
 
 namespace stag {
@@ -165,6 +166,79 @@ TypeId TypeRegistry::getFnPtr(std::vector<TypeId> params, TypeId returnType, boo
     entry.fnPtrInfo = FnPtrTypeInfo{std::move(params), returnType, isExtern, isVariadic, callingConv};
     types_.push_back(std::move(entry));
     return id;
+}
+
+TypeId TypeRegistry::getErrorUnion(std::vector<TypeId> members, Span span) {
+    std::vector<TypeId> flat;
+    flat.reserve(members.size());
+    for (TypeId m : members) {
+        if (m == kError) {
+            return kError;
+        }
+        if (isErrorUnion(m)) {
+            const auto &inner = getChoice(get(m).choiceId).errorUnionMembers;
+            flat.insert(flat.end(), inner.begin(), inner.end());
+        } else {
+            flat.push_back(m);
+        }
+    }
+    std::sort(flat.begin(), flat.end());
+    flat.erase(std::unique(flat.begin(), flat.end()), flat.end());
+    if (flat.empty()) {
+        return kError;
+    }
+    if (flat.size() == 1) {
+        return flat[0];
+    }
+    if (auto it = errorUnionCache_.find(flat); it != errorUnionCache_.end()) {
+        return it->second;
+    }
+
+    std::string dispName;
+    std::string irName = "__stag_eu";
+    for (size_t i = 0; i < flat.size(); ++i) {
+        if (i > 0) dispName += " | ";
+        dispName += format(flat[i]);
+        irName += "_" + std::to_string(flat[i]);
+    }
+    const ChoiceId cid = registerChoice(std::move(dispName), span, std::move(irName));
+    std::vector<ChoiceVariantInfo> variants;
+    variants.reserve(flat.size());
+    for (size_t i = 0; i < flat.size(); ++i) {
+        ChoiceVariantInfo vi;
+        vi.name = format(flat[i]);
+        vi.kind = VariantKind::Tuple;
+        vi.tuplePayloadType = flat[i];
+        vi.span = span;
+        vi.payloadZeroSized = isZeroSized(flat[i]);
+        variants.push_back(std::move(vi));
+    }
+    setChoiceVariants(cid, std::move(variants));
+    ChoiceDef &def = choices_[cid];
+    def.isErrorUnion = true;
+    def.errorUnionMembers = flat;
+    def.isTagOnly = true;
+    for (const auto &v : def.variants) {
+        if (!v.payloadZeroSized) {
+            def.isTagOnly = false;
+            break;
+        }
+    }
+    const TypeId tid = def.typeId;
+    errorUnionCache_.emplace(std::move(flat), tid);
+    return tid;
+}
+
+std::optional<uint32_t> TypeRegistry::findErrorUnionMember(TypeId unionTy,
+                                                           TypeId memberTy) const noexcept {
+    if (!isErrorUnion(unionTy)) return std::nullopt;
+    const auto &members = getChoice(get(unionTy).choiceId).errorUnionMembers;
+    for (uint32_t i = 0; i < members.size(); ++i) {
+        if (members[i] == memberTy) {
+            return i;
+        }
+    }
+    return std::nullopt;
 }
 
 RecordId TypeRegistry::registerRecord(std::string name, Span span, std::string irName,

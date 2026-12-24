@@ -90,9 +90,6 @@ public:
     // Enable or disable opt-in low-level systems extensions (`--unsafe`).
     void setAllowUnsafeLowLevel(bool allow) noexcept;
 
-    // Enable or disable legacy indentation/`end` block syntax (`--allow-legacy-blocks`).
-    void setAllowLegacyBlocks(bool allow) noexcept;
-
     // Process a single decoded JSON-RPC message; returns false after `exit` notification.
     bool handleMessage(const LspJson &msg);
 

@@ -197,6 +197,8 @@ struct ExprStmt {
 
 struct DeferStmt {
     ExprPtr action;
+    bool isErrDefer = false;
+    std::optional<LocalId> errBindLocal;
 };
 
 struct Stmt {
@@ -333,6 +335,7 @@ struct WhenMatchExpr {
     ExprPtr subject;
     std::vector<MatchArm> arms;
     bool borrowsSubject = false;
+    bool isTryColdErr = false; // True when lowered from postfix `?`: arm 0 is hot Ok/Some, arm 1 is cold Err/None
 };
 
 enum class ParMode : uint8_t {
@@ -602,6 +605,14 @@ enum class IntrinsicKind : uint8_t {
     AtomicFetchAnd,
     AtomicFetchOr,
     AtomicFetchXor,
+
+    // 6. Zero-cost error return trace (thread-local 16-slot ring buffer, cold path only)
+    ErrorTracePush,
+    ErrorTraceDepth,
+    ErrorTraceClear,
+    ErrorTraceFile,
+    ErrorTraceLine,
+    ErrorTraceFunc,
 };
 
 struct IntrinsicExpr {

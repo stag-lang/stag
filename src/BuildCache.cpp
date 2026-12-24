@@ -322,7 +322,7 @@ std::string compilerBuildFingerprint() {
 #ifdef STAG_VERSION_STRING
         h.updateField("ver", STAG_VERSION_STRING);
 #else
-        h.updateField("ver", "0.2.0");
+        h.updateField("ver", "0.2.1");
 #endif
         h.updateField("cache_schema", "v1");
         const std::filesystem::path exe = currentExecutablePath();

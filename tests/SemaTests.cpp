@@ -17,7 +17,6 @@
 #include "stag/Diagnostics.hpp"
 #include "stag/Driver.hpp"
 #include "stag/EmbeddedKit.hpp"
-#include "stag/FormatConfig.hpp"
 #include "stag/Lexer.hpp"
 #include "stag/Parser.hpp"
 #include "stag/Sema.hpp"
@@ -29,13 +28,12 @@ using namespace stag;
 
 namespace {
 
-hir::Program analyzeString(const std::string &src, DiagnosticEngine &diags,
-                           bool allowLegacyBlocks = true) {
+hir::Program analyzeString(const std::string &src, DiagnosticEngine &diags) {
     SourceManager sm;
     const FileId fid = sm.addBuffer("<test>", src);
     Lexer lexer(fid, sm.getFile(fid)->content, diags);
     auto tokens = lexer.tokenize();
-    Parser parser(tokens, diags, 0, allowLegacyBlocks);
+    Parser parser(tokens, diags);
     auto astProg = parser.parseProgram();
     SemanticAnalyzer sema(diags);
     return sema.analyze(astProg);
@@ -55,7 +53,7 @@ STAG_TEST(sema_signed_min_max_bounds) {
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func ok():
+func ok() {
     a: i8 := -128
     b: i8 := 127
     c := -128i8
@@ -64,6 +62,7 @@ func ok():
     f: i64 := -9223372036854775808
     g: u8 := 255
     h: u64 := 18446744073709551615
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -71,24 +70,27 @@ func ok():
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func bad():
+func bad() {
     a: i8 := 128
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2011"));
     }
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func bad():
+func bad() {
     a: i8 := -129
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2011"));
     }
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func bad():
+func bad() {
     a: u8 := -1
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2012"));
     }
@@ -98,17 +100,19 @@ STAG_TEST(sema_mutability_and_shadowing) {
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     x := 1
     x = 2
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
     }
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f(x: i64):
+func f(x: i64) {
     x = 2
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
     }
@@ -116,10 +120,11 @@ func f(x: i64):
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func f(var x: i64) -> f64:
+func f(var x: i64) -> f64 {
     x += 10
     x: f64 := x as f64
     x
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -130,13 +135,14 @@ STAG_TEST(sema_contextual_literals_and_casts) {
     DiagnosticEngine diags;
     (void)analyzeString(
         R"STAG(
-func f(x: u8) -> bool:
+func f(x: u8) -> bool {
     a := 5 + x
     b := 1 + 2 == a
     c := 256 as u8
     d := -1 as u32
     e := d as bool && b && c == 0
     e
+}
 )STAG",
         diags);
     STAG_CHECK(!diags.hasErrors());
@@ -164,22 +170,23 @@ STAG_TEST(sema_divergence_and_definite_return) {
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func f(c: bool) -> i64:
-    if c:
+func f(c: bool) -> i64 {
+    if c {
         return 1
-    else:
+    } else {
         return 2
+    }
+}
 
-func g() -> i64:
-    loop:
-        pass
+func g() -> i64 {
+    loop {
+    }
+}
 
-func h(c: bool) -> i64:
-    x: i64 := if c:
-        10
-    else:
-        return 0
+func h(c: bool) -> i64 {
+    x: i64 := if c then 10 else return 0
     x
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -188,9 +195,11 @@ func h(c: bool) -> i64:
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func missing_ret(c: bool) -> i64:
-    if c:
+func missing_ret(c: bool) -> i64 {
+    if c {
         return 1
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(hasDiagCode(diags, "E2010"));
@@ -202,10 +211,12 @@ STAG_TEST(sema_when_and_loop_rules) {
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func bad(c: bool) -> i64:
-    match:
+func bad(c: bool) -> i64 {
+    match {
         else: 1
         case c: 2
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(hasDiagCode(diags, "E2036"));
@@ -214,9 +225,11 @@ func bad(c: bool) -> i64:
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func bad(c: bool):
-    while c:
+func bad(c: bool) {
+    while c {
         break 42
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(hasDiagCode(diags, "E2032"));
@@ -225,10 +238,13 @@ func bad(c: bool):
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func bad():
-    @a: loop:
-        @a: loop:
+func bad() {
+    @a: loop {
+        @a: loop {
             break @a
+        }
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(hasDiagCode(diags, "E2034"));
@@ -236,8 +252,9 @@ func bad():
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func bad():
+func bad() {
     break
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2030"));
     }
@@ -297,9 +314,9 @@ STAG_TEST(sema_reallocation_safety_in_assign_and_break) {
     DiagnosticEngine diags;
     (void)analyzeString(
         R"STAG(
-func f() -> i64:
+func f() -> i64 {
     var acc: i64 = 1
-    acc += do:
+    acc += do {
         a := 1
         b := 2
         c := 3
@@ -309,11 +326,17 @@ func f() -> i64:
         g := 7
         h := 8
         a + b + c + d + e + f + g + h
-    @outer: loop:
-        break @outer @l1: loop:
-            break @l1 @l2: loop:
-                break @l2 @l3: loop:
+    }
+    @outer: loop {
+        break @outer @l1: loop {
+            break @l1 @l2: loop {
+                break @l2 @l3: loop {
                     break @l3 acc
+                }
+            }
+        }
+    }
+}
 )STAG",
         diags);
     STAG_CHECK(!diags.hasErrors());
@@ -325,7 +348,7 @@ STAG_TEST(sema_typo_suggestions_and_trailing_semicolon_help) {
         const FileId fid = sm.addBuffer("<test>", src);
         Lexer lexer(fid, sm.getFile(fid)->content, diags);
         auto toks = lexer.tokenize();
-        Parser parser(toks, diags, 0, true);
+        Parser parser(toks, diags);
         auto astProg = parser.parseProgram();
         SemanticAnalyzer sema(diags);
         (void)sema.analyze(astProg);
@@ -336,9 +359,10 @@ STAG_TEST(sema_typo_suggestions_and_trailing_semicolon_help) {
         DiagnosticEngine diags;
         const std::string out = renderDiags(
             R"STAG(
-func f() -> i64:
+func f() -> i64 {
     count := 10
     coumt
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2015"));
         STAG_CHECK(out.find("did you mean local variable 'count'?") != std::string::npos);
@@ -359,9 +383,11 @@ func f() -> i64 = sqare(5)
         DiagnosticEngine diags;
         const std::string out = renderDiags(
             R"STAG(
-func f():
-    @outer: loop:
+func f() {
+    @outer: loop {
         break @outr
+    }
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2031"));
         STAG_CHECK(out.find("did you mean '@outer'?") != std::string::npos);
@@ -370,8 +396,9 @@ func f():
         DiagnosticEngine diags;
         const std::string out = renderDiags(
             R"STAG(
-func f(x: i64) -> i64:
+func f(x: i64) -> i64 {
     x + 1;
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2010"));
         STAG_CHECK(out.find("remove the trailing ';'") != std::string::npos);
@@ -380,9 +407,10 @@ func f(x: i64) -> i64:
         DiagnosticEngine diags;
         const std::string out = renderDiags(
             R"STAG(
-func f(var x: i64):
-    if x = 1:
-        pass
+func f(var x: i64) {
+    if x = 1 {
+    }
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2028"));
         STAG_CHECK(out.find("did you mean '=='") != std::string::npos);
@@ -390,8 +418,8 @@ func f(var x: i64):
     {
         DiagnosticEngine diags;
         const std::string out = renderDiags(R"STAG(
-func f(x: void):
-    pass
+func f(x: void) {
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E1002"));
         STAG_CHECK(out.find("unit") != std::string::npos);
@@ -399,8 +427,8 @@ func f(x: void):
     {
         DiagnosticEngine diags;
         const std::string out = renderDiags(R"STAG(
-func f(x: i63):
-    pass
+func f(x: i63) {
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E1002"));
         STAG_CHECK(out.find("i64") != std::string::npos);
@@ -412,7 +440,7 @@ STAG_TEST(sema_static_warnings) {
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func f(x: i64) -> i64:
+func f(x: i64) -> i64 {
     unused_var := 1
     _ok_unused := 2
     var never_mut = x
@@ -421,6 +449,7 @@ func f(x: i64) -> i64:
     return c
     dead := 99
     dead
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -437,9 +466,10 @@ STAG_TEST(sema_inline_asm_validation) {
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func ok(a: i64, b: i64) -> i64:
+func ok(a: i64, b: i64) -> i64 {
     asm volatile { "nop" }
     asm { "add $0, $$10", "add $0, $2" } in("0"(a), "r"(b)) out("=r": i64) clobber("cc")
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -447,8 +477,9 @@ func ok(a: i64, b: i64) -> i64:
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func bad():
+func bad() {
     asm volatile {  }
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2050"));
     }
@@ -463,16 +494,18 @@ func bad() -> i64 = asm { "nop" } out("=r": i64, "=r": i64)
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func bad(b: bool):
+func bad(b: bool) {
     asm { "nop" } in("r"(b))
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2052"));
     }
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func bad():
+func bad() {
     asm intel att { "nop" }
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2053"));
     }
@@ -493,8 +526,9 @@ func bad(x: i64) -> i64 = asm { "mov $0, $2" } in("r"(x)) out("=r": i64)
     {
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func bad(x: i64):
+func bad(x: i64) {
     asm { "nop" } in("0"(x))
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2056"));
     }
@@ -506,24 +540,28 @@ STAG_TEST(sema_records_cycles_and_fields) {
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-record A:
+record A {
     b: *B
+}
 
-record B:
+record B {
     a: *A
     val: i64
+}
 
 record Empty
 
-func f() -> i64:
+func f() -> i64 {
     e := Empty {}
     pe: *Empty := &e
     b := B { val: 7, a: null }
     a := A { b: &b }
-    if pe != null:
+    if pe != null {
         a.b.val
-    else:
+    } else {
         0
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -532,11 +570,13 @@ func f() -> i64:
         // Direct value cycle must be rejected (E2065).
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-record A:
+record A {
     b: B
+}
 
-record B:
+record B {
     a: [2]A
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2065"));
     }
@@ -544,9 +584,10 @@ record B:
         // Missing field (E2066), duplicate field init (E2067), unknown field typo (E2068).
         DiagnosticEngine d1;
         (void)analyzeString(R"STAG(
-record P:
+record P {
     x: i64
     y: i64
+}
 
 func f() -> P = P { x: 1 }
 )STAG", d1);
@@ -554,8 +595,9 @@ func f() -> P = P { x: 1 }
 
         DiagnosticEngine d2;
         (void)analyzeString(R"STAG(
-record P:
+record P {
     x: i64
+}
 
 func f() -> P = P { x: 1, x: 2 }
 )STAG", d2);
@@ -564,14 +606,15 @@ func f() -> P = P { x: 1, x: 2 }
         SourceManager sm;
         DiagnosticEngine d3;
         const FileId fid = sm.addBuffer("<t>", R"STAG(
-record P:
+record P {
     count: i64
+}
 
 func f(p: P) -> i64 = p.coumt
 )STAG");
         Lexer lx(fid, sm.getFile(fid)->content, d3);
         auto toks = lx.tokenize();
-        Parser ps(toks, d3, 0, true);
+        Parser ps(toks, d3);
         auto ap = ps.parseProgram();
         SemanticAnalyzer sa(d3);
         (void)sa.analyze(ap);
@@ -586,9 +629,10 @@ STAG_TEST(sema_arrays_pointers_and_mutability) {
         // Constant out-of-bounds array index (E2070)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f() -> i64:
+func f() -> i64 {
     a := [1, 2, 3]
     a[3]
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2070"));
     }
@@ -596,9 +640,10 @@ func f() -> i64:
         // Negative constant array index (E2070)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f() -> i64:
+func f() -> i64 {
     a := [1, 2, 3]
     a[-1]
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2070"));
     }
@@ -606,8 +651,9 @@ func f() -> i64:
         // Writing through read-only pointer `^T` must fail (E2022)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f(p: *i64):
+func f(p: *i64) {
     *p = 5
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
     }
@@ -615,9 +661,10 @@ func f(p: *i64):
         // Taking `&stag` of immutable binding must fail (E2022)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     x := 5
     _p := &mut x
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
     }
@@ -625,8 +672,9 @@ func f():
         // Taking address of temporary must fail (E2021)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     _p := &(1 + 2)
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2021"));
     }
@@ -634,8 +682,9 @@ func f():
         // Unconstrained `null` must fail (E2060)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     _p := null
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2060"));
     }
@@ -644,13 +693,15 @@ func f():
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func inc(p: *mut i64):
+func inc(p: *mut i64) {
     *p += 1
+}
 
-func f() -> i64:
+func f() -> i64 {
     var x = 1
     inc(&mut x)
     x
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -660,8 +711,9 @@ func f() -> i64:
         // Zero-length array rejected (E2064)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     _a: [0]i64 := [0; 0]
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2064"));
     }
@@ -678,12 +730,14 @@ const A: i64 = 3
 const FLAG: bool = B == 7 && !(A < 0)
 const TAG: str = "ok"
 
-func f() -> i64:
+func f() -> i64 {
     arr: [B]i64 := [A; B]
-    if FLAG && TAG == "ok":
+    if FLAG && TAG == "ok" {
         arr[6]
-    else:
+    } else {
         0
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -717,8 +771,9 @@ func f() -> i64 = BAD
         (void)analyzeString(R"STAG(
 const NEG: i64 = -4
 
-func f():
+func f() {
     _a: [NEG]i64 := [0; 4]
+}
 )STAG",
                             diags);
         STAG_CHECK(hasDiagCode(diags, "E2064"));
@@ -734,7 +789,7 @@ func f() -> i64 = MAX_VAl
 )STAG");
         Lexer lx(fid, sm.getFile(fid)->content, diags);
         auto toks = lx.tokenize();
-        Parser ps(toks, diags, 0, true);
+        Parser ps(toks, diags);
         auto ap = ps.parseProgram();
         SemanticAnalyzer sa(diags);
         (void)sa.analyze(ap);
@@ -749,8 +804,9 @@ STAG_TEST(sema_slices_and_str_checks) {
         // Mutating through read-only slice `[]i64` must fail (E2022)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f(s: []i64):
+func f(s: []i64) {
     s[0] = 1
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
     }
@@ -758,8 +814,9 @@ func f(s: []i64):
         // Mutating into `str` must fail (E2022)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f(s: str):
+func f(s: str) {
     s[0] = 65u8
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
     }
@@ -767,9 +824,10 @@ func f(s: str):
         // Creating `[]stag i64` from immutable array must fail (E2022)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     a := [1, 2, 3]
     _s: []mut i64 := a[..]
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
     }
@@ -777,17 +835,19 @@ func f():
         // Out-of-bounds or inverted constant slice bounds (E2071)
         DiagnosticEngine d1;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     a := [1, 2, 3]
     _s := a[2..1]
+}
 )STAG", d1);
         STAG_CHECK(hasDiagCode(d1, "E2071"));
 
         DiagnosticEngine d2;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     a := [1, 2, 3]
     _s := a[0..4]
+}
 )STAG", d2);
         STAG_CHECK(hasDiagCode(d2, "E2071"));
     }
@@ -795,8 +855,9 @@ func f():
         // Slicing a temporary array must fail (E2021)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     _s := [1, 2, 3][0..2]
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2021"));
     }
@@ -805,13 +866,15 @@ func f():
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func touch(s: []mut i64):
+func touch(s: []mut i64) {
     s[0] = 9
+}
 
-func f() -> i64:
+func f() -> i64 {
     var a = [1, 2]
     touch(a[..])
     a[0]
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -824,12 +887,13 @@ STAG_TEST(sema_choices_and_when_match) {
         // Direct value cycle through choice must fail (E2065)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-choice Bad:
+choice Bad {
     Wrap(Bad)
     End
+}
 
-func f():
-    pass
+func f() {
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2065"));
     }
@@ -837,14 +901,16 @@ func f():
         // Mutual record <-> choice value cycle must fail (E2065)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-record A:
+record A {
     c: B
+}
 
-choice B:
+choice B {
     One(A)
+}
 
-func f():
-    pass
+func f() {
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2065"));
     }
@@ -853,15 +919,18 @@ func f():
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-choice C:
+choice C {
     A
     B
     C2
+}
 
-func f(x: C) -> i64:
-    match x:
+func f(x: C) -> i64 {
+    match x {
         case C.A: 1
         case C.B: 2
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(hasDiagCode(diags, "E2080"));
@@ -871,15 +940,18 @@ func f(x: C) -> i64:
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-choice C:
+choice C {
     A
     B
+}
 
-func f(x: C) -> i64:
-    match x:
+func f(x: C) -> i64 {
+    match x {
         case C.A: 1
         case C.A: 2
         case C.B: 3
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(hasDiagCode(diags, "E2081"));
@@ -889,15 +961,18 @@ func f(x: C) -> i64:
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-choice C:
+choice C {
     A
     B
+}
 
-func f(x: C) -> i64:
-    match x:
+func f(x: C) -> i64 {
+    match x {
         case C.A: 1
         case C.B: 2
         else: 3
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -907,10 +982,12 @@ func f(x: C) -> i64:
         // Non-exhaustive integer value match without else must fail (E2080)
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f(x: i64) -> i64:
-    match x:
+func f(x: i64) -> i64 {
+    match x {
         case 1: 10
         case 2: 20
+    }
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2080"));
     }
@@ -918,8 +995,9 @@ func f(x: i64) -> i64:
         // Equality on payload-bearing choice is rejected (E2019), tag-only choice is allowed.
         DiagnosticEngine d1;
         (void)analyzeString(R"STAG(
-choice P:
+choice P {
     V(i64)
+}
 
 func f(a: P, b: P) -> bool = a == b
 )STAG", d1);
@@ -927,9 +1005,10 @@ func f(a: P, b: P) -> bool = a == b
 
         DiagnosticEngine d2;
         (void)analyzeString(R"STAG(
-choice T:
+choice T {
     X
     Y
+}
 
 func f(a: T, b: T) -> bool = a == b
 )STAG", d2);
@@ -943,7 +1022,6 @@ STAG_TEST(sema_modules_visibility_and_cycles) {
                           DiagnosticEngine &diags) {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hir;
         opts.verifyOnly = true;
         opts.virtualFiles = std::move(vfiles);
@@ -968,15 +1046,19 @@ func main() -> i32 = (a.get() + b.get() + BASE) as i32
                  R"STAG(
 pub const BASE: i64 = 10
 
-pub choice Tag:
+pub choice Tag {
     One
     Two(i64)
+}
 
-attach Tag:
-    pub func val(in self) -> i64:
-        match *self:
+attach Tag {
+    pub func val(in self) -> i64 {
+        match *self {
             case Tag.One: 1
             case Tag.Two(v): v
+        }
+    }
+}
 )STAG"},
                 {"a.stag", R"STAG(
 use shared as s
@@ -987,10 +1069,12 @@ pub func get() -> i64 = s.Tag.Two(5).val()
                  R"STAG(
 use shared
 
-pub func get() -> i64:
-    match shared.Tag.One:
+pub func get() -> i64 {
+    match shared.Tag.One {
         case shared.Tag.One: shared.BASE
         case shared.Tag.Two(x): x
+    }
+}
 )STAG"},
             },
             diags);
@@ -1050,19 +1134,22 @@ const SECRET: i64 = 1
         (void)compileVirt(R"STAG(
 use lib
 
-func main() -> i32:
+func main() -> i32 {
     w := lib.W.make()
     w.hidden() as i32
+}
 )STAG",
                           {{"lib.stag",
                             R"STAG(
-pub record W:
+pub record W {
     x: i64
+}
 
-attach W:
+attach W {
     pub func make() -> W = W { x: 1 }
 
     func hidden(in self) -> i64 = self.x
+}
 )STAG"}},
                           d3);
         STAG_CHECK(hasDiagCode(d3, "E2093"));
@@ -1075,16 +1162,20 @@ STAG_TEST(sema_on_methods_and_defer_rules) {
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-record R:
+record R {
     x: i64
+}
 
-attach R:
-    func bump(mut self):
+attach R {
+    func bump(mut self) {
         self.x += 1
+    }
+}
 
-func f():
+func f() {
     r := R { x: 1 }
     r.bump();
+}
 )STAG",
             diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
@@ -1094,15 +1185,19 @@ func f():
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-record R:
+record R {
     x: i64
+}
 
-attach R:
-    func bump(mut self):
+attach R {
+    func bump(mut self) {
         self.x += 1
+    }
+}
 
-func f():
+func f() {
     R { x: 1 }.bump();
+}
 )STAG",
             diags);
         STAG_CHECK(hasDiagCode(diags, "E2021"));
@@ -1112,17 +1207,21 @@ func f():
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-record R:
+record R {
     x: i64
+}
 
-attach R:
-    func bump(mut self):
+attach R {
+    func bump(mut self) {
         self.x += 1
+    }
+}
 
-func f() -> i64:
+func f() -> i64 {
     var r = R { x: 1 }
     r.bump()
     r.x
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -1132,10 +1231,12 @@ func f() -> i64:
         // `return` inside `defer` rejected (E2086).
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f() -> i64:
-    defer:
+func f() -> i64 {
+    defer {
         return 1
+    }
     0
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2086"));
     }
@@ -1143,10 +1244,13 @@ func f() -> i64:
         // `break` escaping outer loop from inside `defer` rejected (E2087).
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
-    loop:
-        defer:
+func f() {
+    loop {
+        defer {
             break
+        }
+    }
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2087"));
     }
@@ -1155,13 +1259,17 @@ func f():
         DiagnosticEngine diags;
         (void)analyzeString(
             R"STAG(
-func f():
+func f() {
     var n = 0
-    defer:
-        loop:
+    defer {
+        loop {
             n += 1
-            if n == 3:
+            if n == 3 {
                 break
+            }
+        }
+    }
+}
 )STAG",
             diags);
         STAG_CHECK(!diags.hasErrors());
@@ -1171,8 +1279,9 @@ func f():
         // Non-unit `defer` body rejected (E2088).
         DiagnosticEngine diags;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     defer 42
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2088"));
     }
@@ -1185,9 +1294,10 @@ STAG_TEST(sema_phase6_fn_pointers_and_c_ffi) {
         const std::string src = R"(
 extern record Opaque
 
-extern record PairC:
+extern record PairC {
     a: i32
     b: i64
+}
 
 const PAIR_SZ: i64 = sizeof(PairC)
 const PAIR_AL: i64 = alignof(PairC)
@@ -1198,12 +1308,13 @@ extern var c_rw: i64
 extern func c_var(fmt: *u8, ...) -> i32
 extern func c_cb(x: i32) -> i32 = x + 1
 
-record Ops:
+record Ops {
     apply: func(i64) -> i64
+}
 
 func inc(x: i64) -> i64 = x + 1
 
-func main() -> i32:
+func main() -> i32 {
     _buf: [PAIR_SZ]u8 := [0; PAIR_SZ]
     f: func(i64) -> i64 := inc
     g: func(i64) -> i64 := null
@@ -1213,10 +1324,12 @@ func main() -> i32:
     c_rw += c_ro as i64 + PAIR_AL
     _ := c_var("%d %f %d".ptr, 1i8, 2.5f32, true)
     v := (5 |> f) + ops.apply(10) + ecb(3) as i64
-    if g == null && f != null && p_op == null:
+    if g == null && f != null && p_op == null {
         v as i32
-    else:
+    } else {
         0
+    }
+}
 )";
         (void)analyzeString(src, diags);
         STAG_CHECK(!diags.hasErrors());
@@ -1240,11 +1353,11 @@ func main() -> i32:
     {
         // Non-C-ABI types rejected in extern record, extern fn, extern global, and variadic calls (E2095).
         DiagnosticEngine d1;
-        (void)analyzeString("extern record Bad:\n    s: str\n", d1);
+        (void)analyzeString("extern record Bad {\n    s: str\n}\n", d1);
         STAG_CHECK(hasDiagCode(d1, "E2095"));
 
         DiagnosticEngine d2;
-        (void)analyzeString("record WrapRec:\n    x: i64\nextern func f(r: WrapRec)\n", d2);
+        (void)analyzeString("record WrapRec {\n    x: i64\n}\nextern func f(r: WrapRec)\n", d2);
         STAG_CHECK(hasDiagCode(d2, "E2095"));
 
         DiagnosticEngine d3;
@@ -1252,13 +1365,13 @@ func main() -> i32:
         STAG_CHECK(hasDiagCode(d3, "E2095"));
 
         DiagnosticEngine d4;
-        (void)analyzeString("extern func v(a: i32, ...)\nfunc f():\n    v(1, \"nope\")\n", d4);
+        (void)analyzeString("extern func v(a: i32, ...)\nfunc f() {\n    v(1, \"nope\")\n}\n", d4);
         STAG_CHECK(hasDiagCode(d4, "E2095"));
     }
     {
         // Empty non-opaque extern record rejected (E2096).
         DiagnosticEngine diags;
-        (void)analyzeString("extern record Empty:\n    pass\n", diags);
+        (void)analyzeString("extern record Empty {\n}\n", diags);
         STAG_CHECK(hasDiagCode(diags, "E2096"));
     }
     {
@@ -1267,8 +1380,8 @@ func main() -> i32:
         (void)analyzeString(R"STAG(
 extern record O
 
-func f(x: O):
-    pass
+func f(x: O) {
+}
 )STAG", d1);
         STAG_CHECK(hasDiagCode(d1, "E2097"));
 
@@ -1276,8 +1389,9 @@ func f(x: O):
         (void)analyzeString(R"STAG(
 extern record O
 
-func f(p: *O):
+func f(p: *O) {
     _ := *p
+}
 )STAG", d2);
         STAG_CHECK(hasDiagCode(d2, "E2097"));
 
@@ -1293,9 +1407,10 @@ func f() -> i64 = sizeof(O)
         (void)analyzeString(R"STAG(
 extern record O
 
-func f():
-    _s: []O := loop:
-        pass
+func f() {
+    _s: []O := loop {
+    }
+}
 )STAG", d4);
         STAG_CHECK(hasDiagCode(d4, "E2097"));
 
@@ -1303,8 +1418,9 @@ func f():
         (void)analyzeString(R"STAG(
 extern record O
 
-choice C:
+choice C {
     V(O)
+}
 )STAG", d5);
         STAG_CHECK(hasDiagCode(d5, "E2097"));
     }
@@ -1314,8 +1430,9 @@ choice C:
         (void)analyzeString(R"STAG(
 extern const ro: i32
 
-func f():
+func f() {
     ro = 5
+}
 )STAG", diags);
         STAG_CHECK(hasDiagCode(diags, "E2022"));
     }
@@ -1327,13 +1444,15 @@ STAG_TEST(sema_phase6_5_unions_packed_cc_and_audit_fixes) {
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-extern union U:
+extern union U {
     a: i32
     b: f32
+}
 
-func f() -> f32:
+func f() -> f32 {
     u := U { a: 1065353216 }
     u.b
+}
 )STAG",
             d1);
         STAG_CHECK(!d1.hasErrors());
@@ -1341,9 +1460,10 @@ func f() -> f32:
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-extern union U:
+extern union U {
     a: i32
     b: f32
+}
 
 func f() -> U = U { a: 1, b: 2.0 }
 )STAG",
@@ -1362,9 +1482,10 @@ extern union Empty
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-extern packed record P:
+extern packed record P {
     tag: u8
     val: i64
+}
 
 func f(p: P) -> *i64 = &p.val
 )STAG",
@@ -1374,14 +1495,16 @@ func f(p: P) -> *i64 = &p.val
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-extern packed record P:
+extern packed record P {
     tag: u8
     val: i64
+}
 
-func f(p: P) -> i64:
+func f(p: P) -> i64 {
     _pt: *u8 := &p.tag
     _pp: *P := &p
     p.val
+}
 )STAG",
             d2);
         STAG_CHECK(!d2.hasErrors());
@@ -1393,7 +1516,6 @@ func f(p: P) -> i64:
                                    DiagnosticEngine &diags) {
             Driver drv;
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Hir;
             opts.verifyOnly = true;
             opts.targetTriple = triple;
@@ -1429,8 +1551,9 @@ extern "stdcall" func f(x: i32) -> i32
             R"STAG(
 extern "win64" func wf(x: i32) -> i32 = x
 
-func main():
+func main() {
     _p: extern "sysv64" func(i32) -> i32 := wf
+}
 )STAG",
             "x86_64-w64-windows-gnu", d4);
         STAG_CHECK(d4.hasErrors());
@@ -1443,7 +1566,6 @@ func main():
                               DiagnosticEngine &diags) {
             Driver drv;
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Hir;
             opts.verifyOnly = true;
             opts.virtualFiles = std::move(vfiles);
@@ -1490,8 +1612,9 @@ extern const g_sym: i32
     {
         DiagnosticEngine d1;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     _x: f32 := 1e+100
+}
 )STAG", d1);
         STAG_CHECK(hasDiagCode(d1, "E2013"));
 
@@ -1510,8 +1633,9 @@ const Y: u64 = -1.0 as u64
 
         DiagnosticEngine d4;
         (void)analyzeString(R"STAG(
-record A:
+record A {
     a: A
+}
 
 const S: i64 = sizeof(A)
 )STAG", d4);
@@ -1521,8 +1645,9 @@ const S: i64 = sizeof(A)
         (void)analyzeString(R"STAG(
 const N: i64 = sizeof(Buf)
 
-record Buf:
+record Buf {
     data: [N]u8
+}
 )STAG", d5);
         STAG_CHECK(hasDiagCode(d5, "E2075"));
     }
@@ -1534,11 +1659,12 @@ STAG_TEST(sema_phase7_generics_const_fn_and_static) {
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-record Wrapped[T]:
+record Wrapped[T] {
     v: T
+}
 
-func f(x: Wrapped[i64, i32]):
-    pass
+func f(x: Wrapped[i64, i32]) {
+}
 )STAG",
             d1);
         STAG_CHECK(hasDiagCode(d1, "E2101"));
@@ -1558,8 +1684,9 @@ func f() -> i64 = make_zero()
             R"STAG(
 func id[T](x: T) -> T = x
 
-func f():
+func f() {
     _g := id
+}
 )STAG",
             d3);
         STAG_CHECK(hasDiagCode(d3, "E2102"));
@@ -1585,8 +1712,9 @@ extern func bad[T](x: T) -> T
 
         DiagnosticEngine d2;
         (void)analyzeString(R"STAG(
-extern record BadRec[T]:
+extern record BadRec[T] {
     v: T
+}
 )STAG", d2);
         STAG_CHECK(hasDiagCode(d2, "E2100"));
 
@@ -1602,8 +1730,9 @@ extern const func bad(x: i32) -> i32 = x
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-record Wrap[T]:
+record Wrap[T] {
     inner: T
+}
 
 func boom[T](x: T) -> i64 = boom(Wrap { inner: x })
 
@@ -1615,11 +1744,12 @@ func main() -> i32 = boom(1i64) as i32
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-record Bad[T]:
+record Bad[T] {
     self_val: Bad[T]
+}
 
-func f(b: Bad[i64]):
-    pass
+func f(b: Bad[i64]) {
+}
 )STAG",
             d2);
         STAG_CHECK(hasDiagCode(d2, "E2065"));
@@ -1643,9 +1773,10 @@ const C: i64 = cf(5)
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-const func spin() -> i64:
-    loop:
-        pass
+const func spin() -> i64 {
+    loop {
+    }
+}
 
 const C: i64 = spin()
 )STAG",
@@ -1675,9 +1806,10 @@ const C: i64 = div0(0)
         DiagnosticEngine d5;
         (void)analyzeString(
             R"STAG(
-const func bad_ptr() -> *i64:
+const func bad_ptr() -> *i64 {
     x: i64 := 1
     &x
+}
 
 static P: *i64 = bad_ptr()
 )STAG",
@@ -1692,8 +1824,9 @@ static P: *i64 = bad_ptr()
             R"STAG(
 static RO: i64 = 10
 
-func f():
+func f() {
     RO = 20
+}
 )STAG",
             d1);
         STAG_CHECK(hasDiagCode(d1, "E2022"));
@@ -1703,9 +1836,10 @@ func f():
             R"STAG(
 static var RW: i64 = 10
 
-func f() -> i64:
+func f() -> i64 {
     RW += 5
     RW
+}
 )STAG",
             d2);
         STAG_CHECK(!d2.hasErrors());
@@ -1718,7 +1852,6 @@ func f() -> i64:
                               DiagnosticEngine &diags) {
             Driver drv;
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Hir;
             opts.verifyOnly = true;
             opts.virtualFiles = std::move(vfiles);
@@ -1754,17 +1887,20 @@ static HIDDEN: i64 = 7
             R"STAG(
 use m
 
-func main() -> i32:
+func main() -> i32 {
     o: m.Opt[i64] := m.Opt.Some(m.BASE)
-    match o:
+    match o {
         case m.Opt.Some(v): v as i32
         case m.Opt.None: 0
+    }
+}
 )STAG",
             {{"m.stag",
               R"STAG(
-pub choice Opt[T]:
+pub choice Opt[T] {
     None
     Some(T)
+}
 
 pub static BASE: i64 = 42
 )STAG"}},
@@ -1778,8 +1914,8 @@ STAG_TEST(sema_phase8_traits_bounds_and_diagnostics) {
     {
         DiagnosticEngine d1;
         (void)analyzeString(R"STAG(
-attach i64 : Missing:
-    pass
+attach i64 : Missing {
+}
 )STAG", d1);
         STAG_CHECK(hasDiagCode(d1, "E2120"));
 
@@ -1797,11 +1933,12 @@ trait B : A
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-trait T:
+trait T {
     func req(in self) -> i64
+}
 
-attach i64 : T:
-    pass
+attach i64 : T {
+}
 )STAG",
             d1);
         STAG_CHECK(hasDiagCode(d1, "E2121"));
@@ -1809,14 +1946,16 @@ attach i64 : T:
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-trait T:
+trait T {
     func req(in self) -> i64
+}
 
-attach i64 : T:
+attach i64 : T {
     func req(in self) -> i64 = 0
 
-    func extra(in self):
-        pass
+    func extra(in self) {
+    }
+}
 )STAG",
             d2);
         STAG_CHECK(hasDiagCode(d2, "E2123"));
@@ -1824,11 +1963,13 @@ attach i64 : T:
         DiagnosticEngine d3;
         (void)analyzeString(
             R"STAG(
-trait T:
+trait T {
     func req(in self, x: i32) -> i64
+}
 
-attach i64 : T:
+attach i64 : T {
     func req(in self, x: i64) -> i32 = 0
+}
 )STAG",
             d3);
         STAG_CHECK(hasDiagCode(d3, "E2122"));
@@ -1836,14 +1977,17 @@ attach i64 : T:
         DiagnosticEngine d4;
         (void)analyzeString(
             R"STAG(
-trait T:
+trait T {
     func req(in self) -> i64
+}
 
-attach i64 : T:
+attach i64 : T {
     func req(in self) -> i64 = 1
+}
 
-attach i64 : T:
+attach i64 : T {
     func req(in self) -> i64 = 2
+}
 )STAG",
             d4);
         STAG_CHECK(hasDiagCode(d4, "E2124"));
@@ -1854,11 +1998,13 @@ attach i64 : T:
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-trait Ord:
+trait Ord {
     func cmp(in self, other: *Self) -> i32
+}
 
-attach i64 : Ord:
+attach i64 : Ord {
     func cmp(in self, other: *Self) -> i32 = 0
+}
 
 func f[T: Ord](a: T, b: T) -> i32 = a.cmp(&b)
 
@@ -1870,14 +2016,17 @@ func main() -> i32 = f(true, false)
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-trait Eq:
+trait Eq {
     func eq(in self, other: *Self) -> bool
+}
 
-trait Ord : Eq:
+trait Ord : Eq {
     func cmp(in self, other: *Self) -> i32
+}
 
-attach i64 : Ord:
+attach i64 : Ord {
     func cmp(in self, other: *Self) -> i32 = 0
+}
 )STAG",
             d2);
         STAG_CHECK(hasDiagCode(d2, "E2125"));
@@ -1888,21 +2037,26 @@ attach i64 : Ord:
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-trait A:
+trait A {
     func tag(in self) -> i64
+}
 
-trait B:
+trait B {
     func tag(in self) -> i64
+}
 
-attach i64 : A:
+attach i64 : A {
     func tag(in self) -> i64 = 1
+}
 
-attach i64 : B:
+attach i64 : B {
     func tag(in self) -> i64 = 2
+}
 
-func main() -> i32:
+func main() -> i32 {
     x: i64 := 5
     x.tag() as i32
+}
 )STAG",
             d1);
         STAG_CHECK(hasDiagCode(d1, "E2127"));
@@ -1910,21 +2064,26 @@ func main() -> i32:
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-trait A:
+trait A {
     func tag(in self) -> i64
+}
 
-trait B:
+trait B {
     func tag(in self) -> i64
+}
 
-attach i64 : A:
+attach i64 : A {
     func tag(in self) -> i64 = 1
+}
 
-attach i64 : B:
+attach i64 : B {
     func tag(in self) -> i64 = 2
+}
 
-func main() -> i32:
+func main() -> i32 {
     x: i64 := 5
     (A.tag(&x) + B.tag(&x)) as i32
+}
 )STAG",
             d2);
         STAG_CHECK(!d2.hasErrors());
@@ -1937,7 +2096,6 @@ func main() -> i32:
                               DiagnosticEngine &diags) {
             Driver drv;
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Hir;
             opts.verifyOnly = true;
             opts.virtualFiles = std::move(vfiles);
@@ -1950,12 +2108,14 @@ func main() -> i32:
         (void)compileVirt(R"STAG(
 use m
 
-attach i64 : m.Hidden:
+attach i64 : m.Hidden {
     func k(in self) -> i64 = 1
+}
 )STAG",
                           {{"m.stag", R"STAG(
-trait Hidden:
+trait Hidden {
     func k(in self) -> i64
+}
 )STAG"}}, d1);
         STAG_CHECK(hasDiagCode(d1, "E2093"));
 
@@ -1964,18 +2124,21 @@ trait Hidden:
             R"STAG(
 use m
 
-record R:
+record R {
     x: i64
+}
 
-attach R : m.Key:
+attach R : m.Key {
     func key(in self) -> i64 = self.x
+}
 
 func main() -> i32 = m.read_key(R { x: 42 }) as i32
 )STAG",
             {{"m.stag",
               R"STAG(
-pub trait Key:
+pub trait Key {
     pub func key(in self) -> i64
+}
 
 pub func read_key[T: Key](v: T) -> i64 = v.key()
 )STAG"}},
@@ -1989,28 +2152,32 @@ STAG_TEST(sema_phase9_drop_moves_for_and_closures) {
     {
         DiagnosticEngine d1;
         (void)analyzeString(R"STAG(
-trait Drop:
+trait Drop {
     func drop(mut self)
+}
 )STAG", d1);
         STAG_CHECK(hasDiagCode(d1, "E2131"));
 
         DiagnosticEngine d2;
         (void)analyzeString(R"STAG(
-attach i64 : Drop:
-    func drop(mut self):
-        pass
+attach i64 : Drop {
+    func drop(mut self) {
+    }
+}
 )STAG", d2);
         STAG_CHECK(hasDiagCode(d2, "E2131"));
 
         DiagnosticEngine d3;
         (void)analyzeString(
             R"STAG(
-extern union U:
+extern union U {
     x: i64
+}
 
-attach U : Drop:
-    func drop(mut self):
-        pass
+attach U : Drop {
+    func drop(mut self) {
+    }
+}
 )STAG",
             d3);
         STAG_CHECK(hasDiagCode(d3, "E2131"));
@@ -2018,16 +2185,19 @@ attach U : Drop:
         DiagnosticEngine d4;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
-func main():
+func main() {
     var h = H { id: 1 }
     h.drop()
+}
 )STAG",
             d4);
         STAG_CHECK(hasDiagCode(d4, "E2132"));
@@ -2035,16 +2205,19 @@ func main():
         DiagnosticEngine d5;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
-func main():
+func main() {
     var h = H { id: 1 }
     Drop.drop(&mut h)
+}
 )STAG",
             d5);
         STAG_CHECK(hasDiagCode(d5, "E2132"));
@@ -2055,20 +2228,23 @@ func main():
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
-func take(h: H):
-    pass
+func take(h: H) {
+}
 
-func main() -> i32:
+func main() -> i32 {
     h := H { id: 1 }
     take(h)
     h.id as i32
+}
 )STAG",
             d1);
         STAG_CHECK(hasDiagCode(d1, "E2133"));
@@ -2076,21 +2252,25 @@ func main() -> i32:
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
-func take(h: H):
-    pass
+func take(h: H) {
+}
 
-func f(c: bool) -> i64:
+func f(c: bool) -> i64 {
     h := H { id: 1 }
-    if c:
+    if c {
         take(h)
+    }
     h.id
+}
 )STAG",
             d2);
         STAG_CHECK(hasDiagCode(d2, "E2133"));
@@ -2098,20 +2278,24 @@ func f(c: bool) -> i64:
         DiagnosticEngine d3;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
-func take(h: H):
-    pass
+func take(h: H) {
+}
 
-func f():
+func f() {
     h := H { id: 1 }
-    for _i in 0..3:
+    for _i in 0..3 {
         take(h)
+    }
+}
 )STAG",
             d3);
         STAG_CHECK(hasDiagCode(d3, "E2133"));
@@ -2120,21 +2304,24 @@ func f():
         DiagnosticEngine d4;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
-func take(h: H):
-    pass
+func take(h: H) {
+}
 
-func f() -> i64:
+func f() -> i64 {
     var h = H { id: 1 }
     take(h)
     h = H { id: 2 }
     h.id
+}
 )STAG",
             d4);
         STAG_CHECK(!d4.hasErrors());
@@ -2143,12 +2330,14 @@ func f() -> i64:
         DiagnosticEngine d5;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
 func bad(p: *H) -> H = *p
 )STAG",
@@ -2158,15 +2347,18 @@ func bad(p: *H) -> H = *p
         DiagnosticEngine d6;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
-func bad():
+func bad() {
     _a := [H { id: 1 }; 2]
+}
 )STAG",
             d6);
         STAG_CHECK(hasDiagCode(d6, "E2134"));
@@ -2176,40 +2368,46 @@ func bad():
     {
         DiagnosticEngine d1;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     _r := 1.0..5.0
+}
 )STAG", d1);
         STAG_CHECK(hasDiagCode(d1, "E2138"));
 
         DiagnosticEngine d2;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     _r := 0i32..5i64
+}
 )STAG", d2);
         STAG_CHECK(hasDiagCode(d2, "E2138"));
 
         DiagnosticEngine d3;
         (void)analyzeString(R"STAG(
-func f():
-    for _x in 42:
-        pass
+func f() {
+    for _x in 42 {
+    }
+}
 )STAG", d3);
         STAG_CHECK(hasDiagCode(d3, "E2139"));
 
         DiagnosticEngine d4;
         (void)analyzeString(
             R"STAG(
-record H:
+record H {
     id: i64
+}
 
-attach H : Drop:
-    func drop(mut self):
-        pass
+attach H : Drop {
+    func drop(mut self) {
+    }
+}
 
-func f():
+func f() {
     arr := [H { id: 1 }]
-    for _x in arr:
-        pass
+    for _x in arr {
+    }
+}
 )STAG",
             d4);
         STAG_CHECK(hasDiagCode(d4, "E2134"));
@@ -2219,26 +2417,29 @@ func f():
     {
         DiagnosticEngine d1;
         (void)analyzeString(R"STAG(
-func f():
+func f() {
     _c := func(x) = x + 1
+}
 )STAG", d1);
         STAG_CHECK(hasDiagCode(d1, "E2140"));
 
         DiagnosticEngine d2;
         (void)analyzeString(R"STAG(
-func f(k: i64):
+func f(k: i64) {
     _fp: func(i64) -> i64 := func(x) = x + k
+}
 )STAG", d2);
         STAG_CHECK(hasDiagCode(d2, "E2141"));
 
         DiagnosticEngine d3;
         (void)analyzeString(
             R"STAG(
-func f() -> i64:
+func f() -> i64 {
     k := 10
     c := func() = k += 1
     c()
     k
+}
 )STAG",
             d3);
         STAG_CHECK(hasDiagCode(d3, "E2143"));
@@ -2246,12 +2447,14 @@ func f() -> i64:
         DiagnosticEngine d4;
         (void)analyzeString(
             R"STAG(
-func make_bad() -> func() -> i64:
+func make_bad() -> func() -> i64 {
     var s = 0
-    c := func():
+    c := func() {
         s += 1
         s
+    }
     c
+}
 )STAG",
             d4);
         STAG_CHECK(d4.hasErrors());
@@ -2264,14 +2467,16 @@ STAG_TEST(sema_phase10_assoc_types_ops_try_coercion_and_intrinsics) {
         DiagnosticEngine d1;
         (void)analyzeString(
             R"STAG(
-trait Gen:
+trait Gen {
     type Item
     func next(in self) -> Self.Item
+}
 
 record A
 
-attach A : Gen:
+attach A : Gen {
     func next(in self) -> i64 = 1
+}
 )STAG",
             d1);
         STAG_CHECK(hasDiagCode(d1, "E2150"));
@@ -2279,14 +2484,16 @@ attach A : Gen:
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-trait Gen:
+trait Gen {
     type Item
+}
 
 record A
 
-attach A : Gen:
+attach A : Gen {
     type Item = i64
     type Bogus = bool
+}
 )STAG",
             d2);
         STAG_CHECK(hasDiagCode(d2, "E2151"));
@@ -2296,8 +2503,8 @@ attach A : Gen:
             R"STAG(
 record A
 
-func f(x: A.Missing):
-    pass
+func f(x: A.Missing) {
+}
 )STAG",
             d3);
         STAG_CHECK(hasDiagCode(d3, "E2152"));
@@ -2314,9 +2521,10 @@ func f(x: i64) -> i64 = x?
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-choice Option[T]:
+choice Option[T] {
     None
     Some(T)
+}
 
 func f(o: Option[i64]) -> i64 = o?
 )STAG",
@@ -2326,12 +2534,14 @@ func f(o: Option[i64]) -> i64 = o?
         DiagnosticEngine d3;
         (void)analyzeString(
             R"STAG(
-choice Result[T, E]:
+choice Result[T, E] {
     Ok(T)
     Err(E)
+}
 
-func f(r: Result[i64, i32]) -> Result[i64, str]:
+func f(r: Result[i64, i32]) -> Result[i64, str] {
     Result.Ok(r?)
+}
 )STAG",
             d3);
         STAG_CHECK(hasDiagCode(d3, "E2155"));
@@ -2339,14 +2549,17 @@ func f(r: Result[i64, i32]) -> Result[i64, str]:
         DiagnosticEngine d4;
         (void)analyzeString(
             R"STAG(
-choice Option[T]:
+choice Option[T] {
     None
     Some(T)
+}
 
-func f(o: Option[i64]) -> Option[i64]:
-    defer:
+func f(o: Option[i64]) -> Option[i64] {
+    defer {
         _ := o?
+    }
     Option.Some(1)
+}
 )STAG",
             d4);
         STAG_CHECK(hasDiagCode(d4, "E2086"));
@@ -2361,15 +2574,17 @@ func take_ptr(p: *i64) -> i64 = *p
 
 func take_slice(s: []i64) -> i64 = s.len
 
-func demo(mp: *mut i64, ms: []mut i64, cond: bool) -> i64:
+func demo(mp: *mut i64, ms: []mut i64, cond: bool) -> i64 {
     ro_p: *i64 := mp
     ro_s: []i64 := ms
     pick_p: *i64 := if cond then mp else ro_p
     pick_s: []i64 := if cond then ms else ro_s
-    if mp == ro_p:
+    if mp == ro_p {
         take_ptr(mp) + take_slice(ms) + *pick_p + pick_s.len
-    else:
+    } else {
         0
+    }
+}
 )STAG",
             dOk);
         STAG_CHECK(!dOk.hasErrors());
@@ -2379,15 +2594,17 @@ func demo(mp: *mut i64, ms: []mut i64, cond: bool) -> i64:
         DiagnosticEngine dBad;
         const FileId fid = sm.addBuffer("<coer>",
             R"STAG(
-func need_mut(p: *mut i64):
+func need_mut(p: *mut i64) {
     *p = 1
+}
 
-func bad(p: *i64):
+func bad(p: *i64) {
     need_mut(p)
+}
 )STAG");
         Lexer lex(fid, sm.getFile(fid)->content, dBad);
         auto toks = lex.tokenize();
-        Parser parser(toks, dBad, 0, true);
+        Parser parser(toks, dBad);
         auto astProg = parser.parseProgram();
         SemanticAnalyzer sema(dBad);
         (void)sema.analyze(astProg);
@@ -2402,14 +2619,15 @@ func bad(p: *i64):
         DiagnosticEngine dOp;
         const FileId fid = sm.addBuffer("<op>",
             R"STAG(
-record P:
+record P {
     x: i64
+}
 
 func bad(a: P, b: P) -> P = a + b
 )STAG");
         Lexer lex(fid, sm.getFile(fid)->content, dOp);
         auto toks = lex.tokenize();
-        Parser parser(toks, dOp, 0, true);
+        Parser parser(toks, dOp);
         auto astProg = parser.parseProgram();
         SemanticAnalyzer sema(dOp);
         (void)sema.analyze(astProg);
@@ -2433,8 +2651,9 @@ func bad(p: *Opaque) -> *Opaque = p.add(1)
         DiagnosticEngine d2;
         (void)analyzeString(
             R"STAG(
-func bad(p: *i64):
+func bad(p: *i64) {
     ptr_write(p, 42)
+}
 )STAG",
             d2);
         STAG_CHECK(hasDiagCode(d2, "E2026"));
@@ -2456,7 +2675,6 @@ STAG_TEST(sema_phase11_embedded_kit_and_options) {
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2471,10 +2689,11 @@ use kit.scribe (Scribe, to_text)
 use kit.io (File)
 use kit.sys
 
-func main() -> i32:
+func main() -> i32 {
     var m: Maybe[Text] = Maybe.Some(Text.from_str("ok"))
-    if !m.is_some():
+    if !m.is_some() {
         return 1
+    }
     var t = Table[Text, List[i64]].new()
     var l = List[i64].new()
     l.push(42)
@@ -2483,6 +2702,7 @@ func main() -> i32:
     _ := t.has(&probe)
     _ := sys.env_has("PATH")
     0
+}
 )";
         auto res = drv.compileBuffer("<p11_kit>", src, opts, ctx, sm, diags);
         STAG_CHECK(res.success);
@@ -2493,7 +2713,6 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -2511,7 +2730,6 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2520,22 +2738,26 @@ func main() -> i32:
 use kit.list (List)
 use kit.text (Text)
 
-record Counter:
+record Counter {
     v: i64
+}
 
-attach Counter:
-    pub func add(mut self, d: i64):
+attach Counter {
+    pub func add(mut self, d: i64) {
         self.v += d
+    }
+}
 
 func advance(p: *mut Text, n: i64) -> *mut Text = p.add(n)
 
-func main() -> i32:
+func main() -> i32 {
     var c = Counter { v: 10 }
     cp := &mut c
     cp.add(5)
     var cs = List[Counter].new()
     cs.push(c)
     cs[0].v as i32
+}
 )";
         auto res = drv.compileBuffer("<p11_ptr_add>", src, opts, ctx, sm, diags);
         STAG_CHECK(res.success);
@@ -2561,13 +2783,12 @@ STAG_TEST(sema_phase12_fstrings_main_args_and_15_kit_modules) {
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
         DiagnosticEngine diags;
         auto res = drv.compileBuffer("<p12_fstr_auto>",
-                                     "func main() -> i32:\n    s := f\"n={42}\"\n    s.len() as i32\n",
+                                     "func main() -> i32 {\n    s := f\"n={42}\"\n    s.len() as i32\n}\n",
                                      opts, ctx, sm, diags);
         STAG_CHECK(res.success);
         STAG_CHECK(!diags.hasErrors());
@@ -2575,7 +2796,6 @@ STAG_TEST(sema_phase12_fstrings_main_args_and_15_kit_modules) {
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -2583,9 +2803,10 @@ STAG_TEST(sema_phase12_fstrings_main_args_and_15_kit_modules) {
         DiagnosticEngine diags;
         auto res = drv.compileBuffer("<p12_fstr_nokit>",
                                      R"STAG(
-func main() -> i32:
+func main() -> i32 {
     _ := f"n={42}"
     0
+}
 )STAG", opts, ctx, sm,
                                      diags);
         STAG_CHECK(!res.success);
@@ -2594,20 +2815,21 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
         DiagnosticEngine diags;
         auto res = drv.compileBuffer("<p12_fstr_noshow>",
                                      R"STAG(
-record Plain:
+record Plain {
     x: i64
+}
 
-func main() -> i32:
+func main() -> i32 {
     p := Plain { x: 1 }
     _ := f"{p}"
     0
+}
 )STAG",
                                      opts, ctx, sm, diags);
         STAG_CHECK(!res.success);
@@ -2616,16 +2838,16 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
         DiagnosticEngine diags;
         auto res = drv.compileBuffer("<p12_fstr_const>",
                                      R"STAG(
-const func bad() -> i64:
+const func bad() -> i64 {
     _ := f"hi"
     0
+}
 
 func main() -> i32 = 0
 )STAG",
@@ -2638,7 +2860,6 @@ func main() -> i32 = 0
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2681,7 +2902,6 @@ STAG_TEST(sema_phase13_modern_dot_paths_borrowed_match_and_18_kit_modules) {
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.testMode = true;
         llvm::LLVMContext ctx;
@@ -2751,17 +2971,17 @@ test "dot paths, zero-turbofish generics, and borrowed match" {
     // 3. Non-unit test body rejected with E2010; duplicate test name rejected with E2165.
     {
         DiagnosticEngine dBad;
-        (void)analyzeString("test \"bad\":\n    42\n", dBad);
+        (void)analyzeString("test \"bad\" {\n    42\n}\n", dBad);
         STAG_CHECK(hasDiagCode(dBad, "E2010"));
     }
     {
         DiagnosticEngine dDup;
         (void)analyzeString(R"STAG(
-test "same":
-    pass
+test "same" {
+}
 
-test "same":
-    pass
+test "same" {
+}
 )STAG", dDup);
         STAG_CHECK(hasDiagCode(dDup, "E2165"));
     }
@@ -2770,9 +2990,10 @@ test "same":
     {
         DiagnosticEngine dModW;
         (void)analyzeString(R"STAG(
-func f() -> i64:
+func f() -> i64 {
     var x = 1
     x
+}
 )STAG", dModW);
         STAG_CHECK(!dModW.hasErrors());
         bool sawColonEqHelp = false;
@@ -2791,7 +3012,6 @@ STAG_TEST(sema_phase14_szsm_escape_separation_and_zone_safety) {
     auto compileMem = [&](const std::string &src, DiagnosticEngine &diags,
                           std::string *memOut = nullptr) -> bool {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -2805,9 +3025,10 @@ STAG_TEST(sema_phase14_szsm_escape_separation_and_zone_safety) {
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-func bad() -> *i64:
+func bad() -> *i64 {
     x := 42
     return &x
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4001"));
     }
@@ -2817,10 +3038,12 @@ func bad() -> *i64:
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
 func pick(c: bool, a: *i64, b: *i64) -> *i64 = if c then a else b
-func bad() -> *i64:
+
+func bad() -> *i64 {
     x := 1
     y := 2
     return pick(true, &x, &y)
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4001"));
     }
@@ -2829,35 +3052,44 @@ func bad() -> *i64:
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-func bad() -> i64:
-    p := zone z:
+func bad() -> i64 {
+    p := zone z {
         z.new(42)
+    }
     *p
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4001"));
     }
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-func bad() -> i64:
+func bad() -> i64 {
     var out: *i64 = null as *i64
-    zone z:
+    zone z {
         p := z.new(42)
         out = p
+    }
     *out
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4001"));
     }
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-record WrapPtr:
+record WrapPtr {
     p: *i64
-func bad():
-    zone outer:
-        zone inner:
+}
+
+func bad() {
+    zone outer {
+        zone inner {
             q := inner.new(9)
             _w := outer.new(WrapPtr { p: q })
+        }
+    }
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4001"));
     }
@@ -2866,34 +3098,41 @@ func bad():
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-func touch(a: *mut i64, b: *mut i64):
+func touch(a: *mut i64, b: *mut i64) {
     *a += *b
-func bad():
+}
+
+func bad() {
     var x = 1
     touch(&mut x, &mut x)
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4004"));
     }
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-func overlap(a: []mut i64, b: []mut i64):
+func overlap(a: []mut i64, b: []mut i64) {
     a[0] = b[0]
-func bad():
+}
+
+func bad() {
     var arr: [8]i64 = [0; 8]
     mid := 4
     overlap(arr[0..mid], arr[mid - 1..8])
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4004"));
     }
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-func bad() -> i64:
+func bad() -> i64 {
     var x = 10
     r := &mut x
     x = 20
     *r
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4004"));
     }
@@ -2902,23 +3141,31 @@ func bad() -> i64:
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-record Res:
+record Res {
     id: i64
-attach Res : Drop:
-    func drop(mut self):
-        pass
-func bad():
-    zone z:
+}
+
+attach Res : Drop {
+    func drop(mut self) {
+    }
+}
+
+func bad() {
+    zone z {
         _s := z.alloc[Res](4)
+    }
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4005"));
     }
     {
         DiagnosticEngine d;
         STAG_CHECK(!compileMem(R"STAG(
-func bad():
-    zone z:
+func bad() {
+    zone z {
         _h := z
+    }
+}
 )STAG", d));
         STAG_CHECK(hasDiagCode(d, "E4006"));
     }
@@ -2928,32 +3175,41 @@ func bad():
         DiagnosticEngine d;
         std::string report;
         const bool ok = compileMem(R"STAG(
-record Pair:
+record Pair {
     a: i64
     b: i64
+}
 
 func pure_sq(x: i64) -> i64 = x * x
 
-func add_disjoint(dst: *mut i64, x: *i64, y: *i64):
+func add_disjoint(dst: *mut i64, x: *i64, y: *i64) {
     *dst = *x + *y
+}
 
-func split_work(left: []mut i64, right: []mut i64):
-    for i in 0..left.len:
+func split_work(left: []mut i64, right: []mut i64) {
+    for i in 0..left.len {
         left[i] = left[i] + 1
-    for j in 0..right.len:
+    }
+    for j in 0..right.len {
         right[j] = right[j] + 2
+    }
+}
 
-func sum_all(s: []i64) -> i64:
+func sum_all(s: []i64) -> i64 {
     var total: i64 = 0
-    for i in 0..s.len:
+    for i in 0..s.len {
         total += s[i]
+    }
     total
+}
 
-func prefix(s: []mut i64):
-    for i in 1..s.len:
+func prefix(s: []mut i64) {
+    for i in 1..s.len {
         s[i] = s[i] + s[i - 1]
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var p = Pair { a: 3, b: 4 }
     var out: i64 = 0
     add_disjoint(&mut out, &p.a, &p.b)
@@ -2968,6 +3224,7 @@ func main() -> i32:
     t := sum_all(arr[..])
     prefix(arr[..])
     (pure_sq(out) + t) as i32
+}
 )STAG", d, &report);
         STAG_CHECK(ok);
         STAG_CHECK(report.find("effect: Pure [nothrow/no-trap]") != std::string::npos);
@@ -2980,39 +3237,50 @@ func main() -> i32:
 
 STAG_TEST(sema_phase15_parallel_proofs_strict_monoids_and_emit_par) {
     const std::string src = R"STAG(
-func map_work(dst: []mut i64, src: []i64):
-    for i in 0..dst.len:
+func map_work(dst: []mut i64, src: []i64) {
+    for i in 0..dst.len {
         dst[i] = src[i] * 2 + 1
+    }
+}
 
-func int_monoids(s: []i64) -> i64:
+func int_monoids(s: []i64) -> i64 {
     var sum: i64 = 0
     var xacc: i64 = 0
     var oacc: i64 = 0
-    for i in 0..s.len:
+    for i in 0..s.len {
         sum += s[i]
         xacc ^= s[i]
         oacc |= s[i]
+    }
     sum + xacc + oacc
+}
 
-func float_sum(s: []f64) -> f64:
+func float_sum(s: []f64) -> f64 {
     var total: f64 = 0.0
-    for i in 0..s.len:
+    for i in 0..s.len {
         total += s[i]
+    }
     total
+}
 
-func tiny_const(dst: []mut i64):
-    for i in 0..8:
+func tiny_const(dst: []mut i64) {
+    for i in 0..8 {
         dst[i] = i
+    }
+}
 
-func outer_zone_race(n: i64) -> i64:
-    zone shared:
+func outer_zone_race(n: i64) -> i64 {
+    zone shared {
         var s: i64 = 0
-        for i in 0..n:
+        for i in 0..n {
             p := shared.new(i)
             s += *p
+        }
         s
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a: [8]i64 = [1, 2, 3, 4, 5, 6, 7, 8]
     var b: [8]i64 = [0; 8]
     var f: [4]f64 = [1.0, 2.0, 3.0, 4.0]
@@ -3022,12 +3290,12 @@ func main() -> i32:
     _fs := float_sum(f[..])
     _zr := outer_zone_race(4)
     r as i32
+}
 )STAG";
 
     auto emitParReport = [&](hir::ParMode mode) -> std::string {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Par;
         opts.parMode = mode;
         opts.enableEmbeddedKit = false;
@@ -3074,106 +3342,143 @@ func main() -> i32:
 
 STAG_TEST(sema_phase16_complex_parallel_patterns_and_soundness_traps) {
     const std::string src = R"STAG(
-record Particle:
+record Particle {
     x: i64
     y: i64
     vx: i64
+}
 
-func step_one(p: *mut Particle, dt: i64):
+func step_one(p: *mut Particle, dt: i64) {
     p.x += p.vx * dt
     p.y += dt
+}
 
-func aos_and_helper(var ps: []mut Particle):
-    for i in 0..ps.len:
+func aos_and_helper(var ps: []mut Particle) {
+    for i in 0..ps.len {
         ps[i].x += ps[i].vx
-    for p in &mut ps:
+    }
+    for p in &mut ps {
         p.y += 1
-    for i in 0..ps.len:
+    }
+    for i in 0..ps.len {
         step_one(&mut ps[i], 2)
+    }
+}
 
-func row_major_2d(grid: []mut i64, rows: i64, cols: i64):
-    for i in 0..rows:
-        for j in 0..cols:
+func row_major_2d(grid: []mut i64, rows: i64, cols: i64) {
+    for i in 0..rows {
+        for j in 0..cols {
             grid[i * cols + j] = i * 100 + j
+        }
+    }
+}
 
-func interleaved_stride(buf: []mut i64, n: i64):
-    for i in 0..n:
+func interleaved_stride(buf: []mut i64, n: i64) {
+    for i in 0..n {
         buf[2 * i] = i
         buf[2 * i + 1] = i * 3
+    }
+}
 
-func non_unit_stride(dst: []mut i64, src: []i64):
+func non_unit_stride(dst: []mut i64, src: []i64) {
     var i: i64 = 0
-    while i < dst.len:
+    while i < dst.len {
         dst[i] = src[i] + 1
         i += 2
+    }
+}
 
-func irregular_primes(n: i64) -> i64:
+func irregular_primes(n: i64) -> i64 {
     var count: i64 = 0
-    for i in 2..n:
+    for i in 2..n {
         var is_p = true
         var d: i64 = 2
-        while d * d <= i:
-            if i % d == 0:
+        while d * d <= i {
+            if i % d == 0 {
                 is_p = false
                 break
+            }
             d += 1
-        if is_p:
+        }
+        if is_p {
             count += 1
+        }
+    }
     count
+}
 
-func minmax_reduce(s: []i64) -> i64:
+func minmax_reduce(s: []i64) -> i64 {
     var lo: i64 = 999999
     var hi: i64 = -999999
-    for i in 0..s.len:
+    for i in 0..s.len {
         v := s[i]
-        if v < lo:
+        if v < lo {
             lo = v
+        }
         hi = if v > hi then v else hi
+    }
     hi - lo
+}
 
-func outer_tiny_inner_heavy(dst: []mut i64, src: []i64):
-    for _r in 0..3:
-        for i in 0..dst.len:
+func outer_tiny_inner_heavy(dst: []mut i64, src: []i64) {
+    for _r in 0..3 {
+        for i in 0..dst.len {
             dst[i] = src[i] * 2 + 1
+        }
+    }
+}
 
 // === ADVERSARIAL SOUNDNESS TRAPS (ALL MUST REMAIN SEQUENTIAL!) ===
-func trap_outer_struct_field(n: i64) -> i64:
+func trap_outer_struct_field(n: i64) -> i64 {
     var p = Particle { x: 0, y: 0, vx: 1 }
-    for i in 0..n:
+    for i in 0..n {
         p.x = i
+    }
     p.x
+}
 
-func trap_local_slice_alias() -> i64:
+func trap_local_slice_alias() -> i64 {
     var arr: [32]i64 = [1; 32]
     p := &mut arr[0]
     s1: []mut i64 := slice_from_raw(p, 32)
     s2: []i64 := slice_from_raw(p, 32)
-    for i in 1..32:
+    for i in 1..32 {
         s1[i] = s2[i - 1] + 1
+    }
     arr[31]
+}
 
-func trap_stride_cross_dep(buf: []mut i64, n: i64):
-    for i in 0..n:
+func trap_stride_cross_dep(buf: []mut i64, n: i64) {
+    for i in 0..n {
         buf[2 * i] = buf[2 * i + 2] + 1
+    }
+}
 
-func trap_float_min(s: []f64) -> f64:
+func trap_float_min(s: []f64) -> f64 {
     var lo: f64 = 1000.0
-    for i in 0..s.len:
+    for i in 0..s.len {
         v := s[i]
-        if v < lo:
+        if v < lo {
             lo = v
+        }
+    }
     lo
+}
 
-func trap_labeled_outer_break(n: i64) -> i64:
+func trap_labeled_outer_break(n: i64) -> i64 {
     var acc: i64 = 0
-    @outer: for i in 0..n:
-        for j in 0..10:
-            if i + j == 50:
+    @outer: for i in 0..n {
+        for j in 0..10 {
+            if i + j == 50 {
                 break @outer
+            }
+        }
         acc += i
+    }
     acc
+}
 
-func main() -> i32:
+func main() -> i32 {
     var ps: [4]Particle = [Particle { x: 0, y: 0, vx: 1 }; 4]
     var g: [16]i64 = [0; 16]
     var b: [16]i64 = [0; 16]
@@ -3191,11 +3496,11 @@ func main() -> i32:
     _t4 := trap_float_min(fs[..])
     _t5 := trap_labeled_outer_break(100)
     0i32
+}
 )STAG";
 
     Driver drv;
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.parMode = hir::ParMode::Auto;
     opts.enableEmbeddedKit = false;
@@ -3267,54 +3572,65 @@ STAG_TEST(sema_phase17_tuples_named_args_widening_deref_zone_and_format_policy) 
     //    `case Opt.Some(*v):` on `*Opt`, and borrowed `in z: zone` parameter with caller provenance.
     {
         const std::string okSrc = R"STAG(
-record Wrapped:
+record Wrapped {
     v: i64
+}
 
-attach Wrapped : Drop:
-    func drop(mut self):
-        pass
+attach Wrapped : Drop {
+    func drop(mut self) {
+    }
+}
 
-record Plotter:
+record Plotter {
     base: i64
 
-    pub func draw(in self, x: i64, y: i64 = 10, scale: i64 = 2) -> (i64, i64):
+    pub func draw(in self, x: i64, y: i64 = 10, scale: i64 = 2) -> (i64, i64) {
         (self.base + x * scale, y * scale)
+    }
+}
 
-choice Opt[T]:
+choice Opt[T] {
     None
     Some(T)
+}
 
 func scale_pair[T](x: T, y: T, factor: i64 = 3) -> (T, T, i64) = (x, y, factor)
 
 func make_drop_pair() -> (Wrapped, Wrapped) = (Wrapped { v: 1 }, Wrapped { v: 2 })
 
-func widen_math(a: i8, b: u8, c: i32, f: f32) -> (i64, f64):
+func widen_math(a: i8, b: u8, c: i32, f: f32) -> (i64, f64) {
     s: i64 := c + a + b
     d: f64 := f + 1.5f64
     (s, d)
+}
 
-func build_in_zone(in z: zone, n: i64) -> []mut i64:
+func build_in_zone(z: zone, n: i64) -> []mut i64 {
     buf := z.alloc[i64](n)
-    for i in 0..n:
+    for i in 0..n {
         buf[i] = i * 2
+    }
     buf
+}
 
-func main() -> i32:
+func main() -> i32 {
     pl := Plotter { base: 5 }
     (px, py) := pl.draw(scale=3, x=4)
     (a, (b, _)) := (10i64, (20i64, 30i64))
     (g1, g2, gf) := scale_pair(y=2i64, x=1i64)
     (d1, _) := make_drop_pair()
     (ws, wf) := widen_math(1i8, 2u8, 3i32, 0.5f32)
-    opt := Opt.Some(px + py + a + b + g1 + g2 + gf + d1.v + ws + (wf as i64))
+    opt := Opt.Some(px + py + a + b + g1 + g2 + gf + d1.v + ws + wf as i64)
     pOpt := &opt
-    out := match pOpt:
+    out := match pOpt {
         case Opt.Some(*val): val
         case Opt.None: 0
-    zSum := zone scratch:
+    }
+    zSum := zone scratch {
         xs := build_in_zone(scratch, 4)
         xs[3]
+    }
     (out + zSum) as i32
+}
 )STAG";
         DiagnosticEngine d;
         auto hirProg = analyzeString(okSrc, d);
@@ -3360,20 +3676,28 @@ func main() -> i32:
     // 4. `case Opt.Some(*v):` MUST reject Drop payloads with E2133
     {
         const std::string src = R"STAG(
-record Res:
+record Res {
     id: i64
-attach Res : Drop:
-    func drop(mut self):
-        pass
-choice Opt[T]:
+}
+
+attach Res : Drop {
+    func drop(mut self) {
+    }
+}
+
+choice Opt[T] {
     None
     Some(T)
-func main() -> i32:
+}
+
+func main() -> i32 {
     o := Opt.Some(Res { id: 1 })
     p := &o
-    match p:
+    match p {
         case Opt.Some(*r): r.id as i32
         case Opt.None: 0i32
+    }
+}
 )STAG";
         DiagnosticEngine d;
         (void)analyzeString(src, d);
@@ -3390,15 +3714,17 @@ func main() -> i32:
     //    MUST STILL trigger E4001! And returning `zone` directly MUST trigger E4006!
     {
         const std::string escSrc = R"STAG(
-func build_in_zone(in z: zone, n: i64) -> []mut i64 = z.alloc[i64](n)
-func main() -> i32:
-    escaped := zone scratch:
+func build_in_zone(z: zone, n: i64) -> []mut i64 = z.alloc[i64](n)
+
+func main() -> i32 {
+    escaped := zone scratch {
         build_in_zone(scratch, 4)
+    }
     escaped[0] as i32
+}
 )STAG";
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -3426,7 +3752,7 @@ func main() -> i32:
 
     // 6. `f"..."` under `--no-kit` emits diagnostic E2161
     {
-        const std::string fstrSrc = "func main() -> i32:\n    x := 1\n    _s := f\"{x}\"\n    0i32\n";
+        const std::string fstrSrc = "func main() -> i32 {\n    x := 1\n    _s := f\"{x}\"\n    0i32\n}\n";
         DiagnosticEngine d;
         (void)analyzeString(fstrSrc, d);
         STAG_CHECK(d.hasErrors());
@@ -3436,275 +3762,266 @@ func main() -> i32:
         }
         STAG_CHECK(hasE2161);
     }
-
-    // 7. `format.json` parser & cleanliness policy engine (E5002..E5012)
-    {
-        // Legacy block_style values ("indent", "end") are rejected in format.json as of v0.2.0.
-        {
-            FormatConfig badCfg;
-            std::string badErr;
-            STAG_CHECK(!parseFormatConfigJson(R"({"block_style": "indent"})", badCfg, badErr));
-            STAG_CHECK(!badErr.empty());
-            badErr.clear();
-            STAG_CHECK(!parseFormatConfigJson(R"({"block_style": "end"})", badCfg, badErr));
-            STAG_CHECK(!badErr.empty());
-        }
-
-        const std::string cfgJson = R"JSON({
-            "semicolons": "forbidden",
-            "max_line_length": 40,
-            "max_fn_statements": 2,
-            "max_fn_params": 2,
-            "max_nesting_depth": 1,
-            "max_file_lines": 5,
-            "require_return_type": true,
-            "no_trailing_whitespace": true,
-            "naming_functions": "snake_case",
-            "naming_types": "PascalCase",
-            "naming_constants": "UPPER_SNAKE",
-            "disallow_unchecked": true,
-            "enforce": true
-        })JSON";
-        FormatConfig cfg;
-        std::string err;
-        STAG_REQUIRE(parseFormatConfigJson(cfgJson, cfg, err));
-
-        const std::string violatingSrc =
-            "const bad_const: i64 = 1\n"
-            "record bad_type {\n"
-            "\tx: i64\n"
-            "}\n"
-            "func BadFn(a: i64, b: i64, c: i64) {   \n"
-            "    x := a + b + c + 12345678901234567890;\n"
-            "    if x > 0 {\n"
-            "        if x > 1 {\n"
-            "            pass\n"
-            "        }\n"
-            "    }\n"
-            "    y := x;\n"
-            "    _ := y;\n"
-            "}\n";
-        SourceManager sm;
-        const FileId fid = sm.addBuffer("style_check.stag", violatingSrc);
-        DiagnosticEngine d;
-        Lexer lex(fid, sm.getFile(fid)->content, d);
-        auto toks = lex.tokenize();
-        Parser parser(toks, d, 0, true);
-        auto prog = parser.parseProgram();
-        STAG_CHECK(!d.hasErrors());
-        validateProgramStyle(prog, sm.getFile(fid)->content, fid, cfg, false, d);
-        auto hasCode = [&](const char *c) {
-            for (const auto &diag : d.diagnostics()) {
-                if (diag.code == c) return true;
-            }
-            return false;
-        };
-        STAG_CHECK(!hasCode("E5001")); // format.json no longer enforces block style
-        STAG_CHECK(hasCode("E5002")); // semicolons when forbidden
-        STAG_CHECK(hasCode("E5003")); // line length > 40
-        STAG_CHECK(hasCode("E5004")); // trailing whitespace
-        STAG_CHECK(hasCode("E5006")); // max_fn_statements
-        STAG_CHECK(hasCode("E5007")); // max_fn_params
-        STAG_CHECK(hasCode("E5008")); // max_nesting_depth
-        STAG_CHECK(hasCode("E5009")); // max_file_lines
-        STAG_CHECK(hasCode("E5010")); // require_return_type
-        STAG_CHECK(hasCode("E5011")); // naming_functions / naming_types / naming_constants
-        STAG_CHECK(hasCode("E5012")); // disallow_unchecked
-    }
 }
 
 STAG_TEST(sema_phase18_smart_parallelizer_proofs_and_adversarial_traps) {
     const std::string src = R"STAG(
-record Particle:
+record Particle {
     vx: i64
     mass: i64
+}
 
-union Bits:
+union Bits {
     a: i64
     b: i64
+}
 
-func process_row(row: []mut i64, scale: i64):
-    for j in 0..row.len:
+func process_row(row: []mut i64, scale: i64) {
+    for j in 0..row.len {
         row[j] = row[j] * scale + j
+    }
+}
 
 // --- 13 POSITIVE PROOFS (ALL MUST PARALLELIZE UNDER --par=force!) ---
-
-func p1_local_affine_temps(grid: []mut i64, rows: i64, cols: i64):
-    for i in 0..rows:
+func p1_local_affine_temps(grid: []mut i64, rows: i64, cols: i64) {
+    for i in 0..rows {
         row_base := i * cols
-        for j in 0..cols:
+        for j in 0..cols {
             idx := row_base + j
             grid[idx] = i * 100 + j
+        }
+    }
+}
 
-func p2_tensor_3d(vol: []mut i64, depth: i64, rows: i64, cols: i64):
-    for i in 0..depth:
+func p2_tensor_3d(vol: []mut i64, depth: i64, rows: i64, cols: i64) {
+    for i in 0..depth {
         plane := i * rows * cols
-        for j in 0..rows:
+        for j in 0..rows {
             row := plane + j * cols
-            for k in 0..cols:
+            for k in 0..cols {
                 vol[row + k] = i + j + k
+            }
+        }
+    }
+}
 
-func p3_rgba_2d(rgba: []mut i64, rows: i64, cols: i64):
-    for i in 0..rows:
-        for j in 0..cols:
+func p3_rgba_2d(rgba: []mut i64, rows: i64, cols: i64) {
+    for i in 0..rows {
+        for j in 0..cols {
             base := (i * cols + j) * 4
             rgba[base] = i
             rgba[base + 1] = j
             rgba[base + 2] = i + j
             rgba[base + 3] = 255
+        }
+    }
+}
 
-func p4_disjoint_subslice_helper(grid: []mut i64, rows: i64, cols: i64):
-    for i in 0..rows:
-        process_row(grid[i * cols .. (i + 1) * cols], 3)
+func p4_disjoint_subslice_helper(grid: []mut i64, rows: i64, cols: i64) {
+    for i in 0..rows {
+        process_row(grid[i * cols..(i + 1) * cols], 3)
+    }
+}
 
-func p5_disjoint_subslice_local(grid: []mut i64, rows: i64, cols: i64):
-    for i in 0..rows:
-        row := grid[i * cols .. (i + 1) * cols]
-        for j in 0..row.len:
+func p5_disjoint_subslice_local(grid: []mut i64, rows: i64, cols: i64) {
+    for i in 0..rows {
+        row := grid[i * cols..(i + 1) * cols]
+        for j in 0..row.len {
             row[j] += i
+        }
+    }
+}
 
-func p6_reverse_index(dst: []mut i64, src: []i64):
+func p6_reverse_index(dst: []mut i64, src: []i64) {
     n := dst.len
-    for i in 0..n:
+    for i in 0..n {
         dst[n - 1 - i] = src[i]
+    }
+}
 
-func p7_countdown_and_swapped(dst: []mut i64, n: i64) -> i64:
+func p7_countdown_and_swapped(dst: []mut i64, n: i64) -> i64 {
     var acc: i64 = 0
     var i: i64 = n - 1
-    while i >= 0:
+    while i >= 0 {
         dst[i] = i * 2
         acc = acc + i
         i -= 1
+    }
     acc
+}
 
-func p8_typed_i32_counter(dst: []mut i64, n: i32) -> i64:
+func p8_typed_i32_counter(dst: []mut i64, n: i32) -> i64 {
     var sum: i64 = 0
     var i: i32 = 0i32
-    while n > i:
+    while n > i {
         dst[i as i64] = i as i64
         sum -= i as i64
         i += 1i32
+    }
     sum
+}
 
-func p9_aos_field_disjoint(ps: []mut Particle):
+func p9_aos_field_disjoint(ps: []mut Particle) {
     n := ps.len
-    for i in 0..n:
+    for i in 0..n {
         ps[i].vx += ps[(i + 1) % n].mass
+    }
+}
 
-func p10_gcd_odd_even_and_stride2(a: []mut i64, n: i64):
-    for i in 0..n:
+func p10_gcd_odd_even_and_stride2(a: []mut i64, n: i64) {
+    for i in 0..n {
         a[2 * i] = a[2 * i + 3] + 1
+    }
+}
 
-func p11_preloop_split_slices(buf: []mut i64, mid: i64):
+func p11_preloop_split_slices(buf: []mut i64, mid: i64) {
     left := buf[0..mid]
     right := buf[mid..buf.len]
-    for i in 0..mid:
+    for i in 0..mid {
         left[i] = right[mid - 1 - i]
+    }
+}
 
-func p12_bool_and_sub_reductions(xs: []i64) -> i64:
+func p12_bool_and_sub_reductions(xs: []i64) -> i64 {
     var found: bool = false
     var all_pos: bool = true
     var any_big: bool = false
     var net: i64 = 1000
-    for i in 0..xs.len:
+    for i in 0..xs.len {
         v := xs[i]
-        if v == 42:
+        if v == 42 {
             found = true
-        if v <= 0:
+        }
+        if v <= 0 {
             all_pos = false
-        any_big = (v > 100) || any_big
+        }
+        any_big = v > 100 || any_big
         net = net - v
+    }
     (if found then 1 else 0) + (if all_pos then 2 else 0) + (if any_big then 4 else 0) + net
+}
 
-func p13_collapse_2d_rect(grid: []mut i64) -> i64:
+func p13_collapse_2d_rect(grid: []mut i64) -> i64 {
     var acc: i64 = 0
-    for i in 0..4:
-        for j in 0..500:
+    for i in 0..4 {
+        for j in 0..500 {
             grid[i * 500 + j] = i + j
             acc += i + j
+        }
+    }
     acc
+}
 
-func p14_csr_sparse_guided(row_ptr: []i64, vals: []i64, out: []mut i64):
-    for i in 0..out.len:
+func p14_csr_sparse_guided(row_ptr: []i64, vals: []i64, out: []mut i64) {
+    for i in 0..out.len {
         var s: i64 = 0
-        for k in row_ptr[i]..row_ptr[i + 1]:
+        for k in row_ptr[i]..row_ptr[i + 1] {
             s += vals[k]
+        }
         out[i] = s
+    }
+}
 
 // --- 12 ADVERSARIAL SOUNDNESS TRAPS (ALL MUST STAY SEQUENTIAL!) ---
-
-func trap1_inplace_transpose(a: *mut [16][16]i64):
-    for i in 0..16:
-        for j in 0..16:
+func trap1_inplace_transpose(a: *mut [16][16]i64) {
+    for i in 0..16 {
+        for j in 0..16 {
             a[j][i] = a[i][j]
+        }
+    }
+}
 
-func trap2_inner_slice_alias(xs: []mut i64):
-    for i in 0..xs.len:
+func trap2_inner_slice_alias(xs: []mut i64) {
+    for i in 0..xs.len {
         s := xs[..]
         s[0] = i
+    }
+}
 
-func trap3_inplace_reverse(a: []mut i64):
+func trap3_inplace_reverse(a: []mut i64) {
     n := a.len
-    for i in 0..n:
+    for i in 0..n {
         a[n - 1 - i] = a[i]
+    }
+}
 
-func trap4_union_field_alias(us: []mut Bits):
+func trap4_union_field_alias(us: []mut Bits) {
     n := us.len
-    for i in 0..n:
+    for i in 0..n {
         us[i].a = us[(i + 1) % n].b
+    }
+}
 
-func trap5_overlapping_subslice(grid: []mut i64, rows: i64, cols: i64):
-    for i in 0..rows:
-        process_row(grid[i * cols .. i * cols + cols + 1], 2)
+func trap5_overlapping_subslice(grid: []mut i64, rows: i64, cols: i64) {
+    for i in 0..rows {
+        process_row(grid[i * cols..i * cols + cols + 1], 2)
+    }
+}
 
-func trap6_overlapping_split_slices(buf: []mut i64, mid: i64):
+func trap6_overlapping_split_slices(buf: []mut i64, mid: i64) {
     left := buf[0..mid + 1]
     right := buf[mid..buf.len]
-    for i in 0..mid:
+    for i in 0..mid {
         left[i] = right[mid - 1 - i]
+    }
+}
 
-func trap7_unsigned_sub_reduction(xs: []u64) -> u64:
+func trap7_unsigned_sub_reduction(xs: []u64) -> u64 {
     var acc: u64 = 10000u64
-    for i in 0..xs.len:
+    for i in 0..xs.len {
         acc -= xs[i]
+    }
     acc
+}
 
-func trap8_conflicting_sticky_bool(xs: []i64) -> bool:
+func trap8_conflicting_sticky_bool(xs: []i64) -> bool {
     var f: bool = false
-    for i in 0..xs.len:
-        if xs[i] == 1:
+    for i in 0..xs.len {
+        if xs[i] == 1 {
             f = true
-        if xs[i] == 2:
+        }
+        if xs[i] == 2 {
             f = false
+        }
+    }
     f
+}
 
-func trap9_self_doubling_and_noncomm_sub(xs: []i64) -> i64:
+func trap9_self_doubling_and_noncomm_sub(xs: []i64) -> i64 {
     var a: i64 = 1
-    for i in 0..xs.len:
+    for i in 0..xs.len {
         a = xs[i] - a
+    }
     a
+}
 
-func trap10_short_circuit_trap_rhs(xs: []i64) -> bool:
+func trap10_short_circuit_trap_rhs(xs: []i64) -> bool {
     var ok: bool = true
-    for i in 0..xs.len:
-        ok = ok && (100 / xs[i] > 0)
+    for i in 0..xs.len {
+        ok = ok && 100 / xs[i] > 0
+    }
     ok
+}
 
-func trap11_gcd_divisible_collide(a: []mut i64, n: i64):
-    for i in 0..n:
+func trap11_gcd_divisible_collide(a: []mut i64, n: i64) {
+    for i in 0..n {
         a[2 * i] = a[4 * i] + 1
+    }
+}
 
-func trap12_2d_inner_dep_no_collapse(grid: []mut i64):
-    for i in 0..4:
-        for j in 1..500:
+func trap12_2d_inner_dep_no_collapse(grid: []mut i64) {
+    for i in 0..4 {
+        for j in 1..500 {
             grid[i * 500 + j] = grid[i * 500 + j - 1] + 1
+        }
+    }
+}
 
 func main() -> i32 = 0i32
 )STAG";
 
     Driver drv;
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.enableEmbeddedKit = false;
     opts.parMode = hir::ParMode::Force;
@@ -3860,7 +4177,6 @@ func main() -> i32 {
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hints;
         opts.enableEmbeddedKit = false;
         opts.parMode = hir::ParMode::Auto;
@@ -3909,7 +4225,6 @@ func main() -> i32 {
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hints;
         opts.enableEmbeddedKit = false;
         opts.warningsAsErrors = true;
@@ -3938,7 +4253,6 @@ func main() -> i32 = rec_only(3) as i32
 )STAG";
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.verifyOnly = true;
         opts.enableEmbeddedKit = false;
         opts.warningsAsErrors = true;
@@ -3963,7 +4277,6 @@ func main() -> i32 = 0i32
 )STAG";
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.verifyOnly = true;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -3982,97 +4295,126 @@ STAG_TEST(sema_advanced_parallelizer_v2_proofs_and_traps) {
     const std::string src = R"STAG(
 use kit.math
 
-record SimBuf:
+record SimBuf {
     cur: [64]i64
     next: [64]i64
+}
 
-func fill_scratch(s: []mut i64, v: i64):
-    for j in 0..s.len:
+func fill_scratch(s: []mut i64, v: i64) {
+    for j in 0..s.len {
         s[j] = v + j
+    }
+}
 
 // 1. Hardware kit.math.sqrt + fma inside parallel loop
-func par_sqrt_norm(dst: []mut f64, x: []f64, y: []f64):
-    for i in 0..dst.len:
+func par_sqrt_norm(dst: []mut f64, x: []f64, y: []f64) {
+    for i in 0..dst.len {
         dst[i] = math.sqrt(math.fma_f64(x[i], x[i], y[i] * y[i]))
+    }
+}
 
 // 2. Runtime alias-disjointness guard for two mutable slices (stencil!)
-func par_runtime_alias_jacobi(dst: []mut f64, src: []mut f64):
-    for i in 1..dst.len - 1:
+func par_runtime_alias_jacobi(dst: []mut f64, src: []mut f64) {
+    for i in 1..dst.len - 1 {
         dst[i] = 0.5 * (src[i - 1] + src[i + 1])
+    }
+}
 
 // 3. Inclusive range `for i in 0..=n:` parallel map-reduce!
-func par_inclusive_range(dst: []mut i64, hi: i64) -> i64:
+func par_inclusive_range(dst: []mut i64, hi: i64) -> i64 {
     var acc: i64 = 0
-    for i in 0..=hi:
+    for i in 0..=hi {
         v := i * 3 + 1
         dst[i] = v
         acc += v
+    }
     acc
+}
 
 // 4. Raw pointer arithmetic `ptr_offset(dst, i)` and `ptr_write` / `ptr_read`
-func par_raw_ptr_ops(dst: *mut i64, src: *i64, n: i64):
-    for i in 0..n:
+func par_raw_ptr_ops(dst: *mut i64, src: *i64, n: i64) {
+    for i in 0..n {
         v := ptr_read(ptr_offset(src, i))
         ptr_write(ptr_offset(dst, i), v * 2 + 1)
+    }
+}
 
 // 5. Shifted BlockStrided `(i - 1) * w + j` + interior `1..w - 1` inner bound!
-func par_shifted_stencil_2d(dst: []mut i64, src: []i64, h: i64, w: i64):
-    for i in 1..h - 1:
-        for j in 1..w - 1:
+func par_shifted_stencil_2d(dst: []mut i64, src: []i64, h: i64, w: i64) {
+    for i in 1..h - 1 {
+        for j in 1..w - 1 {
             dst[(i - 1) * w + j] = src[i * w + j - 1] + src[i * w + j + 1]
+        }
+    }
+}
 
 // 6. Power-of-2 bit-shift & BitOr striding + bitmask bounded offset
-func par_bitshift_rgba(img: []mut i64, n: i64):
-    for i in 0..n:
-        for c in 0..4:
-            img[(i << 2) | (c & 3)] = i + c
+func par_bitshift_rgba(img: []mut i64, n: i64) {
+    for i in 0..n {
+        for c in 0..4 {
+            img[i << 2 | c & 3] = i + c
+        }
+    }
+}
 
 // 7. Struct-embedded fixed-size array field disjointness (`sim.next` ⊥ `sim.cur`)
-func par_struct_array_fields(sim: *mut SimBuf):
-    for i in 1..63:
+func par_struct_array_fields(sim: *mut SimBuf) {
+    for i in 1..63 {
         sim.next[i] = sim.cur[i - 1] + sim.cur[i + 1]
+    }
+}
 
 // 8. Function-call `math.max_i64` / `math.min_i64` reduction!
-func par_call_minmax(xs: []i64) -> i64:
+func par_call_minmax(xs: []i64) -> i64 {
     var hi: i64 = -1000000
     var lo: i64 = 1000000
-    for i in 0..xs.len:
+    for i in 0..xs.len {
         v := xs[i]
         hi = math.max_i64(hi, v)
         lo = math.min_i64(lo, v)
+    }
     hi - lo
+}
 
 // 9. Loop-local stack array slice passed to helper (thread-private!)
-func par_local_stack_slice(dst: []mut i64):
-    for i in 0..dst.len:
+func par_local_stack_slice(dst: []mut i64) {
+    for i in 0..dst.len {
         var tmp: [8]i64 = [0; 8]
         fill_scratch(tmp[..], i)
         dst[i] = tmp[7]
+    }
+}
 
 // 10. `@parallel` overrides small const trip break-even; `@noparallel` forces sequential
-func par_hint_controls(dst: []mut i64):
-    @parallel
-    for i in 0..4:
+func par_hint_controls(dst: []mut i64) {
+    @parallel for i in 0..4 {
         dst[i] = i * 2
-    @noparallel
-    for j in 0..dst.len:
+    }
+    @noparallel for j in 0..dst.len {
         dst[j] = dst[j] + 1
+    }
+}
 
 // --- SOUNDNESS TRAPS (MUST STAY SEQUENTIAL!) ---
-func trap_same_struct_array_field(sim: *mut SimBuf):
-    for i in 1..63:
+func trap_same_struct_array_field(sim: *mut SimBuf) {
+    for i in 1..63 {
         sim.cur[i] = sim.cur[i - 1] + 1
+    }
+}
 
-func trap_raw_ptr_non_injective(dst: *mut i64, n: i64):
-    for i in 0..n:
+func trap_raw_ptr_non_injective(dst: *mut i64, n: i64) {
+    for i in 0..n {
         ptr_write(ptr_offset(dst, i / 2), i)
+    }
+}
 
-func call_dyn_jacobi(buf: []mut f64, lo: i64, hi: i64):
+func call_dyn_jacobi(buf: []mut f64, lo: i64, hi: i64) {
     s1 := buf[lo..buf.len]
     s2 := buf[0..hi]
     par_runtime_alias_jacobi(s1, s2)
+}
 
-func main() -> i32:
+func main() -> i32 {
     var fa: [8]f64 = [1.0; 8]
     var fb: [8]f64 = [2.0; 8]
     var fc: [8]f64 = [3.0; 8]
@@ -4093,11 +4435,11 @@ func main() -> i32:
     trap_same_struct_array_field(&mut sim)
     trap_raw_ptr_non_injective(&mut ia[0], 8)
     0i32
+}
 )STAG";
 
     Driver drv;
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.enableEmbeddedKit = true;
     opts.parMode = hir::ParMode::Auto;
@@ -4154,58 +4496,84 @@ func main() -> i32:
 STAG_TEST(sema_dp_wavefront_row_disjointness_guided_callee_and_soundness_traps) {
     const std::string src = R"STAG(
 // 1. Valid DP wavefront: outer i is sequential, inner j is mathematically proved parallel-safe!
-func dp_wavefront(dp: []mut i64, h: i64, w: i64):
-    for i in 1..h:
-        for j in 1..w - 1:
+func dp_wavefront(dp: []mut i64, h: i64, w: i64) {
+    for i in 1..h {
+        for j in 1..w - 1 {
             dp[i * w + j] = dp[(i - 1) * w + j - 1] + dp[(i - 1) * w + j] + dp[(i - 1) * w + j + 1]
+        }
+    }
+}
 
 // 2. Dynamic 2D stencil: outer i parallelizes WITHOUT 2D collapse (preserves inner SIMD)!
-func dyn_jacobi(dst: []mut f64, src: []f64, h: i64, w: i64):
-    for i in 1..h - 1:
-        for j in 1..w - 1:
+func dyn_jacobi(dst: []mut f64, src: []f64, h: i64, w: i64) {
+    for i in 1..h - 1 {
+        for j in 1..w - 1 {
             dst[i * w + j] = 0.25 * (src[(i - 1) * w + j] + src[(i + 1) * w + j])
+        }
+    }
+}
 
 // 3. Interprocedural hasLoop -> automatic sched=guided for calling loop!
-func is_prime(n: i64) -> bool:
-    if n < 2: return false
+func is_prime(n: i64) -> bool {
+    if n < 2 {
+        return false
+    }
     var d: i64 = 2
-    while d * d <= n:
-        if n % d == 0: return false
+    while d * d <= n {
+        if n % d == 0 {
+            return false
+        }
         d += 1
+    }
     true
+}
 
-func count_primes(limit: i64) -> i64:
+func count_primes(limit: i64) -> i64 {
     var c: i64 = 0
-    for n in 2..limit:
-        if is_prime(n):
+    for n in 2..limit {
+        if is_prime(n) {
             c += 1
+        }
+    }
     c
+}
 
 // 4. SOUNDNESS TRAP A: row-boundary overflow (`j = w - 1` -> `(i - 1) * w + w == i * w + 0`!)
-func trap_dp_row_overflow(dp: []mut i64, h: i64, w: i64):
-    for i in 1..h:
-        for j in 0..w:
+func trap_dp_row_overflow(dp: []mut i64, h: i64, w: i64) {
+    for i in 1..h {
+        for j in 0..w {
             dp[i * w + j] = dp[(i - 1) * w + j + 1]
+        }
+    }
+}
 
 // 5. SOUNDNESS TRAP B: row-boundary underflow (`j = 0` -> `(i - 1) * w - 1`!)
-func trap_dp_row_underflow(dp: []mut i64, h: i64, w: i64):
-    for i in 1..h:
-        for j in 0..w - 1:
+func trap_dp_row_underflow(dp: []mut i64, h: i64, w: i64) {
+    for i in 1..h {
+        for j in 0..w - 1 {
             dp[i * w + j] = dp[(i - 1) * w + j - 1]
+        }
+    }
+}
 
 // 6. SOUNDNESS TRAP C: same-row recurrence (`dp[i*w+j]` reads `dp[i*w+j-1]`)!
 //    Outer `i` is independent across rows, while inner `j` MUST stay sequential!
-func trap_dp_same_row(dp: []mut i64, h: i64, w: i64):
-    for i in 1..h:
-        for j in 1..w - 1:
+func trap_dp_same_row(dp: []mut i64, h: i64, w: i64) {
+    for i in 1..h {
+        for j in 1..w - 1 {
             dp[i * w + j] = dp[i * w + j - 1] + 1
+        }
+    }
+}
 
 // 7. SOUNDNESS TRAP D: single-row recurrence with invariant row offset -> MUST stay sequential!
-func trap_single_row_recurrence(dp: []mut i64, row: i64, w: i64):
-    for j in 1..w - 1:
+func trap_single_row_recurrence(dp: []mut i64, row: i64, w: i64) {
+    for j in 1..w - 1 {
         dp[row * w + j] = dp[row * w + j - 1] + 1
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var buf: [64]i64 = [0; 64]
     var fa: [64]f64 = [0.0; 64]
     var fb: [64]f64 = [1.0; 64]
@@ -4217,11 +4585,11 @@ func main() -> i32:
     trap_dp_same_row(buf[..], 8, 8)
     trap_single_row_recurrence(buf[..], 2, 8)
     0i32
+}
 )STAG";
 
     Driver drv;
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.enableEmbeddedKit = false;
     opts.parMode = hir::ParMode::Auto;
@@ -4274,18 +4642,21 @@ use kit.io (Console)
 use kit.outcome
 use kit.text (Text)
 
-record User:
+record User {
     name: Text
+}
 
-func make_msg_in_zone(n: i64) -> Text:
-    zone z:
+func make_msg_in_zone(n: i64) -> Text {
+    zone z {
         buf := z.alloc[i64](4)
         buf[0] = n * 2
         x := buf[0]
         Console.println(f"z={x}")
         return f"val={x}"
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     t := f"hello {42}"
     Console.println(t)
     Console.println(t)
@@ -4293,18 +4664,19 @@ func main() -> i32:
     Console.println(f"inline={1 + 2}")
     u := User { name: f"alice" }
     Console.println(u.name)
-    _eq := (t == "hello 42")
+    _eq := t == "hello 42"
     _m := make_msg_in_zone(21)
     r := outcome.Outcome[i64, i32].Ok(99)
-    _v := match r:
+    _v := match r {
         case kit.outcome.Outcome.Ok(v): v
         case kit.outcome.Outcome.Err(_e): -1
+    }
     0i32
+}
 )STAG";
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.enableEmbeddedKit = true;
         llvm::LLVMContext ctx;
@@ -4318,16 +4690,19 @@ func main() -> i32:
     // 2. Dangling return of f"..." coerced to `str` MUST still be rejected by SZSM (E4001)!
     const std::string badSrc = R"STAG(
 use kit.text (Text)
-func bad_str() -> str:
+
+func bad_str() -> str {
     return f"dangling {1}"
-func main() -> i32:
+}
+
+func main() -> i32 {
     _ := bad_str()
     0i32
+}
 )STAG";
     {
         Driver drv;
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.enableEmbeddedKit = true;
         llvm::LLVMContext ctx;
@@ -4345,60 +4720,78 @@ func main() -> i32:
 
 STAG_TEST(SemaAutoParUpgradesAndSoundnessTraps) {
     const std::string src = R"STAG(
-record Particle:
+record Particle {
     px: i64
     py: i64
     vx: i64
     vy: i64
+}
 
 func norm_sq(p: *Particle) -> i64 = p.vx * p.vx + p.vy * p.vy
 
-func bump_pos(pos: *mut i64, delta: i64):
+func bump_pos(pos: *mut i64, delta: i64) {
     *pos += delta
+}
 
-func bad_ptr_offset(p: *mut i64):
+func bad_ptr_offset(p: *mut i64) {
     q := ptr_offset(p, 1)
     *q = 999
+}
 
-func test_ro_helper(pts: []mut Particle):
-    for i in 0..pts.len:
+func test_ro_helper(pts: []mut Particle) {
+    for i in 0..pts.len {
         pts[i].px = norm_sq(&pts[i])
+    }
+}
 
-func test_mut_field_helper(pts: []mut Particle):
-    for i in 0..pts.len:
+func test_mut_field_helper(pts: []mut Particle) {
+    for i in 0..pts.len {
         bump_pos(&mut pts[i].px, pts[i].vx)
+    }
+}
 
-func test_for_mut_slice(var dst: []mut i64, bias: []i64):
-    for p in &mut dst:
+func test_for_mut_slice(var dst: []mut i64, bias: []i64) {
+    for p in &mut dst {
         *p = *p * 3 + bias[0]
+    }
+}
 
-func test_for_slice_sum(src: []i64) -> i64:
+func test_for_slice_sum(src: []i64) -> i64 {
     var acc: i64 = 0
-    for x in src:
+    for x in src {
         acc += x
+    }
     return acc
+}
 
-func test_widening_cast(dst: []mut i64, n: i32):
-    for i in 0i32..n:
-        dst[i as i64] = (i as i64) * 7
+func test_widening_cast(dst: []mut i64, n: i32) {
+    for i in 0i32..n {
+        dst[i as i64] = i as i64 * 7
+    }
+}
 
-func test_gather(dst: []mut i64, lut: []i64, idx: []i64):
-    for i in 0..dst.len:
+func test_gather(dst: []mut i64, lut: []i64, idx: []i64) {
+    for i in 0..dst.len {
         dst[i] = lut[idx[i]]
+    }
+}
 
-func trap_narrowing_cast(dst: []mut i64, n: i64):
-    for i in 0..n:
-        dst[(i as u8) as i64] = i
+func trap_narrowing_cast(dst: []mut i64, n: i64) {
+    for i in 0..n {
+        dst[i as u8 as i64] = i
+    }
+}
 
-func trap_ptr_offset_callee(dst: []mut i64):
-    for i in 0..dst.len - 1:
+func trap_ptr_offset_callee(dst: []mut i64) {
+    for i in 0..dst.len - 1 {
         bad_ptr_offset(&mut dst[i])
+    }
+}
 
 func main() -> i32 = 0i32
 )STAG";
     Driver drv;
     CompileOptions opts;
-    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.enableEmbeddedKit = false;
     opts.parMode = hir::ParMode::Force;

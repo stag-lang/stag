@@ -14,7 +14,6 @@
 // limitations under the License.
 
 #include "stag/Driver.hpp"
-#include "stag/FormatConfig.hpp"
 #include "stag/Formatter.hpp"
 
 #include <fstream>
@@ -27,14 +26,14 @@
 namespace {
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.2.0"
+#define STAG_VERSION_STRING "0.2.1"
 #endif
 
 constexpr const char *kVersionString = "stagc " STAG_VERSION_STRING;
 
 void printUsage(std::ostream &os) {
     os << "Usage: stagc [options] <input.stag> [extra.o|extra.a|extra.lib ...]\n"
-       << "       stagc --fmt-experimental [-i|--in-place] [--check] [-o <out>] <file.stag> [...]\n"
+       << "       stagc --fmt-experimental [--migrate-legacy] [-i|--in-place] [--check] [-o <out>] <file.stag> [...]\n"
        << "\n"
        << "Options:\n"
        << "  -o <path>            Write output to <path> ('-' for stdout on text formats)\n"
@@ -57,32 +56,32 @@ void printUsage(std::ostream &os) {
        << "  --no-cache           Disable incremental object cache\n"
        << "  --cache-dir <dir>    Override incremental build cache directory (default: <out-dir>/.stag-cache)\n"
        << "  --time-passes        Print per-phase compilation timings to stderr\n"
-       << "  --cpu=<name|native>  Target CPU for SIMD/vectorization (alias: -mcpu=<name|native>)\n"
-       << "  --features=<list>    Extra LLVM target CPU features, e.g. +avx2,+fma (alias: --mattr)\n"
+       << "  --cpu=<name|native>  Target CPU for SIMD/vectorization\n"
+       << "  --features=<list>    Extra LLVM target CPU features, e.g. +avx2,+fma\n"
        << "  --par[=<mode>]       Auto-parallelize proved loops: off (default), auto, force, autotune\n"
        << "  --threads=<N|auto>   Worker thread count for --par (alias: -j <N|auto>)\n"
-       << "  --Werror             Treat all compiler warnings as errors (alias: --warnings-as-errors)\n"
+       << "  --Werror             Treat all compiler warnings as errors\n"
        << "  -g                   Emit DWARF/CodeView debug information\n"
        << "  --unchecked          Disable runtime bounds, division, and overflow trap checks\n"
        << "  --verify-memory=<m>  Memory verifier engine: szsm (default) or z3 (formal SMT proof; supports --unsafe)\n"
-       << "  --z3-verify          Shorthand for --verify-memory=z3\n"
        << "  --z3-path=<path>     Explicit path to Z3 executable (default: auto-detect via STAG_Z3_PATH / PATH)\n"
        << "  --z3-timeout=<ms>    Per-obligation Z3 timeout in milliseconds (default: 2000; 15000 in --z3-deep)\n"
        << "  --z3-strict-overflow With --verify-memory=z3, prove all signed arithmetic overflow-free\n"
        << "  --z3-prove-termination\n"
        << "                       With --verify-memory=z3, require formal loop termination proofs\n"
        << "  --z3-deep            With --verify-memory=z3, enable deep verification (higher solver budget,\n"
-       << "                       2-step k-induction, deeper case-splitting, multi-tactic portfolio)\n"
+       << "                       2-step k-induction, deeper case-splitting, multi-tactic portfolio,\n"
+       << "                       strict E4018 on solver unknown)\n"
+       << "  --z3-only=<pat>      With --verify-memory=z3, verify only functions matching <pat>\n"
+       << "                       (comma-separated or repeatable; non-matching functions use SZSM)\n"
+       << "  --z3-strict-unknown  With --verify-memory=z3, treat solver timeout/unknown as E4018\n"
+       << "                       instead of auto-falling back to SZSM in standard mode\n"
        << "  --z3-fallback-szsm   With --verify-memory=z3, fall back per-function to SZSM static analysis\n"
        << "                       ONLY for functions containing unverifiable low-level constructs\n"
        << "                       (asm, jump_addr, bit_cast-to-ptr, simd_gather/scatter) outside @trusted\n"
        << "  --unsafe             Enable opt-in low-level extensions (computed dispatch, SIMD vectors,\n"
        << "                       unaligned/volatile/atomic/hardware intrinsics, @noalias, @musttail,\n"
        << "                       multi-output/inout asm); caller assumes full safety responsibility\n"
-       << "  --allow-legacy-blocks\n"
-       << "                       Permit legacy indentation and 'end' block syntax with warning W1001;\n"
-       << "                       official Stag syntax is brace-delimited '{ ... }' and new compiler\n"
-       << "                       features only support braces\n"
        << "  --target=<triple>    Target triple (default: host target)\n"
        << "  --verify-only        Run frontend and LLVM IR verification without writing output\n"
        << "  --test               Build and run 'test \"...\" { ... }' blocks with crash isolation\n"
@@ -90,12 +89,12 @@ void printUsage(std::ostream &os) {
        << "  --list               With --test, list discovered test names without running them\n"
        << "  --fail-fast          With --test, stop immediately after the first failing test\n"
        << "  --fmt-experimental   [beta] Format Stag source code into canonical '{ ... }' brace style\n"
-       << "                       (also converts legacy indentation/'end' files to '{ ... }')\n"
+       << "  --migrate-legacy     With --fmt-experimental, perform one-way translation of legacy\n"
+       << "                       indentation (':') and 'end'-delimited files to '{ ... }' braces\n"
        << "  --fmt                [beta] Requires '--fmt-experimental' to enable formatter\n"
-       << "  --format-config <p>  Apply style/policy rules from a format.json file (compile & --fmt-experimental)\n"
        << "  -i, --in-place       With --fmt-experimental, overwrite input file(s) in place\n"
        << "  --check              With --fmt-experimental, exit non-zero if any file is not canonically formatted\n"
-       << "  --dump-ir            Print LLVM IR to stdout\n"
+       << "  -v, --verbose        Print live compilation and Z3 per-function verification progress\n"
        << "  --no-color           Disable ANSI colors in diagnostics\n"
        << "  --version            Print version information\n"
        << "  -h, --help           Print this help message\n";
@@ -113,7 +112,7 @@ bool parseEmitKind(std::string_view value, stag::EmitKind &out) noexcept {
     if (value == "par") { out = stag::EmitKind::Par; return true; }
     if (value == "hints") { out = stag::EmitKind::Hints; return true; }
     if (value == "tokens") { out = stag::EmitKind::Tokens; return true; }
-    if (value == "c-header" || value == "cheader" || value == "h") {
+    if (value == "c-header") {
         out = stag::EmitKind::CHeader;
         return true;
     }
@@ -156,8 +155,7 @@ bool parseOptLevel(std::string_view value, stag::OptLevel &out) noexcept {
 }
 
 int runFormatterCli(const std::vector<std::string> &files, const std::string &outputPath,
-                    const std::string &formatConfigPath, bool inPlace, bool checkOnly,
-                    bool useColor) {
+                    bool migrateLegacy, bool inPlace, bool checkOnly, bool useColor) {
     std::cerr << "note: stagc formatter is currently in beta (--fmt-experimental)\n";
     if (files.empty()) {
         std::cerr << "error: no input file specified for '--fmt-experimental'\n";
@@ -172,35 +170,10 @@ int runFormatterCli(const std::vector<std::string> &files, const std::string &ou
         return 2;
     }
 
-    std::optional<stag::FormatOptions> explicitOpts;
-    if (!formatConfigPath.empty()) {
-        stag::FormatConfig cfg;
-        stag::DiagnosticEngine cfgDiags;
-        if (!stag::loadFormatConfigFile(formatConfigPath, cfg, cfgDiags)) {
-            stag::SourceManager emptySm;
-            cfgDiags.render(std::cerr, emptySm, useColor);
-            return 1;
-        }
-        explicitOpts = stag::FormatOptions::fromConfig(cfg);
-    }
-
     int exitCode = 0;
     for (const std::string &path : files) {
         stag::FormatOptions fmtOpts;
-        if (explicitOpts.has_value()) {
-            fmtOpts = *explicitOpts;
-        } else if (auto discovered = stag::discoverFormatConfig(path)) {
-            stag::FormatConfig cfg;
-            stag::DiagnosticEngine cfgDiags;
-            if (!stag::loadFormatConfigFile(*discovered, cfg, cfgDiags)) {
-                stag::SourceManager emptySm;
-                cfgDiags.render(std::cerr, emptySm, useColor);
-                return 1;
-            }
-            if (cfg.enforce) {
-                fmtOpts = stag::FormatOptions::fromConfig(cfg);
-            }
-        }
+        fmtOpts.migrateLegacy = migrateLegacy;
 
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) {
@@ -278,6 +251,7 @@ int main(int argc, char **argv) {
     stag::CompileOptions options;
     bool fmtMode = false;
     bool fmtExperimental = false;
+    bool fmtMigrateLegacy = false;
     bool fmtInPlace = false;
     bool fmtCheck = false;
     std::vector<std::string> fmtFiles;
@@ -301,16 +275,8 @@ int main(int argc, char **argv) {
             fmtMode = true;
             continue;
         }
-        if (arg == "--format-config") {
-            if (i + 1 >= argc) {
-                std::cerr << "error: missing argument after '--format-config'\n";
-                return 2;
-            }
-            options.formatConfigPath = argv[++i];
-            continue;
-        }
-        if (arg.starts_with("--format-config=")) {
-            options.formatConfigPath = std::string(arg.substr(16));
+        if (arg == "--migrate-legacy") {
+            fmtMigrateLegacy = true;
             continue;
         }
         if (arg == "-i" || arg == "--in-place") {
@@ -357,10 +323,6 @@ int main(int argc, char **argv) {
             options.allowUnsafeLowLevel = true;
             continue;
         }
-        if (arg == "--allow-legacy-blocks") {
-            options.allowLegacyBlocks = true;
-            continue;
-        }
         if (arg == "--z3-strict-overflow") {
             options.z3StrictOverflow = true;
             continue;
@@ -369,12 +331,8 @@ int main(int argc, char **argv) {
             options.z3ProveTermination = true;
             continue;
         }
-        if (arg == "--z3-deep" || arg == "--z3-effort=deep") {
+        if (arg == "--z3-deep") {
             options.z3Deep = true;
-            continue;
-        }
-        if (arg == "--z3-effort=standard") {
-            options.z3Deep = false;
             continue;
         }
         if (arg == "--no-kit") {
@@ -421,29 +379,17 @@ int main(int argc, char **argv) {
             options.testFilter = std::string(arg.substr(9));
             continue;
         }
-        if (arg == "--dump-ir") {
-            options.dumpIr = true;
-            continue;
-        }
         if (arg == "--no-color") {
             options.useColor = false;
             continue;
         }
-        if (arg == "--par" || arg == "--parallel") {
+        if (arg == "--par") {
             options.parMode = stag::hir::ParMode::Auto;
             continue;
         }
         if (arg.starts_with("--par=")) {
             if (!parseParMode(arg.substr(6), options.parMode)) {
                 std::cerr << "error: unknown --par mode '" << arg.substr(6)
-                          << "' (expected off, auto, force, or autotune)\n";
-                return 2;
-            }
-            continue;
-        }
-        if (arg.starts_with("--parallel=")) {
-            if (!parseParMode(arg.substr(11), options.parMode)) {
-                std::cerr << "error: unknown --parallel mode '" << arg.substr(11)
                           << "' (expected off, auto, force, or autotune)\n";
                 return 2;
             }
@@ -477,9 +423,9 @@ int main(int argc, char **argv) {
             options.outputPath = argv[++i];
             continue;
         }
-        if (arg == "-I" || arg == "--import-path") {
+        if (arg == "-I") {
             if (i + 1 >= argc) {
-                std::cerr << "error: missing argument after '" << arg << "'\n";
+                std::cerr << "error: missing argument after '-I'\n";
                 return 2;
             }
             options.importPaths.emplace_back(argv[++i]);
@@ -615,13 +561,9 @@ int main(int argc, char **argv) {
             options.targetCpu = std::string(arg.substr(6));
             continue;
         }
-        if (arg.starts_with("-mcpu=")) {
-            options.targetCpu = std::string(arg.substr(6));
-            continue;
-        }
-        if (arg == "--cpu" || arg == "-mcpu") {
+        if (arg == "--cpu") {
             if (i + 1 >= argc) {
-                std::cerr << "error: missing argument after '" << arg << "'\n";
+                std::cerr << "error: missing argument after '--cpu'\n";
                 return 2;
             }
             options.targetCpu = argv[++i];
@@ -631,16 +573,8 @@ int main(int argc, char **argv) {
             options.targetFeatures = std::string(arg.substr(11));
             continue;
         }
-        if (arg.starts_with("--mattr=")) {
-            options.targetFeatures = std::string(arg.substr(8));
-            continue;
-        }
-        if (arg == "--Werror" || arg == "-Werror" || arg == "--warnings-as-errors") {
+        if (arg == "--Werror" || arg == "-Werror") {
             options.warningsAsErrors = true;
-            continue;
-        }
-        if (arg == "--z3-verify") {
-            options.verifyMemoryZ3 = true;
             continue;
         }
         if (arg.starts_with("--verify-memory=")) {
@@ -733,6 +667,46 @@ int main(int argc, char **argv) {
             options.z3FallbackSzsm = true;
             continue;
         }
+        if (arg == "--z3-strict-unknown") {
+            options.z3StrictUnknown = true;
+            continue;
+        }
+        if (arg.starts_with("--z3-only=")) {
+            std::string_view list = arg.substr(10);
+            while (!list.empty()) {
+                const size_t comma = list.find(',');
+                std::string_view item =
+                    (comma == std::string_view::npos) ? list : list.substr(0, comma);
+                if (!item.empty()) {
+                    options.z3OnlyFilters.emplace_back(item);
+                }
+                if (comma == std::string_view::npos) break;
+                list.remove_prefix(comma + 1);
+            }
+            continue;
+        }
+        if (arg == "--z3-only") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing pattern after '--z3-only'\n";
+                return 2;
+            }
+            std::string_view list(argv[++i]);
+            while (!list.empty()) {
+                const size_t comma = list.find(',');
+                std::string_view item =
+                    (comma == std::string_view::npos) ? list : list.substr(0, comma);
+                if (!item.empty()) {
+                    options.z3OnlyFilters.emplace_back(item);
+                }
+                if (comma == std::string_view::npos) break;
+                list.remove_prefix(comma + 1);
+            }
+            continue;
+        }
+        if (arg == "-v" || arg == "--verbose") {
+            options.verbose = true;
+            continue;
+        }
         if (arg.starts_with("-") && arg.size() > 1) {
             std::cerr << "error: unknown option '" << arg << "'\n";
             return 2;
@@ -753,13 +727,18 @@ int main(int argc, char **argv) {
         options.inputPath = std::string(arg);
     }
 
+    if (fmtMigrateLegacy && !fmtMode) {
+        std::cerr << "error: '--migrate-legacy' requires '--fmt-experimental'\n";
+        return 2;
+    }
+
     if (fmtMode) {
         if (!fmtExperimental) {
             std::cerr << "error: the Stag formatter is currently in beta; "
                          "pass '--fmt-experimental' to enable it\n";
             return 2;
         }
-        return runFormatterCli(fmtFiles, options.outputPath, options.formatConfigPath, fmtInPlace,
+        return runFormatterCli(fmtFiles, options.outputPath, fmtMigrateLegacy, fmtInPlace,
                                fmtCheck, options.useColor);
     }
 

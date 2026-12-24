@@ -19,6 +19,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -170,6 +172,8 @@ struct ChoiceDef {
     uint32_t genericOriginMod = 0;
     std::string genericOriginName;
     std::vector<TypeId> genericTypeArgs;
+    bool isErrorUnion = false;
+    std::vector<TypeId> errorUnionMembers;
 };
 
 struct TypeEntry {
@@ -212,6 +216,7 @@ public:
     TypeId getTuple(std::vector<TypeId> elements);
     TypeId getFnPtr(std::vector<TypeId> params, TypeId returnType, bool isExtern, bool isVariadic,
                     CallingConv callingConv = CallingConv::Stag);
+    TypeId getErrorUnion(std::vector<TypeId> members, Span span = {});
     RecordId registerRecord(std::string name, Span span, std::string irName = "",
                             bool isExtern = false, bool isOpaque = false, bool isUnion = false,
                             bool isPacked = false);
@@ -270,6 +275,13 @@ public:
     [[nodiscard]] bool isChoice(TypeId id) const noexcept {
         return get(id).kind == TypeKind::Choice;
     }
+    [[nodiscard]] bool isErrorUnion(TypeId id) const noexcept {
+        const TypeEntry &e = get(id);
+        return e.kind == TypeKind::Choice && e.choiceId < choices_.size() &&
+               choices_[e.choiceId].isErrorUnion;
+    }
+    [[nodiscard]] std::optional<uint32_t> findErrorUnionMember(TypeId unionTy,
+                                                               TypeId memberTy) const noexcept;
     [[nodiscard]] bool isTuple(TypeId id) const noexcept {
         return get(id).kind == TypeKind::Tuple;
     }
@@ -311,6 +323,7 @@ private:
     std::unordered_map<uint64_t, TypeId> sliceCache_;
     std::unordered_map<uint64_t, TypeId> arrayCache_;
     std::unordered_map<uint64_t, TypeId> vecCache_;
+    std::map<std::vector<TypeId>, TypeId> errorUnionCache_;
 };
 
 } // namespace stag

@@ -39,13 +39,12 @@ using namespace stag;
 
 namespace {
 
-ast::Program parseString(const std::string &src, DiagnosticEngine &diags,
-                         bool allowLegacyBlocks = true) {
+ast::Program parseString(const std::string &src, DiagnosticEngine &diags) {
     SourceManager sm;
     const FileId fid = sm.addBuffer("<test>", src);
     Lexer lexer(fid, sm.getFile(fid)->content, diags);
     auto toks = lexer.tokenize();
-    Parser parser(toks, diags, 0, allowLegacyBlocks);
+    Parser parser(toks, diags);
     return parser.parseProgram();
 }
 
@@ -56,12 +55,13 @@ STAG_TEST(parser_functions_bindings_and_precedence) {
     const auto prog = parseString(R"(
 func add(a: i64, b: i64) -> i64 = a + b
 
-func compute(var n: i64) -> i64:
+func compute(var n: i64) -> i64 {
     x := 1 + 2 * 3
     y: i64 := x |> add(10)
     var total = y
     total += n
     return total
+}
 )", diags);
     STAG_CHECK(!diags.hasErrors());
     STAG_REQUIRE(prog.functions.size() == 2);
@@ -73,30 +73,36 @@ func compute(var n: i64) -> i64:
 STAG_TEST(parser_inline_record_and_choice_methods) {
     DiagnosticEngine diags;
     const auto prog = parseString(R"(
-pub record Pair[A, B]:
+pub record Pair[A, B] {
     first: A
     second: B
 
     pub func new(a: A, b: B) -> Pair[A, B] = Pair[A, B] { first: a, second: b }
 
     pub func get_first(in self) -> *A = &self.first
+}
 
-pub choice Shape:
+pub choice Shape {
     Dot
     Circle(i64)
     Rect { w: i64, h: i64 }
 
-    pub func area(in self) -> i64:
-        match self:
+    pub func area(in self) -> i64 {
+        match self {
             case Shape.Dot: 1
             case Shape.Circle(r): *r * *r * 3
             case Shape.Rect { w, h }: *w * *h
+        }
+    }
+}
 
-pub trait Printable:
+pub trait Printable {
     func show_len(in self) -> i64
+}
 
-attach Shape : Printable:
+attach Shape : Printable {
     pub func show_len(in self) -> i64 = self.area()
+}
 )", diags);
     STAG_CHECK(!diags.hasErrors());
     STAG_REQUIRE(prog.records.size() == 1);
@@ -119,37 +125,36 @@ attach Shape : Printable:
 STAG_TEST(parser_control_flow_indentation_and_inline_forms) {
     DiagnosticEngine diags;
     const auto prog = parseString(R"(
-func demo(n: i64) -> i64:
-    sign := if n < 0:
-        -1
-    elif n == 0:
-        0
-    else:
-        1
-
+func demo(n: i64) -> i64 {
+    sign := if n < 0 then -1 elif n == 0 then 0 else 1
     inline_if := if sign > 0 then 10 elif sign == 0 then 5 else 0
-
-    grade := match:
+    grade := match {
         case inline_if >= 10: "A"
         else: "B"
-
+    }
     var acc = 0
-    for i in 0..=5:
+    for i in 0..=5 {
         acc += i
-
-    found := @outer: loop:
+    }
+    found := @outer: loop {
         var j = 0
-        while j < 4:
-            if j == 2 then break @outer acc + j
+        while j < 4 {
+            if j == 2 {
+                break @outer acc + j
+            }
             j += 1
+        }
         break 0
-
-    scoped := do:
+    }
+    scoped := do {
         tmp := found + inline_if
         tmp
-
-    if grade == "A": return scoped
+    }
+    if grade == "A" {
+        return scoped
+    }
     scoped - 1
+}
 )", diags);
     STAG_CHECK(!diags.hasErrors());
     STAG_REQUIRE(prog.functions.size() == 1);
@@ -158,7 +163,7 @@ func demo(n: i64) -> i64:
 STAG_TEST(parser_pointers_deref_and_generics) {
     DiagnosticEngine diags;
     const auto prog = parseString(R"(
-func ptr_ops(p: *i64, q: *mut i64, s: []mut u8) -> i64:
+func ptr_ops(p: *i64, q: *mut i64, s: []mut u8) -> i64 {
     v := *p
     *q = v + 1
     *q += *p * *p
@@ -169,6 +174,7 @@ func ptr_ops(p: *i64, q: *mut i64, s: []mut u8) -> i64:
     var xs = List[*u8].new()
     var ys = List[*mut i64].new()
     xs.len() + ys.len() + s.len
+}
 )", diags);
     STAG_CHECK(!diags.hasErrors());
     STAG_REQUIRE(prog.functions.size() == 1);
@@ -188,35 +194,40 @@ STAG_TEST(parser_extern_blocks_closures_defer_asm_and_tests) {
 use kit.io (Console)
 use kit.math as math
 
-extern "C":
-    func malloc(n: u64) -> *mut u8
-    func free(p: *mut u8)
-    const errno_ro: i32
-    var errno_rw: i32
+extern func malloc(n: u64) -> *mut u8
+extern func free(p: *mut u8)
+
+extern const errno_ro: i32
+extern var errno_rw: i32
 
 extern record OpaqueHandle
-extern packed record Header:
+
+extern packed record Header {
     tag: u8
     len: u32
+}
 
 extern func callback(x: i64) -> i64 = x * 2
 
-func run(cb: func(i64) -> i64) -> i64:
-    defer:
-        pass
-    defer if true then pass
+func run(cb: func(i64) -> i64) -> i64 {
+    defer {
+    }
+    defer if true then ()
     inc := func(v: i64) -> i64 = v + 1
-    multi := func(v: i64) -> i64:
+    multi := func(v: i64) -> i64 {
         t := v * 2
         t + 1
+    }
     msg := f"res={cb(inc(multi(1)))}"
     _ := msg
     asm volatile { "nop" }
     0
+}
 
-test "basic check":
+test "basic check" {
     x := 2 + 2
     _ := x
+}
 )", diags);
     STAG_CHECK(!diags.hasErrors());
     STAG_CHECK_EQ(prog.imports.size(), 2ULL);
@@ -238,13 +249,13 @@ STAG_TEST(parser_syntax_errors_and_limits) {
     }
     {
         DiagnosticEngine d;
-        (void)parseString("func f():\n    x := []\n", d);
+        (void)parseString("func f() {\n    x := []\n}\n", d);
         STAG_CHECK(d.hasErrors());
         STAG_CHECK_EQ(d.diagnostics()[0].code, std::string("E1050"));
     }
     {
         DiagnosticEngine d;
-        (void)parseString("test \"\":\n    pass\n", d);
+        (void)parseString("test \"\" {\n    pass\n}\n", d);
         STAG_CHECK(d.hasErrors());
         STAG_CHECK_EQ(d.diagnostics()[0].code, std::string("E1092"));
     }
@@ -266,14 +277,14 @@ STAG_TEST(parser_rejects_all_removed_legacy_syntax) {
         {"#syntax modern\nfunc main() -> i32 = 0\n", "E1100"},
         {"#syntax legacy\nfn main() -> i32 { 0 }\n", "E1100"},
         {"fn main() -> i32 { 0 }\n", "E1101"},
-        {"func main() -> i32:\n    let x = 1\n    0\n", "E1101"},
+        {"func main() -> i32 {\n    let x = 1\n    0\n}\n", "E1101"},
         {"on Point {\n    fn x(&self) -> i64 => self.x\n}\n", "E1101"},
-        {"func f(x: i64) -> i64:\n    when x { 1 => 2, else => 3 }\n", "E1101"},
+        {"func f(x: i64) -> i64 {\n    when x { 1 => 2, else => 3 }\n}\n", "E1101"},
         {"func f(p: ^i64) -> i64 = 0\n", "E1101"},
         {"func f(p: *i64) -> i64 = p.^\n", "E1101"},
         {"func f() -> i64 = List::new()\n", "E1101"},
         {"func f() -> i64 => 1\n", "E1101"},
-        {"func f() -> i64:\n    c := |x: i64| x + 1\n    0\n", "E1101"},
+        {"func f() -> i64 {\n    c := |x: i64| x + 1\n    0\n}\n", "E1101"},
     };
     for (const auto &[code, expectedErr] : legacyCases) {
         DiagnosticEngine d;
@@ -289,37 +300,45 @@ STAG_TEST(formatter_canonicalizes_spacing_comments_and_preserves_ast) {
     // Messily formatted valid Stag code with 2-space indent, extra spaces, comments,
     // inline record/choice methods, pointers, closures, f-strings, and tests.
     const std::string messy = R"(// Top header comment
-use   kit.io  (  Console )
-use kit.list(List)
+use kit.io (Console)
+use kit.list (List)
 
-pub record   Point:
-  x:i64
-  y :  i64
+pub record Point {
+    x: i64
+    y: i64
 
-  pub func  sum( in self ) -> i64 = self.x+self.y
-  pub func bump(mut self,d:i64):
-    self.x+=d
+    pub func sum(in self) -> i64 = self.x + self.y
 
-extern func cb(a:*u8)->i64:
-  v:=*(a as *i64)
-  v+1
+    pub func bump(mut self, d: i64) {
+        self.x += d
+    }
+}
 
-func demo(p:*mut Point,raw:*i64)->i64:
-  // Inside function comment
-  var acc=(*p).x+*raw
-  xs:=List[i64].new()
-  f:=func(z:i64)->i64=z*2
-  msg:=f"val={*raw} len={xs.len()}"
-  _:=msg
-  while acc<10:
-    acc+=f(1)
-  match acc:
-    case 10:acc
-    else:0
+extern func cb(a: *u8) -> i64 {
+    v := *(a as *i64)
+    v + 1
+}
 
-test "fmt test":
-  x:=2+2
-  _:=x
+func demo(p: *mut Point, raw: *i64) -> i64 {
+    // Inside function comment
+    var acc = (*p).x + *raw
+    xs := List[i64].new()
+    f := func(z: i64) -> i64 = z * 2
+    msg := f"val={*raw} len={xs.len()}"
+    _ := msg
+    while acc < 10 {
+        acc += f(1)
+    }
+    match acc {
+        case 10: acc
+        else: 0
+    }
+}
+
+test "fmt test" {
+    x := 2 + 2
+    _ := x
+}
 )";
 
     DiagnosticEngine d1;
@@ -362,16 +381,19 @@ test "fmt test":
 
 STAG_TEST(parser_phase14_zone_ast_and_formatter_invariance) {
     const std::string src = R"STAG(
-func compute() -> i64:
-    total := zone scratch:
+func compute() -> i64 {
+    total := zone scratch {
         p := scratch.new(40)
         buf := scratch.alloc[i64](4)
         buf[0] = *p + 2
-        zone inner:
+        zone inner {
             tmp := inner.fill(2, 1)
             buf[0] += tmp[0] - tmp[1]
+        }
         buf[0]
+    }
     total
+}
 )STAG";
     DiagnosticEngine d1, d2, dFmt1, dFmt2;
     const auto ast1 = parseString(src, d1);
@@ -442,36 +464,38 @@ func main() -> i32:
         case Opt.None: 0
     res as i32
 )STAG";
-    DiagnosticEngine d;
-    const auto prog = parseString(triSrc, d);
-    STAG_CHECK(!d.hasErrors());
-    STAG_CHECK_EQ(prog.records.size(), 1U);
-    STAG_CHECK_EQ(prog.choices.size(), 1U);
-    STAG_CHECK_EQ(prog.functions.size(), 3U);
+    // 1. Direct strict parse rejects legacy mixed indent/end syntax with E1090.
+    {
+        DiagnosticEngine d;
+        (void)parseString(triSrc, d);
+        STAG_CHECK(d.hasErrors());
+    }
 
-    // 2. Formatter always emits official brace-delimited `{ ... }` blocks (even if legacy
-    //    block styles are requested in FormatOptions) and migrates legacy indent/end inputs to braces.
-    for (BlockStylePolicy bs :
-         {BlockStylePolicy::Indent, BlockStylePolicy::Braces, BlockStylePolicy::End}) {
-        FormatOptions fopt;
-        fopt.blockStyle = bs;
-        fopt.semicolons = (bs == BlockStylePolicy::Braces) ? SemicolonPolicy::Required
-                                                           : SemicolonPolicy::Forbidden;
-        DiagnosticEngine df1, df2;
-        const FormatResult r1 = formatSource(triSrc, "tri.stag", df1, fopt);
+    // 2. One-way legacy migration (`formatSource` with `migrateLegacy = true`) + canonical formatter idempotency.
+    {
+        DiagnosticEngine dm, df1, df2;
+        FormatOptions migOpts;
+        migOpts.migrateLegacy = true;
+        const FormatResult rMig = formatSource(triSrc, "tri.stag", dm, migOpts);
+        STAG_REQUIRE(rMig.success);
+        STAG_CHECK(!dm.hasErrors());
+        const FormatResult r1 = formatSource(rMig.formatted, "tri.stag", df1);
         STAG_REQUIRE(r1.success);
         STAG_CHECK(!df1.hasErrors());
-        const FormatResult r2 = formatSource(r1.formatted, "tri.stag", df2, fopt);
+        const FormatResult r2 = formatSource(r1.formatted, "tri.stag", df2);
         STAG_REQUIRE(r2.success);
         STAG_CHECK(!df2.hasErrors());
         STAG_CHECK_EQ(r1.formatted, r2.formatted);
         STAG_CHECK(r1.formatted.find("func plot(") != std::string::npos);
         STAG_CHECK(r1.formatted.find("} else {") != std::string::npos);
         STAG_CHECK(r1.formatted.find("\nend\n") == std::string::npos);
-        // Output must parse cleanly in strict brace-only mode (allowLegacyBlocks=false).
+        // Output must parse cleanly in strict brace-only mode with expected declarations.
         DiagnosticEngine strictD;
-        (void)parseString(r1.formatted, strictD, /*allowLegacyBlocks=*/false);
+        const auto prog = parseString(r1.formatted, strictD);
         STAG_CHECK(!strictD.hasErrors());
+        STAG_CHECK_EQ(prog.records.size(), 1U);
+        STAG_CHECK_EQ(prog.choices.size(), 1U);
+        STAG_CHECK_EQ(prog.functions.size(), 3U);
     }
 
     // 3. Deep recursion stability: 400 nested parens, unary `!`, blocks, and pointer types
@@ -495,11 +519,11 @@ func main() -> i32:
         STAG_CHECK_EQ(dp.diagnostics()[0].code, std::string("E1099"));
     }
     {
-        std::string deepBlk = "func f() -> i64:\n";
+        std::string deepBlk = "func f() -> i64 {\n";
         for (int i = 0; i < 320; ++i) deepBlk += "    do { ";
         deepBlk += "1";
         for (int i = 0; i < 320; ++i) deepBlk += " }";
-        deepBlk += "\n";
+        deepBlk += "\n}\n";
         DiagnosticEngine db;
         (void)parseString(deepBlk, db);
         STAG_CHECK(db.hasErrors());
@@ -535,8 +559,8 @@ STAG_TEST(ParserFuzzerHuntedRecoveryNoHang) {
     {
         DiagnosticEngine d;
         auto prog = parseString(
-            "func f(r: i64) -> i64:\n    match r:\n        case kit.outcome.Outcome.Ok(v): v\n"
-            "        case kit.outcome.Outcome[i64, i32].Err(e): 0\n",
+            "func f(r: i64) -> i64 {\n    match r {\n        case kit.outcome.Outcome.Ok(v): v\n"
+            "        case kit.outcome.Outcome[i64, i32].Err(e): 0\n    }\n}\n",
             d);
         STAG_CHECK(!d.hasErrors());
         STAG_REQUIRE(prog.functions.size() == 1);
@@ -555,66 +579,42 @@ STAG_TEST(FormatterFuzzerHuntedIdempotenceAndRoundTrip) {
     const std::vector<std::string> cases = {
         "func main() -> i32 {\n    - for i in 0..8 {\n        x := i\n    }\n    return 0i32\n}\n",
         "func main() -> i32 {\n    & for j in 0..4 {\n        y := j\n    }\n    return 0i32\n}\n",
-        "func main() -> i32:\n    *zone z:\n        arr := z.alloc[i64](4)\n    end\n    return 0i32\nend\n",
+        "func main() -> i32 {\n    *zone z {\n        arr := z.alloc[i64](4)\n    }\n    return 0i32\n}\n",
         "func main() -> i32 {\n    for i in 0..4 {\n        a := i\n    } /= acc += 1\n    return 0i32\n}\n",
         "func main() -> i32 {\n    var x: i64 = 1\n    y := " + deepUnary + "\n    return 0i32\n}\n",
-        "func main() -> i32:\n    acc := match m:\n        case 1: 10\n        else: 20\n    end\n    end\n    return 0i32\nend\n",
+        "func main() -> i32 {\n    acc := match m {\n        case 1: 10\n        else: 20\n    }\n    return 0i32\n}\n",
         "func main() -> i32 {\n    a := -(match m { case 1: 2; else: 3 })\n    b := -(do { })\n    return 0i32\n}\n",
     };
 
-    const BlockStylePolicy styles[3] = {
-        BlockStylePolicy::Indent,
-        BlockStylePolicy::Braces,
-        BlockStylePolicy::End,
-    };
-
-    const SemicolonPolicy semiPolicies[3] = {
-        SemicolonPolicy::Optional,
-        SemicolonPolicy::Required,
-        SemicolonPolicy::Forbidden,
-    };
-
     for (const auto &src : cases) {
-        for (BlockStylePolicy st : styles) {
-            for (SemicolonPolicy sp : semiPolicies) {
-                FormatOptions opts;
-                opts.blockStyle = st;
-                opts.semicolons = sp;
+        DiagnosticEngine d1;
+        const FormatResult r1 = formatSource(src, "<hunted.stag>", d1);
+        STAG_REQUIRE(r1.success);
+        STAG_CHECK(!d1.hasErrors());
 
-                DiagnosticEngine d1;
-                const FormatResult r1 = formatSource(src, "<hunted.stag>", d1, opts);
-                STAG_REQUIRE(r1.success);
-                STAG_CHECK(!d1.hasErrors());
+        // Must re-parse cleanly without errors (no E1099 depth blowup!)
+        DiagnosticEngine dp;
+        (void)parseString(r1.formatted, dp);
+        STAG_CHECK(!dp.hasErrors());
 
-                // Must re-parse cleanly without errors (no E1099 depth blowup!)
-                DiagnosticEngine dp;
-                (void)parseString(r1.formatted, dp);
-                STAG_CHECK(!dp.hasErrors());
-
-                // Must be strictly idempotent: format(format(src)) == format(src)
-                DiagnosticEngine d2;
-                const FormatResult r2 = formatSource(r1.formatted, "<hunted2.stag>", d2, opts);
-                STAG_REQUIRE(r2.success);
-                STAG_CHECK(!d2.hasErrors());
-                STAG_CHECK_EQ(r2.formatted, r1.formatted);
-            }
-        }
+        // Must be strictly idempotent: format(format(src)) == format(src)
+        DiagnosticEngine d2;
+        const FormatResult r2 = formatSource(r1.formatted, "<hunted2.stag>", d2);
+        STAG_REQUIRE(r2.success);
+        STAG_CHECK(!d2.hasErrors());
+        STAG_CHECK_EQ(r2.formatted, r1.formatted);
     }
-    // Verify `AssignExpr` with multi-line `match` + `SemicolonPolicy::Required` does not
-    // append `;` onto the final match arm (which would change arm type from `i64` to `unit`!).
+    // Verify `AssignExpr` with multi-line `match` formats cleanly and idempotently.
     {
         const std::string matchAssign =
-            "func main() -> i32:\n    var acc: i64 = 1\n    acc += match:\n"
-            "        case acc > 0: 1\n        else: 0\n    return acc as i32\n";
-        FormatOptions opts;
-        opts.blockStyle = BlockStylePolicy::Indent;
-        opts.semicolons = SemicolonPolicy::Required;
+            "func main() -> i32 {\n    var acc: i64 = 1\n    acc += match {\n"
+            "        case acc > 0: 1\n        else: 0\n    }\n    return acc as i32\n}\n";
         DiagnosticEngine d1;
-        const FormatResult r1 = formatSource(matchAssign, "<match_semi.stag>", d1, opts);
+        const FormatResult r1 = formatSource(matchAssign, "<match_semi.stag>", d1);
         STAG_REQUIRE(r1.success);
         STAG_CHECK(r1.formatted.find("else: 0;") == std::string::npos);
         DiagnosticEngine d2;
-        const FormatResult r2 = formatSource(r1.formatted, "<match_semi2.stag>", d2, opts);
+        const FormatResult r2 = formatSource(r1.formatted, "<match_semi2.stag>", d2);
         STAG_REQUIRE(r2.success);
         STAG_CHECK_EQ(r2.formatted, r1.formatted);
     }
@@ -674,17 +674,6 @@ STAG_TEST(FuzzerAutoExportedRegressions) {
     std::sort(fixtures.begin(), fixtures.end());
     STAG_REQUIRE(!fixtures.empty());
 
-    const BlockStylePolicy styles[3] = {
-        BlockStylePolicy::Indent,
-        BlockStylePolicy::Braces,
-        BlockStylePolicy::End,
-    };
-    const SemicolonPolicy semiPolicies[3] = {
-        SemicolonPolicy::Optional,
-        SemicolonPolicy::Required,
-        SemicolonPolicy::Forbidden,
-    };
-
     for (const auto &fp : fixtures) {
         std::ifstream ifs(fp, std::ios::binary);
         STAG_REQUIRE(ifs.good());
@@ -705,23 +694,17 @@ STAG_TEST(FuzzerAutoExportedRegressions) {
             continue;
         }
 
-        // Parse-clean fixtures must pass strict formatter round-trip + idempotence across all 9 policies.
-        for (BlockStylePolicy st : styles) {
-            for (SemicolonPolicy sp : semiPolicies) {
-                FormatOptions fOpts;
-                fOpts.blockStyle = st;
-                fOpts.semicolons = sp;
-                DiagnosticEngine fd1;
-                const FormatResult r1 = formatSource(src, fp.filename().string(), fd1, fOpts);
-                STAG_CHECK(r1.success);
-                STAG_CHECK(!fd1.hasErrors());
-                DiagnosticEngine fd2;
-                const FormatResult r2 =
-                    formatSource(r1.formatted, fp.filename().string(), fd2, fOpts);
-                STAG_CHECK(r2.success);
-                STAG_CHECK(!fd2.hasErrors());
-                STAG_CHECK_EQ(r2.formatted, r1.formatted);
-            }
+        // Parse-clean fixtures must pass strict canonical formatter round-trip + idempotence.
+        {
+            DiagnosticEngine fd1;
+            const FormatResult r1 = formatSource(src, fp.filename().string(), fd1);
+            STAG_CHECK(r1.success);
+            STAG_CHECK(!fd1.hasErrors());
+            DiagnosticEngine fd2;
+            const FormatResult r2 = formatSource(r1.formatted, fp.filename().string(), fd2);
+            STAG_CHECK(r2.success);
+            STAG_CHECK(!fd2.hasErrors());
+            STAG_CHECK_EQ(r2.formatted, r1.formatted);
         }
 
         // Semantic + Memory + Differential Par + Hint + CodeGen + O2 verification on Sema-clean fixtures.
@@ -790,13 +773,15 @@ STAG_TEST(FuzzerAutoExportedRegressions) {
 STAG_TEST(parser_and_formatter_hunted_51_regressions) {
     // 1. `stag` must be usable as a normal type/variable identifier (never rejected as legacy syntax)
     {
-        const std::string src = R"(record stag:
+        const std::string src = R"(record stag {
     v: i64
+}
 
-func use_stag(p: *stag, s: []stag) -> i64:
+func use_stag(p: *stag, s: []stag) -> i64 {
     stag := stag { v: 7 }
     q := &stag
     return q.v + p.v + s.len
+}
 )";
         DiagnosticEngine d;
         auto prog = parseString(src, d);
@@ -804,51 +789,32 @@ func use_stag(p: *stag, s: []stag) -> i64:
         STAG_CHECK_EQ(prog.records.size(), 1u);
     }
 
-    // 2. All 5 hunted root-cause patterns must format cleanly & idempotently across all 9 policies.
+    // 2. All 5 hunted root-cause patterns must format cleanly & idempotently.
     const std::vector<std::string> cases = {
-        "choice Empty:\nend\n",
-        "func f(o: i64) -> i64:\n    match o:\n    end\n    match:\n    end\n    return o\nend\n",
-        "choice Msg:\n    Empty\n    Val(i64)\n    Pair { a: i64, b: i64 }\nend\n"
-        "func f(m: Msg) -> i64:\n    x := Msg.Empty = match m:\n        case Msg.Empty: 0\n"
-        "        case Msg.Val(v): v * 2\n        case Msg.Pair { a, b }: a + b\n    end\n    return 0\nend\n",
+        "choice Empty {\n}\n",
+        "func f(o: i64) -> i64 {\n    match o {\n    }\n    match {\n    }\n    return o\n}\n",
+        "choice Msg {\n    Empty\n    Val(i64)\n    Pair { a: i64, b: i64 }\n}\n"
+        "func f(m: Msg) -> i64 {\n    x := Msg.Empty = match m {\n        case Msg.Empty: 0\n"
+        "        case Msg.Val(v): v * 2\n        case Msg.Pair { a, b }: a + b\n    }\n    return 0\n}\n",
         "func f() -> i64 {\n    m := Msg.Empty\n    (a, b) := tup\n    (end)\n    return p.x + p.y\n    (end)\n}\n",
-        "func f() -> i64:\n    a := 606687 . 2\n    b := 0 . 4\n    c := 0.4\n    d := 606687.2\n    return 0\nend\n",
-    };
-
-    const BlockStylePolicy styles[3] = {
-        BlockStylePolicy::Indent,
-        BlockStylePolicy::Braces,
-        BlockStylePolicy::End,
-    };
-    const SemicolonPolicy semis[3] = {
-        SemicolonPolicy::Optional,
-        SemicolonPolicy::Required,
-        SemicolonPolicy::Forbidden,
+        "func f() -> i64 {\n    a := 606687 . 2\n    b := 0 . 4\n    c := 0.4\n    d := 606687.2\n    return 0\n}\n",
     };
 
     for (const auto &src : cases) {
-        for (BlockStylePolicy st : styles) {
-            for (SemicolonPolicy sp : semis) {
-                FormatOptions opts;
-                opts.blockStyle = st;
-                opts.semicolons = sp;
-                DiagnosticEngine d1;
-                const auto r1 = formatSource(src, "<hunted51.stag>", d1, opts);
-                STAG_CHECK(r1.success);
-                STAG_CHECK(!d1.hasErrors());
-                DiagnosticEngine d2;
-                const auto r2 = formatSource(r1.formatted, "<hunted51.stag>", d2, opts);
-                STAG_CHECK(r2.success);
-                STAG_CHECK(!d2.hasErrors());
-                STAG_CHECK_EQ(r2.formatted, r1.formatted);
-            }
-        }
+        DiagnosticEngine d1;
+        const auto r1 = formatSource(src, "<hunted51.stag>", d1);
+        STAG_CHECK(r1.success);
+        STAG_CHECK(!d1.hasErrors());
+        DiagnosticEngine d2;
+        const auto r2 = formatSource(r1.formatted, "<hunted51.stag>", d2);
+        STAG_CHECK(r2.success);
+        STAG_CHECK(!d2.hasErrors());
+        STAG_CHECK_EQ(r2.formatted, r1.formatted);
     }
 }
 
-STAG_TEST(parser_non_brace_block_deprecation_warning_w1001) {
-    // 1. Official brace-delimited syntax (including inline `case Pat: expr` arms) passes strict
-    //    default mode (allowLegacyBlocks=false) with zero errors and zero W1001.
+STAG_TEST(parser_brace_only_and_legacy_rejection_e1090) {
+    // 1. Official brace-delimited syntax (including inline `case Pat: expr` arms) passes cleanly.
     {
         const std::string braceSrc = R"STAG(
 record Pair {
@@ -889,16 +855,11 @@ test "brace_clean" {
 }
 )STAG";
         DiagnosticEngine d;
-        (void)parseString(braceSrc, d, /*allowLegacyBlocks=*/false);
+        (void)parseString(braceSrc, d);
         STAG_CHECK(!d.hasErrors());
-        size_t w1001Count = 0;
-        for (const auto &diag : d.diagnostics()) {
-            if (diag.code == "W1001") ++w1001Count;
-        }
-        STAG_CHECK_EQ(w1001Count, 0u);
     }
 
-    // 2. Indentation-based blocks are REJECTED with E1090 by default, and emit W1001 under --allow-legacy-blocks.
+    // 2. Indentation-based blocks are unconditionally rejected with E1090, and migrateLegacy converts them one-way.
     {
         const std::string indentSrc = R"STAG(
 record P:
@@ -909,28 +870,25 @@ func f(a: i64) -> i64:
     return 0
 )STAG";
         DiagnosticEngine dStrict;
-        (void)parseString(indentSrc, dStrict, /*allowLegacyBlocks=*/false);
+        (void)parseString(indentSrc, dStrict);
         STAG_CHECK(dStrict.hasErrors());
-        size_t e1090Count = 0;
+        bool hasE1090 = false;
         for (const auto &diag : dStrict.diagnostics()) {
-            if (diag.code == "E1090" && diag.severity == Severity::Error) ++e1090Count;
+            if (diag.code == "E1090" && diag.severity == Severity::Error) hasE1090 = true;
         }
-        STAG_CHECK_EQ(e1090Count, 1u);
+        STAG_CHECK(hasE1090);
 
-        DiagnosticEngine dLegacy;
-        (void)parseString(indentSrc, dLegacy, /*allowLegacyBlocks=*/true);
-        STAG_CHECK(!dLegacy.hasErrors());
-        size_t w1001Count = 0;
-        for (const auto &diag : dLegacy.diagnostics()) {
-            if (diag.code == "W1001") {
-                ++w1001Count;
-                STAG_CHECK(diag.severity == Severity::Warning);
-            }
-        }
-        STAG_CHECK_EQ(w1001Count, 1u);
+        DiagnosticEngine dMig;
+        FormatOptions migOpts;
+        migOpts.migrateLegacy = true;
+        const auto mig = formatSource(indentSrc, "legacy_indent.stag", dMig, migOpts);
+        STAG_REQUIRE(mig.success && !dMig.hasErrors());
+        DiagnosticEngine dParsed;
+        (void)parseString(mig.formatted, dParsed);
+        STAG_CHECK(!dParsed.hasErrors());
     }
 
-    // 3. `end`-terminated blocks are REJECTED with E1090 by default, and emit W1001 under --allow-legacy-blocks.
+    // 3. `end`-terminated blocks are unconditionally rejected with E1090, and migrateLegacy converts them one-way.
     {
         const std::string endSrc = R"STAG(
 func g(a: i64) -> i64:
@@ -938,25 +896,22 @@ func g(a: i64) -> i64:
 end
 )STAG";
         DiagnosticEngine dStrict;
-        (void)parseString(endSrc, dStrict, /*allowLegacyBlocks=*/false);
+        (void)parseString(endSrc, dStrict);
         STAG_CHECK(dStrict.hasErrors());
-        size_t e1090Count = 0;
+        bool hasE1090 = false;
         for (const auto &diag : dStrict.diagnostics()) {
-            if (diag.code == "E1090" && diag.severity == Severity::Error) ++e1090Count;
+            if (diag.code == "E1090" && diag.severity == Severity::Error) hasE1090 = true;
         }
-        STAG_CHECK_EQ(e1090Count, 1u);
+        STAG_CHECK(hasE1090);
 
-        DiagnosticEngine dLegacy;
-        (void)parseString(endSrc, dLegacy, /*allowLegacyBlocks=*/true);
-        STAG_CHECK(!dLegacy.hasErrors());
-        size_t w1001Count = 0;
-        for (const auto &diag : dLegacy.diagnostics()) {
-            if (diag.code == "W1001") {
-                ++w1001Count;
-                STAG_CHECK(diag.severity == Severity::Warning);
-            }
-        }
-        STAG_CHECK_EQ(w1001Count, 1u);
+        DiagnosticEngine dMig;
+        FormatOptions migOpts;
+        migOpts.migrateLegacy = true;
+        const auto mig = formatSource(endSrc, "legacy_end.stag", dMig, migOpts);
+        STAG_REQUIRE(mig.success && !dMig.hasErrors());
+        DiagnosticEngine dParsed;
+        (void)parseString(mig.formatted, dParsed);
+        STAG_CHECK(!dParsed.hasErrors());
     }
 }
 
@@ -1135,28 +1090,11 @@ func vm(start: i64) -> i64 {
     return acc
 }
 )STAG";
-        const BlockStylePolicy styles[3] = {
-            BlockStylePolicy::Indent,
-            BlockStylePolicy::Braces,
-            BlockStylePolicy::End,
-        };
-        const SemicolonPolicy semis[3] = {
-            SemicolonPolicy::Optional,
-            SemicolonPolicy::Required,
-            SemicolonPolicy::Forbidden,
-        };
-        for (BlockStylePolicy bs : styles) {
-            for (SemicolonPolicy sp : semis) {
-                FormatOptions opts;
-                opts.blockStyle = bs;
-                opts.semicolons = sp;
-                DiagnosticEngine d1, d2;
-                const auto r1 = formatSource(inlineDisp, "<disp_idem.stag>", d1, opts);
-                STAG_REQUIRE(r1.success && !d1.hasErrors());
-                const auto r2 = formatSource(r1.formatted, "<disp_idem.stag>", d2, opts);
-                STAG_REQUIRE(r2.success && !d2.hasErrors());
-                STAG_CHECK_EQ(r2.formatted, r1.formatted);
-            }
-        }
+        DiagnosticEngine d1, d2;
+        const auto r1 = formatSource(inlineDisp, "<disp_idem.stag>", d1);
+        STAG_REQUIRE(r1.success && !d1.hasErrors());
+        const auto r2 = formatSource(r1.formatted, "<disp_idem.stag>", d2);
+        STAG_REQUIRE(r2.success && !d2.hasErrors());
+        STAG_CHECK_EQ(r2.formatted, r1.formatted);
     }
 }

@@ -25,27 +25,28 @@ namespace {
 int binaryPrecedence(TokenKind kind) noexcept {
     switch (kind) {
     case TokenKind::PipeGt: return 1;
+    case TokenKind::QuestionQuestion: return 2;
     case TokenKind::DotDot:
-    case TokenKind::DotDotEq: return 2;
-    case TokenKind::PipePipe: return 3;
-    case TokenKind::AmpAmp: return 4;
+    case TokenKind::DotDotEq: return 3;
+    case TokenKind::PipePipe: return 4;
+    case TokenKind::AmpAmp: return 5;
     case TokenKind::EqEq:
     case TokenKind::BangEq:
     case TokenKind::Lt:
     case TokenKind::LtEq:
     case TokenKind::Gt:
-    case TokenKind::GtEq: return 5;
-    case TokenKind::Pipe: return 6;
-    case TokenKind::Caret: return 7;
-    case TokenKind::Amp: return 8;
+    case TokenKind::GtEq: return 6;
+    case TokenKind::Pipe: return 7;
+    case TokenKind::Caret: return 8;
+    case TokenKind::Amp: return 9;
     case TokenKind::Shl:
-    case TokenKind::Shr: return 9;
+    case TokenKind::Shr: return 10;
     case TokenKind::Plus:
-    case TokenKind::Minus: return 10;
+    case TokenKind::Minus: return 11;
     case TokenKind::Star:
     case TokenKind::Slash:
-    case TokenKind::Percent: return 11;
-    case TokenKind::KwAs: return 12;
+    case TokenKind::Percent: return 12;
+    case TokenKind::KwAs: return 13;
     default: return 0;
     }
 }
@@ -148,11 +149,8 @@ Parser::DepthGuard::~DepthGuard() {
 }
 
 Parser::Parser(const std::vector<Token> &tokens, DiagnosticEngine &diags,
-               uint32_t initialDepth, bool allowLegacyBlocks,
-               bool suppressLegacyBlockWarning) noexcept
-    : tokens_(tokens), diags_(diags), depth_(initialDepth),
-      allowLegacyBlocks_(allowLegacyBlocks),
-      suppressLegacyBlockWarning_(suppressLegacyBlockWarning) {}
+               uint32_t initialDepth) noexcept
+    : tokens_(tokens), diags_(diags), depth_(initialDepth) {}
 
 const Token &Parser::peek(size_t offset) const noexcept {
     const size_t idx = pos_ + offset;
@@ -179,34 +177,6 @@ bool Parser::check(TokenKind kind) const noexcept {
 
 bool Parser::checkIdent(std::string_view text) const noexcept {
     return peek().kind == TokenKind::Ident && peek().text == text;
-}
-
-bool Parser::checkContextualEnd(size_t offset) const noexcept {
-    const Token &tok = peek(offset);
-    if (tok.kind != TokenKind::Ident || tok.text != "end") {
-        return false;
-    }
-    const Token &next = peek(offset + 1);
-    switch (next.kind) {
-    case TokenKind::Newline:
-    case TokenKind::Dedent:
-    case TokenKind::Eof:
-    case TokenKind::Semicolon:
-    case TokenKind::RBrace:
-    case TokenKind::RParen:
-    case TokenKind::RBracket:
-    case TokenKind::Comma:
-    case TokenKind::KwElif:
-    case TokenKind::KwElse:
-        return true;
-    default:
-        // Inside `{ ... }` brace blocks, `Newline` tokens are suppressed and `precededByNewline`
-        // marks line breaks; `end` followed by a new line (not an infix operator) is a terminator.
-        if (braceBlockDepth_ > 0 && groupingDepth_ == 0 && next.precededByNewline) {
-            return true;
-        }
-        return false;
-    }
 }
 
 bool Parser::isBraceNewlineBreak() const noexcept {
@@ -274,16 +244,13 @@ bool Parser::consumeLineEnd(const char *code, const char *message) {
         }
         return sawSemi;
     }
-    if (check(TokenKind::Dedent) || isAtEnd()) {
+    if (isAtEnd()) {
         return false;
     }
     if (braceBlockDepth_ > 0 && groupingDepth_ == 0) {
         if (check(TokenKind::RBrace) || peek().precededByNewline) {
             return false;
         }
-    }
-    if (checkContextualEnd()) {
-        return false;
     }
     diags_.error(code, message, peek().span);
     synchronizeLine();
@@ -301,7 +268,6 @@ bool Parser::isStmtEnd() const noexcept {
     }
     switch (peek().kind) {
     case TokenKind::Newline:
-    case TokenKind::Dedent:
     case TokenKind::Semicolon:
     case TokenKind::Eof:
     case TokenKind::KwElif:
@@ -337,19 +303,19 @@ std::string Parser::describeToken(const Token &tok) const {
 }
 
 void Parser::synchronizeTopLevel() noexcept {
-    int indentDepth = 0;
+    int braceDepth = 0;
     while (!isAtEnd()) {
-        if (check(TokenKind::Indent)) {
-            ++indentDepth;
+        if (check(TokenKind::LBrace)) {
+            ++braceDepth;
             advance();
             continue;
         }
-        if (check(TokenKind::Dedent)) {
-            if (indentDepth > 0) --indentDepth;
+        if (check(TokenKind::RBrace)) {
+            if (braceDepth > 0) --braceDepth;
             advance();
             continue;
         }
-        if (indentDepth == 0) {
+        if (braceDepth == 0) {
             switch (peek().kind) {
             case TokenKind::KwUse:
             case TokenKind::KwPub:
@@ -362,6 +328,7 @@ void Parser::synchronizeTopLevel() noexcept {
             case TokenKind::KwAttach:
             case TokenKind::KwConst:
             case TokenKind::KwStatic:
+            case TokenKind::KwStaticAssert:
                 return;
             default:
                 if (checkIdent("test") && peek(1).kind == TokenKind::StringLiteral) {
@@ -377,14 +344,6 @@ void Parser::synchronizeTopLevel() noexcept {
 void Parser::synchronizeLine() noexcept {
     bool consumedAny = false;
     while (!isAtEnd() && !check(TokenKind::Newline) && !check(TokenKind::Semicolon)) {
-        if (check(TokenKind::Dedent)) {
-            // Inside a brace block, a stray Dedent from mismatched delimiters must be consumed
-            // so the enclosing `{ ... }` loop always makes forward progress.
-            if (braceBlockDepth_ > 0 && !consumedAny) {
-                advance();
-            }
-            return;
-        }
         if (braceBlockDepth_ > 0 &&
             (check(TokenKind::RBrace) || (consumedAny && peek().precededByNewline))) {
             return;
@@ -402,8 +361,7 @@ bool Parser::looksLikeRecordLitAfter(size_t lbraceOffset, bool allowRecordLit) c
         return false;
     }
     size_t inner = lbraceOffset + 1;
-    while (peek(inner).kind == TokenKind::Newline || peek(inner).kind == TokenKind::Indent ||
-           peek(inner).kind == TokenKind::Dedent) {
+    while (peek(inner).kind == TokenKind::Newline) {
         ++inner;
     }
     const TokenKind after1 = peek(inner).kind;
@@ -541,7 +499,7 @@ bool Parser::looksLikeTupleDestruct() const noexcept {
         int bDepth = 0;
         int tpDepth = 0;
         while (peek(scan).kind != TokenKind::Eof && peek(scan).kind != TokenKind::Newline &&
-               peek(scan).kind != TokenKind::Dedent && peek(scan).kind != TokenKind::Semicolon &&
+               peek(scan).kind != TokenKind::Semicolon &&
                !(braceBlockDepth_ > 0 && groupingDepth_ == 0 && peek(scan).precededByNewline)) {
             const TokenKind k = peek(scan).kind;
             if (k == TokenKind::LBracket) ++bDepth;
@@ -584,8 +542,26 @@ bool Parser::looksLikeTypeArgs(size_t offset, bool allowRecordLit) const noexcep
                 return true;
             }
         }
-        if (k == TokenKind::LBracket && peek(idx + 1).kind == TokenKind::RBracket) {
-            return true;
+        if (k == TokenKind::LBracket) {
+            if (peek(idx + 1).kind == TokenKind::RBracket) {
+                return true;
+            }
+            // Fixed-size array type `[N]T`: balanced `[...]` followed by a type starter.
+            int bd = 1;
+            size_t j = idx + 1;
+            while (bd > 0 && peek(j).kind != TokenKind::Eof) {
+                if (peek(j).kind == TokenKind::LBracket) ++bd;
+                else if (peek(j).kind == TokenKind::RBracket) --bd;
+                ++j;
+            }
+            if (bd == 0) {
+                const TokenKind afterArr = peek(j).kind;
+                if (isTypeKeyword(afterArr) || afterArr == TokenKind::Ident ||
+                    afterArr == TokenKind::Star || afterArr == TokenKind::LBracket ||
+                    afterArr == TokenKind::LParen || afterArr == TokenKind::KwFunc) {
+                    return true;
+                }
+            }
         }
         if (k == TokenKind::KwZone) {
             return true;
@@ -611,6 +587,7 @@ bool Parser::looksLikeTypeArgs(size_t offset, bool allowRecordLit) const noexcep
     while (bracketDepth > 0 && peek(i).kind != TokenKind::Eof) {
         const TokenKind k = peek(i).kind;
         if (k == TokenKind::LBracket) {
+            if (bracketDepth == 1 && parenDepth == 0) ++elemCount;
             ++bracketDepth;
             if (bracketDepth == 2 && peek(i + 1).kind == TokenKind::RBracket) {
                 hasDefiniteTypeMarker = true;
@@ -619,6 +596,7 @@ bool Parser::looksLikeTypeArgs(size_t offset, bool allowRecordLit) const noexcep
             --bracketDepth;
             if (bracketDepth == 0) break;
         } else if (k == TokenKind::LParen) {
+            if (bracketDepth == 1 && parenDepth == 0) ++elemCount;
             ++parenDepth;
         } else if (k == TokenKind::RParen) {
             if (parenDepth > 0) --parenDepth;
@@ -690,6 +668,7 @@ bool Parser::canStartExpr(TokenKind kind) const noexcept {
     case TokenKind::KwLoop:
     case TokenKind::KwWhile:
     case TokenKind::KwFor:
+    case TokenKind::KwConst:
     case TokenKind::KwDo:
     case TokenKind::KwZone:
     case TokenKind::KwFunc:
@@ -836,6 +815,66 @@ bool Parser::parseHints(std::vector<ast::HintAttr> &out) {
         return name == "requires" || name == "ensures" || name == "invariant" ||
                name == "decreases";
     };
+    auto isShorthandContractAttr = [](std::string_view name) noexcept -> bool {
+        return name == "nonnull" || name == "bounds" || name == "disjoint";
+    };
+
+    // Desugar ergonomic shorthand verification contracts:
+    //   @nonnull(p)                -> @requires(valid_ptr(p))
+    //   @bounds(p, n)              -> @requires(valid_range(p, n))
+    //   @disjoint(p1, n1, p2, n2)  -> @requires(disjoint(p1, n1, p2, n2))
+    auto parseShorthandContractArg = [&](std::string &attrNameInOut,
+                                         std::shared_ptr<ast::Expr> &exprOut,
+                                         Span &endSpan, Span nameSpan) -> bool {
+        const std::string origName = attrNameInOut;
+        const char *predName = "valid_ptr";
+        size_t expectedArgs = 1;
+        if (origName == "bounds") {
+            predName = "valid_range";
+            expectedArgs = 2;
+        } else if (origName == "disjoint") {
+            predName = "disjoint";
+            expectedArgs = 4;
+        }
+        const std::string openMsg = "contract attribute '@" + origName + "' requires argument list '(...)'";
+        if (!expect(TokenKind::LParen, "E6003", openMsg.c_str())) {
+            return false;
+        }
+        std::vector<ast::ExprPtr> callArgs;
+        {
+            GroupingGuard gg(*this);
+            while (!isAtEnd() && !check(TokenKind::RParen)) {
+                ast::ExprPtr a = parseExpr();
+                if (!a) {
+                    while (!isAtEnd() && !check(TokenKind::RParen) && !check(TokenKind::Newline)) {
+                        advance();
+                    }
+                    (void)match(TokenKind::RParen);
+                    return false;
+                }
+                callArgs.push_back(std::move(a));
+                if (!match(TokenKind::Comma)) break;
+            }
+        }
+        const std::string closeMsg = "expected ')' after '@" + origName + "' contract arguments";
+        if (!expect(TokenKind::RParen, "E6003", closeMsg.c_str())) {
+            return false;
+        }
+        endSpan = previous().span;
+        if (callArgs.size() != expectedArgs) {
+            diags_.error("E6009",
+                         "'@" + origName + "' expects exactly " + std::to_string(expectedArgs) +
+                             " argument(s)",
+                         Span::merge(nameSpan, endSpan));
+            return false;
+        }
+        auto call = std::make_unique<ast::Expr>();
+        call->span = Span::merge(nameSpan, endSpan);
+        call->node = ast::CallExpr{{predName}, {nameSpan}, {}, std::move(callArgs), {}, {}};
+        attrNameInOut = "requires";
+        exprOut = std::shared_ptr<ast::Expr>(std::move(call));
+        return true;
+    };
 
     auto parseContractExprArg = [&](std::shared_ptr<ast::Expr> &exprOut, Span &endSpan,
                                     const std::string &attrName) -> bool {
@@ -901,6 +940,8 @@ bool Parser::parseHints(std::vector<ast::HintAttr> &out) {
                 Span endSp = hName.span;
                 if (isContractAttr(attr.name)) {
                     (void)parseContractExprArg(attr.exprArg, endSp, attr.name);
+                } else if (isShorthandContractAttr(attr.name)) {
+                    (void)parseShorthandContractArg(attr.name, attr.exprArg, endSp, hName.span);
                 } else {
                     (void)parseOptIntArg(attr.intArg, endSp);
                 }
@@ -917,6 +958,8 @@ bool Parser::parseHints(std::vector<ast::HintAttr> &out) {
             Span endSp = lbl.span;
             if (isContractAttr(attr.name)) {
                 (void)parseContractExprArg(attr.exprArg, endSp, attr.name);
+            } else if (isShorthandContractAttr(attr.name)) {
+                (void)parseShorthandContractArg(attr.name, attr.exprArg, endSp, lbl.span);
             } else {
                 (void)parseOptIntArg(attr.intArg, endSp);
             }
@@ -940,14 +983,6 @@ ast::Program Parser::parseProgram() {
             const Span hashSpan = advance().span;
             diags_.error("E1100", "unexpected '#' directive at top level", hashSpan);
             synchronizeLine();
-            skipLineSeparators();
-            continue;
-        }
-
-        if (check(TokenKind::Indent) || check(TokenKind::Dedent)) {
-            diags_.error("E1009", "unexpected indentation at top level", peek().span);
-            advance();
-            synchronizeTopLevel();
             skipLineSeparators();
             continue;
         }
@@ -989,6 +1024,17 @@ ast::Program Parser::parseProgram() {
             const Span startSpan = advance().span;
             if (auto imp = parseImportDecl(startSpan)) {
                 program.imports.push_back(std::move(*imp));
+            } else {
+                synchronizeTopLevel();
+            }
+            skipLineSeparators();
+            continue;
+        }
+
+        if (check(TokenKind::KwStaticAssert)) {
+            const Span startSpan = advance().span;
+            if (auto sa = parseStaticAssertDecl(startSpan)) {
+                program.staticAsserts.push_back(std::move(*sa));
             } else {
                 synchronizeTopLevel();
             }
@@ -1082,36 +1128,17 @@ ast::Program Parser::parseProgram() {
             }
             const CallingConv cc = *ccOpt;
 
-            // Block form: `extern "C": ...` (indent or `end`) OR `extern "C" { ... }` (braces)
-            if (check(TokenKind::Colon) || check(TokenKind::LBrace)) {
-                const bool isBraceExtern = match(TokenKind::LBrace);
-                bool isFlatEndExtern = false;
-                if (!isBraceExtern) {
-                    advance(); // ':'
-                    if (!expect(TokenKind::Newline, "E1002", "expected newline after 'extern:'")) {
-                        synchronizeTopLevel();
-                        skipLineSeparators();
-                        continue;
-                    }
-                    skipNewlines();
-                    if (check(TokenKind::Indent)) {
-                        advance();
-                    } else {
-                        isFlatEndExtern = true;
-                    }
-                }
-                std::optional<BraceBlockGuard> bg;
-                if (isBraceExtern) {
-                    bg.emplace(*this);
-                }
+            // Block form: `extern "C" { ... }`
+            if (check(TokenKind::Colon)) {
+                reportLegacyBlockSyntax(peek().span, "'extern' block");
+                synchronizeTopLevel();
+                skipLineSeparators();
+                continue;
+            }
+            if (match(TokenKind::LBrace)) {
+                BraceBlockGuard bg(*this);
                 auto atExternEnd = [&]() -> bool {
-                    if (isAtEnd()) return true;
-                    if (isBraceExtern) return check(TokenKind::RBrace);
-                    if (isFlatEndExtern) {
-                        return checkContextualEnd() || check(TokenKind::Dedent) ||
-                               check(TokenKind::RBrace);
-                    }
-                    return check(TokenKind::Dedent);
+                    return isAtEnd() || check(TokenKind::RBrace);
                 };
                 while (!atExternEnd()) {
                     skipLineSeparators();
@@ -1186,21 +1213,7 @@ ast::Program Parser::parseProgram() {
                     }
                     skipLineSeparators();
                 }
-                if (isBraceExtern) {
-                    bg.reset();
-                    expect(TokenKind::RBrace, "E1002", "expected '}' to close 'extern' block");
-                } else if (isFlatEndExtern) {
-                    if (checkContextualEnd()) {
-                        advance();
-                    } else {
-                        diags_.error("E1002", "expected 'end' to close 'extern' block", peek().span);
-                    }
-                } else {
-                    match(TokenKind::Dedent);
-                    if (checkContextualEnd()) {
-                        advance();
-                    }
-                }
+                expect(TokenKind::RBrace, "E1002", "expected '}' to close 'extern' block");
                 skipLineSeparators();
                 continue;
             }
@@ -1587,142 +1600,103 @@ std::optional<ast::RecordDecl> Parser::parseRecordDecl(bool isPub, bool isExtern
         return std::nullopt;
     }
 
-    const bool isBraceRecord = match(TokenKind::LBrace);
-    bool isFlatEndRecord = false;
-    if (isBraceRecord) {
-        decl.blockStyle = ast::BlockStyle::Braces;
-    } else if (!match(TokenKind::Colon)) {
-        // Opaque extern record or empty marker record: no `:` or `{` before newline/EOF.
+    if (check(TokenKind::Colon)) {
+        reportLegacyBlockSyntax(peek().span, "record declaration");
+        return std::nullopt;
+    }
+    if (!match(TokenKind::LBrace)) {
+        // Opaque extern record or empty marker record: no `{` before newline/EOF.
         if (isExtern && !isUnion) {
             decl.isOpaque = true;
         }
         decl.span = Span::merge(startSpan, previous().span);
-        consumeLineEnd("E1041", "expected ':', '{', or newline after record header");
+        consumeLineEnd("E1041", "expected '{' or newline after record header");
         return decl;
-    } else {
-        if (!expect(TokenKind::Newline, "E1041", "expected newline after ':' in record declaration")) {
-            return std::nullopt;
-        }
-        skipNewlines();
-        if (check(TokenKind::Indent)) {
-            advance();
-            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
-        } else {
-            isFlatEndRecord = true;
-            decl.blockStyle = ast::BlockStyle::End;
-            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
-        }
     }
-
-    std::optional<BraceBlockGuard> bg;
-    if (isBraceRecord) {
-        bg.emplace(*this);
-    }
-    auto atRecordEnd = [&]() -> bool {
-        if (isAtEnd()) return true;
-        if (isBraceRecord) return check(TokenKind::RBrace);
-        if (isFlatEndRecord) {
-            return checkContextualEnd() || check(TokenKind::Dedent) || check(TokenKind::RBrace);
-        }
-        return check(TokenKind::Dedent);
-    };
 
     std::vector<ast::FnDecl> inlineMethods;
-    while (!atRecordEnd()) {
-        skipLineSeparators();
-        if (atRecordEnd()) break;
-        if (match(TokenKind::KwPass)) {
-            consumeLineEnd("E1041", "expected newline after 'pass'");
-            continue;
-        }
+    {
+        BraceBlockGuard bg(*this);
+        while (!isAtEnd() && !check(TokenKind::RBrace)) {
+            skipLineSeparators();
+            if (isAtEnd() || check(TokenKind::RBrace)) break;
+            if (match(TokenKind::KwPass)) {
+                consumeLineEnd("E1041", "expected newline after 'pass'");
+                continue;
+            }
 
-        // Inline method: `[pub] [const] func ...`
-        std::vector<ast::HintAttr> mHints;
-        if (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
-            (void)parseHints(mHints);
-        }
-        const bool isMethodStart =
-            !mHints.empty() ||
-            check(TokenKind::KwFunc) ||
-            (check(TokenKind::KwConst) && peek(1).kind == TokenKind::KwFunc) ||
-            (check(TokenKind::KwPub) &&
-             (peek(1).kind == TokenKind::KwFunc ||
-              (peek(1).kind == TokenKind::KwConst && peek(2).kind == TokenKind::KwFunc)));
-        if (isMethodStart) {
-            const Span mStart = mHints.empty() ? peek().span : mHints.front().span;
-            const bool mPub = match(TokenKind::KwPub);
-            const bool mConst = match(TokenKind::KwConst);
-            if (!expect(TokenKind::KwFunc, "E6002",
-                        "expected 'func' after method optimization hint")) {
-                synchronizeLine();
+            // Inline method: `[pub] [const] func ...`
+            std::vector<ast::HintAttr> mHints;
+            if (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
+                (void)parseHints(mHints);
+            }
+            const bool isMethodStart =
+                !mHints.empty() ||
+                check(TokenKind::KwFunc) ||
+                (check(TokenKind::KwConst) && peek(1).kind == TokenKind::KwFunc) ||
+                (check(TokenKind::KwPub) &&
+                 (peek(1).kind == TokenKind::KwFunc ||
+                  (peek(1).kind == TokenKind::KwConst && peek(2).kind == TokenKind::KwFunc)));
+            if (isMethodStart) {
+                const Span mStart = mHints.empty() ? peek().span : mHints.front().span;
+                const bool mPub = match(TokenKind::KwPub);
+                const bool mConst = match(TokenKind::KwConst);
+                if (!expect(TokenKind::KwFunc, "E6002",
+                            "expected 'func' after method optimization hint")) {
+                    synchronizeLine();
+                    skipLineSeparators();
+                    continue;
+                }
+                if (auto fn = parseFnDecl(false, mPub, true, mConst, CallingConv::Stag, mStart)) {
+                    fn->hints = std::move(mHints);
+                    inlineMethods.push_back(std::move(*fn));
+                } else {
+                    synchronizeLine();
+                }
                 skipLineSeparators();
                 continue;
             }
-            if (auto fn = parseFnDecl(false, mPub, true, mConst, CallingConv::Stag, mStart)) {
-                fn->hints = std::move(mHints);
-                inlineMethods.push_back(std::move(*fn));
-            } else {
+
+            if (checkIdent("fn") || (check(TokenKind::KwPub) && peek(1).kind == TokenKind::Ident &&
+                                     peek(1).text == "fn")) {
+                reportLegacySyntax(peek().span, "fn", "'func'");
                 synchronizeLine();
+                continue;
             }
-            skipLineSeparators();
-            continue;
-        }
 
-        if (checkIdent("fn") || (check(TokenKind::KwPub) && peek(1).kind == TokenKind::Ident &&
-                                 peek(1).text == "fn")) {
-            reportLegacySyntax(peek().span, "fn", "'func'");
-            synchronizeLine();
-            continue;
-        }
-
-        // Field declaration: `name: Type`
-        if (!check(TokenKind::Ident)) {
-            diags_.error("E1042",
-                         "expected field name or method declaration inside record, found " +
-                             describeToken(peek()),
-                         peek().span);
-            synchronizeLine();
-            continue;
-        }
-        const Token fieldTok = advance();
-        if (!expect(TokenKind::Colon, "E1043", "expected ':' after field name")) {
-            synchronizeLine();
-            continue;
-        }
-        auto fieldType = parseType();
-        if (!fieldType) {
-            synchronizeLine();
-            continue;
-        }
-        ast::RecordFieldDecl field;
-        field.name = fieldTok.text;
-        field.nameSpan = fieldTok.span;
-        field.type = std::move(fieldType);
-        field.span = Span::merge(fieldTok.span, previous().span);
-        decl.fields.push_back(std::move(field));
-        const bool hadComma = match(TokenKind::Comma);
-        if (!hadComma || !isBraceRecord) {
-            consumeLineEnd("E1044", "expected newline after record field");
+            // Field declaration: `name: Type`
+            if (!check(TokenKind::Ident)) {
+                diags_.error("E1042",
+                             "expected field name or method declaration inside record, found " +
+                                 describeToken(peek()),
+                             peek().span);
+                synchronizeLine();
+                continue;
+            }
+            const Token fieldTok = advance();
+            if (!expect(TokenKind::Colon, "E1043", "expected ':' after field name")) {
+                synchronizeLine();
+                continue;
+            }
+            auto fieldType = parseType();
+            if (!fieldType) {
+                synchronizeLine();
+                continue;
+            }
+            ast::RecordFieldDecl field;
+            field.name = fieldTok.text;
+            field.nameSpan = fieldTok.span;
+            field.type = std::move(fieldType);
+            field.span = Span::merge(fieldTok.span, previous().span);
+            decl.fields.push_back(std::move(field));
+            const bool hadComma = match(TokenKind::Comma);
+            if (!hadComma) {
+                consumeLineEnd("E1044", "expected newline or ',' after record field");
+            }
         }
     }
-    if (isBraceRecord) {
-        bg.reset();
-        if (!expect(TokenKind::RBrace, "E1044", "expected '}' to close record declaration")) {
-            return std::nullopt;
-        }
-    } else if (isFlatEndRecord) {
-        if (checkContextualEnd()) {
-            advance();
-        } else {
-            diags_.error("E1044", "expected 'end' to close record declaration", peek().span);
-            return std::nullopt;
-        }
-    } else {
-        match(TokenKind::Dedent);
-        if (checkContextualEnd()) {
-            advance();
-            decl.blockStyle = ast::BlockStyle::End;
-        }
+    if (!expect(TokenKind::RBrace, "E1044", "expected '}' to close record declaration")) {
+        return std::nullopt;
     }
     decl.span = Span::merge(startSpan, previous().span);
 
@@ -1733,7 +1707,6 @@ std::optional<ast::RecordDecl> Parser::parseRecordDecl(bool isPub, bool isExtern
         inlineOn.typeParams = decl.typeParams;
         inlineOn.methods = std::move(inlineMethods);
         inlineOn.wasInline = true;
-        inlineOn.blockStyle = decl.blockStyle;
         inlineOn.span = decl.span;
         inlineMethodsOut.push_back(std::move(inlineOn));
     }
@@ -1756,158 +1729,118 @@ std::optional<ast::ChoiceDecl> Parser::parseChoiceDecl(bool isPub, Span startSpa
         return std::nullopt;
     }
 
-    const bool isBraceChoice = match(TokenKind::LBrace);
-    bool isFlatEndChoice = false;
-    if (isBraceChoice) {
-        decl.blockStyle = ast::BlockStyle::Braces;
-    } else {
-        if (!expect(TokenKind::Colon, "E1061", "expected ':' or '{' after choice header")) {
-            return std::nullopt;
-        }
-        if (!expect(TokenKind::Newline, "E1061", "expected newline after ':' in choice declaration")) {
-            return std::nullopt;
-        }
-        skipNewlines();
-        if (check(TokenKind::Indent)) {
-            advance();
-            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
-        } else {
-            isFlatEndChoice = true;
-            decl.blockStyle = ast::BlockStyle::End;
-            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
-        }
+    if (check(TokenKind::Colon)) {
+        reportLegacyBlockSyntax(peek().span, "choice declaration");
+        return std::nullopt;
     }
-
-    std::optional<BraceBlockGuard> bg;
-    if (isBraceChoice) {
-        bg.emplace(*this);
+    if (!expect(TokenKind::LBrace, "E1061", "expected '{' after choice header")) {
+        return std::nullopt;
     }
-    auto atChoiceEnd = [&]() -> bool {
-        if (isAtEnd()) return true;
-        if (isBraceChoice) return check(TokenKind::RBrace);
-        if (isFlatEndChoice) {
-            return checkContextualEnd() || check(TokenKind::Dedent) || check(TokenKind::RBrace);
-        }
-        return check(TokenKind::Dedent);
-    };
 
     std::vector<ast::FnDecl> inlineMethods;
-    while (!atChoiceEnd()) {
-        skipLineSeparators();
-        if (atChoiceEnd()) break;
-        if (match(TokenKind::KwPass)) {
-            consumeLineEnd("E1063", "expected newline after 'pass'");
-            continue;
-        }
+    {
+        BraceBlockGuard bg(*this);
+        while (!isAtEnd() && !check(TokenKind::RBrace)) {
+            skipLineSeparators();
+            if (isAtEnd() || check(TokenKind::RBrace)) break;
+            if (match(TokenKind::KwPass)) {
+                consumeLineEnd("E1063", "expected newline after 'pass'");
+                continue;
+            }
 
-        // Inline method: `[pub] [const] func ...`
-        std::vector<ast::HintAttr> mHints;
-        if (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
-            (void)parseHints(mHints);
-        }
-        const bool isMethodStart =
-            !mHints.empty() ||
-            check(TokenKind::KwFunc) ||
-            (check(TokenKind::KwConst) && peek(1).kind == TokenKind::KwFunc) ||
-            (check(TokenKind::KwPub) &&
-             (peek(1).kind == TokenKind::KwFunc ||
-              (peek(1).kind == TokenKind::KwConst && peek(2).kind == TokenKind::KwFunc)));
-        if (isMethodStart) {
-            const Span mStart = mHints.empty() ? peek().span : mHints.front().span;
-            const bool mPub = match(TokenKind::KwPub);
-            const bool mConst = match(TokenKind::KwConst);
-            if (!expect(TokenKind::KwFunc, "E6002",
-                        "expected 'func' after method optimization hint")) {
-                synchronizeLine();
+            // Inline method: `[pub] [const] func ...`
+            std::vector<ast::HintAttr> mHints;
+            if (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
+                (void)parseHints(mHints);
+            }
+            const bool isMethodStart =
+                !mHints.empty() ||
+                check(TokenKind::KwFunc) ||
+                (check(TokenKind::KwConst) && peek(1).kind == TokenKind::KwFunc) ||
+                (check(TokenKind::KwPub) &&
+                 (peek(1).kind == TokenKind::KwFunc ||
+                  (peek(1).kind == TokenKind::KwConst && peek(2).kind == TokenKind::KwFunc)));
+            if (isMethodStart) {
+                const Span mStart = mHints.empty() ? peek().span : mHints.front().span;
+                const bool mPub = match(TokenKind::KwPub);
+                const bool mConst = match(TokenKind::KwConst);
+                if (!expect(TokenKind::KwFunc, "E6002",
+                            "expected 'func' after method optimization hint")) {
+                    synchronizeLine();
+                    skipLineSeparators();
+                    continue;
+                }
+                if (auto fn = parseFnDecl(false, mPub, true, mConst, CallingConv::Stag, mStart)) {
+                    fn->hints = std::move(mHints);
+                    inlineMethods.push_back(std::move(*fn));
+                } else {
+                    synchronizeLine();
+                }
                 skipLineSeparators();
                 continue;
             }
-            if (auto fn = parseFnDecl(false, mPub, true, mConst, CallingConv::Stag, mStart)) {
-                fn->hints = std::move(mHints);
-                inlineMethods.push_back(std::move(*fn));
-            } else {
-                synchronizeLine();
-            }
-            skipLineSeparators();
-            continue;
-        }
 
-        if (!check(TokenKind::Ident)) {
-            diags_.error("E1062",
-                         "expected choice variant or method declaration, found " +
-                             describeToken(peek()),
-                         peek().span);
-            synchronizeLine();
-            continue;
-        }
-        const Token varTok = advance();
-        ast::ChoiceVariantDecl v;
-        v.name = varTok.text;
-        v.nameSpan = varTok.span;
-        v.kind = VariantKind::Unit;
-
-        if (match(TokenKind::LParen)) {
-            GroupingGuard gg(*this);
-            v.kind = VariantKind::Tuple;
-            v.tuplePayloadType = parseType();
-            if (!v.tuplePayloadType) {
+            if (!check(TokenKind::Ident)) {
+                diags_.error("E1062",
+                             "expected choice variant or method declaration, found " +
+                                 describeToken(peek()),
+                             peek().span);
                 synchronizeLine();
                 continue;
             }
-            if (!expect(TokenKind::RParen, "E1063", "expected ')' after tuple variant payload")) {
-                synchronizeLine();
-                continue;
-            }
-        } else if (match(TokenKind::LBrace)) {
-            GroupingGuard gg(*this);
-            v.kind = VariantKind::Record;
-            while (!isAtEnd() && !check(TokenKind::RBrace)) {
-                if (!check(TokenKind::Ident)) {
-                    diags_.error("E1042", "expected field name in record variant", peek().span);
-                    return std::nullopt;
-                }
-                const Token fTok = advance();
-                if (!expect(TokenKind::Colon, "E1043", "expected ':' after variant field name")) {
-                    return std::nullopt;
-                }
-                auto fTy = parseType();
-                if (!fTy) return std::nullopt;
-                v.fields.push_back(ast::RecordFieldDecl{
-                    fTok.text, fTok.span, std::move(fTy), Span::merge(fTok.span, previous().span)});
-                if (!match(TokenKind::Comma)) {
-                    break;
-                }
-            }
-            if (!expect(TokenKind::RBrace, "E1063", "expected '}' to close record variant fields")) {
-                return std::nullopt;
-            }
-        }
+            const Token varTok = advance();
+            ast::ChoiceVariantDecl v;
+            v.name = varTok.text;
+            v.nameSpan = varTok.span;
+            v.kind = VariantKind::Unit;
 
-        v.span = Span::merge(varTok.span, previous().span);
-        decl.variants.push_back(std::move(v));
-        const bool hadComma = match(TokenKind::Comma);
-        if (!hadComma || !isBraceChoice) {
-            consumeLineEnd("E1063", "expected newline after choice variant");
+            if (match(TokenKind::LParen)) {
+                GroupingGuard gg(*this);
+                v.kind = VariantKind::Tuple;
+                v.tuplePayloadType = parseType();
+                if (!v.tuplePayloadType) {
+                    synchronizeLine();
+                    continue;
+                }
+                if (!expect(TokenKind::RParen, "E1063", "expected ')' after tuple variant payload")) {
+                    synchronizeLine();
+                    continue;
+                }
+            } else if (match(TokenKind::LBrace)) {
+                GroupingGuard gg(*this);
+                v.kind = VariantKind::Record;
+                while (!isAtEnd() && !check(TokenKind::RBrace)) {
+                    if (!check(TokenKind::Ident)) {
+                        diags_.error("E1042", "expected field name in record variant", peek().span);
+                        return std::nullopt;
+                    }
+                    const Token fTok = advance();
+                    if (!expect(TokenKind::Colon, "E1043", "expected ':' after variant field name")) {
+                        return std::nullopt;
+                    }
+                    auto fTy = parseType();
+                    if (!fTy) return std::nullopt;
+                    v.fields.push_back(ast::RecordFieldDecl{
+                        fTok.text, fTok.span, std::move(fTy), Span::merge(fTok.span, previous().span)});
+                    if (!match(TokenKind::Comma)) {
+                        break;
+                    }
+                }
+                if (!expect(TokenKind::RBrace, "E1063", "expected '}' to close record variant fields")) {
+                    return std::nullopt;
+                }
+            }
+
+            v.span = Span::merge(varTok.span, previous().span);
+            decl.variants.push_back(std::move(v));
+            const bool hadComma = match(TokenKind::Comma);
+            if (!hadComma) {
+                consumeLineEnd("E1063", "expected newline or ',' after choice variant");
+            }
         }
     }
-    if (isBraceChoice) {
-        bg.reset();
-        if (!expect(TokenKind::RBrace, "E1063", "expected '}' to close choice declaration")) {
-            return std::nullopt;
-        }
-    } else if (isFlatEndChoice) {
-        if (checkContextualEnd()) {
-            advance();
-        } else {
-            diags_.error("E1063", "expected 'end' to close choice declaration", peek().span);
-            return std::nullopt;
-        }
-    } else {
-        match(TokenKind::Dedent);
-        if (checkContextualEnd()) {
-            advance();
-            decl.blockStyle = ast::BlockStyle::End;
-        }
+    if (!expect(TokenKind::RBrace, "E1063", "expected '}' to close choice declaration")) {
+        return std::nullopt;
     }
     decl.span = Span::merge(startSpan, previous().span);
 
@@ -1918,7 +1851,6 @@ std::optional<ast::ChoiceDecl> Parser::parseChoiceDecl(bool isPub, Span startSpa
         inlineOn.typeParams = decl.typeParams;
         inlineOn.methods = std::move(inlineMethods);
         inlineOn.wasInline = true;
-        inlineOn.blockStyle = decl.blockStyle;
         inlineOn.span = decl.span;
         inlineMethodsOut.push_back(std::move(inlineOn));
     }
@@ -1936,141 +1868,95 @@ std::optional<ast::TraitDecl> Parser::parseTraitDecl(bool isPub, Span startSpan)
     decl.name = nameTok.text;
     decl.nameSpan = nameTok.span;
 
-    // Disambiguate `trait Name:`, `trait Name { ... }`,
-    // `trait Name : Super1 + Super2:` / `trait Name : Super1 + Super2 { ... }`,
+    // Disambiguate `trait Name { ... }`, `trait Name : Super1 + Super2 { ... }`,
     // and `trait Marker` (empty marker trait).
     bool hasBody = false;
-    bool isBraceTrait = false;
     if (match(TokenKind::LBrace)) {
         hasBody = true;
-        isBraceTrait = true;
-        decl.blockStyle = ast::BlockStyle::Braces;
-    } else if (match(TokenKind::Colon)) {
+    } else if (check(TokenKind::Colon)) {
+        const Span colonSpan = advance().span;
         if (check(TokenKind::Newline) || isAtEnd()) {
+            reportLegacyBlockSyntax(colonSpan, "trait declaration");
+            return std::nullopt;
+        }
+        // Supertrait list!
+        while (true) {
+            auto tr = parseTraitRef();
+            if (!tr) return std::nullopt;
+            decl.supertraits.push_back(std::move(*tr));
+            if (!match(TokenKind::Plus)) break;
+        }
+        if (match(TokenKind::LBrace)) {
             hasBody = true;
-        } else {
-            // Supertrait list!
-            while (true) {
-                auto tr = parseTraitRef();
-                if (!tr) return std::nullopt;
-                decl.supertraits.push_back(std::move(*tr));
-                if (!match(TokenKind::Plus)) break;
-            }
-            if (match(TokenKind::LBrace)) {
-                hasBody = true;
-                isBraceTrait = true;
-                decl.blockStyle = ast::BlockStyle::Braces;
-            } else if (match(TokenKind::Colon)) {
-                hasBody = true;
-            }
+        } else if (check(TokenKind::Colon)) {
+            reportLegacyBlockSyntax(peek().span, "trait declaration");
+            return std::nullopt;
         }
     }
 
     if (!hasBody) {
         decl.span = Span::merge(startSpan, previous().span);
-        consumeLineEnd("E1067", "expected ':', '{', or newline after trait header");
+        consumeLineEnd("E1067", "expected '{' or newline after trait header");
         return decl;
     }
 
-    bool isFlatEndTrait = false;
-    if (!isBraceTrait) {
-        if (!expect(TokenKind::Newline, "E1067", "expected newline after ':' in trait declaration")) {
-            return std::nullopt;
-        }
-        skipNewlines();
-        if (check(TokenKind::Indent)) {
-            advance();
-            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
-        } else {
-            isFlatEndTrait = true;
-            decl.blockStyle = ast::BlockStyle::End;
-            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
-        }
-    }
-
-    std::optional<BraceBlockGuard> bg;
-    if (isBraceTrait) {
-        bg.emplace(*this);
-    }
-    auto atTraitEnd = [&]() -> bool {
-        if (isAtEnd()) return true;
-        if (isBraceTrait) return check(TokenKind::RBrace);
-        if (isFlatEndTrait) {
-            return checkContextualEnd() || check(TokenKind::Dedent) || check(TokenKind::RBrace);
-        }
-        return check(TokenKind::Dedent);
-    };
-
-    while (!atTraitEnd()) {
-        skipLineSeparators();
-        if (atTraitEnd()) break;
-        if (match(TokenKind::KwPass)) {
-            consumeLineEnd("E1067", "expected newline after 'pass'");
-            continue;
-        }
-        if (matchIdent("type")) {
-            const Span tStart = previous().span;
-            if (!check(TokenKind::Ident)) {
-                diags_.error("E1068", "expected associated type name after 'type'", peek().span);
-                synchronizeLine();
+    {
+        BraceBlockGuard bg(*this);
+        while (!isAtEnd() && !check(TokenKind::RBrace)) {
+            skipLineSeparators();
+            if (isAtEnd() || check(TokenKind::RBrace)) break;
+            if (match(TokenKind::KwPass)) {
+                consumeLineEnd("E1067", "expected newline after 'pass'");
                 continue;
             }
-            const Token atName = advance();
-            ast::AssocTypeDecl at;
-            at.name = atName.text;
-            at.nameSpan = atName.span;
-            if (match(TokenKind::Eq)) {
-                at.defaultType = parseType();
-                if (!at.defaultType) {
+            if (matchIdent("type")) {
+                const Span tStart = previous().span;
+                if (!check(TokenKind::Ident)) {
+                    diags_.error("E1068", "expected associated type name after 'type'", peek().span);
                     synchronizeLine();
                     continue;
                 }
+                const Token atName = advance();
+                ast::AssocTypeDecl at;
+                at.name = atName.text;
+                at.nameSpan = atName.span;
+                if (match(TokenKind::Eq)) {
+                    at.defaultType = parseType();
+                    if (!at.defaultType) {
+                        synchronizeLine();
+                        continue;
+                    }
+                }
+                at.span = Span::merge(tStart, previous().span);
+                decl.assocTypes.push_back(std::move(at));
+                consumeLineEnd("E1068", "expected newline after associated type declaration");
+                continue;
             }
-            at.span = Span::merge(tStart, previous().span);
-            decl.assocTypes.push_back(std::move(at));
-            consumeLineEnd("E1068", "expected newline after associated type declaration");
-            continue;
-        }
 
-        const Span mStart = peek().span;
-        const bool mPub = match(TokenKind::KwPub);
-        const bool mConst = match(TokenKind::KwConst);
-        if (match(TokenKind::KwFunc)) {
-            if (auto fn = parseFnDecl(false, mPub, true, mConst, CallingConv::Stag, mStart, true)) {
-                decl.methods.push_back(std::move(*fn));
+            const Span mStart = peek().span;
+            const bool mPub = match(TokenKind::KwPub);
+            const bool mConst = match(TokenKind::KwConst);
+            if (match(TokenKind::KwFunc)) {
+                if (auto fn = parseFnDecl(false, mPub, true, mConst, CallingConv::Stag, mStart, true)) {
+                    decl.methods.push_back(std::move(*fn));
+                } else {
+                    synchronizeLine();
+                }
+            } else if (checkIdent("fn")) {
+                reportLegacySyntax(advance().span, "fn", "'func'");
+                synchronizeLine();
             } else {
+                diags_.error("E1069",
+                             "expected 'func' or 'type' inside trait body, found " +
+                                 describeToken(peek()),
+                             peek().span);
                 synchronizeLine();
             }
-        } else if (checkIdent("fn")) {
-            reportLegacySyntax(advance().span, "fn", "'func'");
-            synchronizeLine();
-        } else {
-            diags_.error("E1069",
-                         "expected 'func' or 'type' inside trait body, found " +
-                             describeToken(peek()),
-                         peek().span);
-            synchronizeLine();
+            skipLineSeparators();
         }
-        skipLineSeparators();
     }
-    if (isBraceTrait) {
-        bg.reset();
-        if (!expect(TokenKind::RBrace, "E1067", "expected '}' to close trait declaration")) {
-            return std::nullopt;
-        }
-    } else if (isFlatEndTrait) {
-        if (checkContextualEnd()) {
-            advance();
-        } else {
-            diags_.error("E1067", "expected 'end' to close trait declaration", peek().span);
-            return std::nullopt;
-        }
-    } else {
-        match(TokenKind::Dedent);
-        if (checkContextualEnd()) {
-            advance();
-            decl.blockStyle = ast::BlockStyle::End;
-        }
+    if (!expect(TokenKind::RBrace, "E1067", "expected '}' to close trait declaration")) {
+        return std::nullopt;
     }
     decl.span = Span::merge(startSpan, previous().span);
     return decl;
@@ -2082,7 +1968,7 @@ std::optional<ast::OnDecl> Parser::parseAttachDecl(Span startSpan) {
         return std::nullopt;
     }
 
-    // Target type may be an Ident or a primitive type keyword (e.g. `attach i64 : Show:`)
+    // Target type may be an Ident or a primitive type keyword (e.g. `attach i64 : Show { ... }`)
     if (check(TokenKind::Ident) || isTypeKeyword(peek().kind)) {
         const Token tTok = advance();
         decl.targetType = tTok.text;
@@ -2092,7 +1978,7 @@ std::optional<ast::OnDecl> Parser::parseAttachDecl(Span startSpan) {
         return std::nullopt;
     }
 
-    // Optional type args on target type (e.g. `attach[T] List[T]:` or `attach[T] List[T] : Eq:`)
+    // Optional type args on target type (e.g. `attach[T] List[T] { ... }` or `attach[T] List[T] : Eq { ... }`)
     if (check(TokenKind::LBracket)) {
         std::vector<ast::GenericParam> targetParams;
         if (!parseTypeParamList(targetParams)) {
@@ -2103,136 +1989,96 @@ std::optional<ast::OnDecl> Parser::parseAttachDecl(Span startSpan) {
         }
     }
 
-    bool isBraceAttach = false;
-    bool isFlatEndAttach = false;
-    if (match(TokenKind::LBrace)) {
-        isBraceAttach = true;
-        decl.blockStyle = ast::BlockStyle::Braces;
-    } else {
-        // Disambiguate `attach Type:` vs `attach Type : Trait:` / `attach Type : Trait { ... }`
-        if (!expect(TokenKind::Colon, "E1046", "expected ':' or '{' after target type in 'attach'")) {
-            return std::nullopt;
-        }
-        if (!check(TokenKind::Newline) && !isAtEnd()) {
+    if (!match(TokenKind::LBrace)) {
+        if (check(TokenKind::Colon)) {
+            const Span colonSpan = advance().span;
+            if (check(TokenKind::Newline) || isAtEnd()) {
+                reportLegacyBlockSyntax(colonSpan, "'attach' declaration");
+                return std::nullopt;
+            }
             auto tr = parseTraitRef();
             if (!tr) return std::nullopt;
             decl.forTrait = std::move(*tr);
-            if (match(TokenKind::LBrace)) {
-                isBraceAttach = true;
-                decl.blockStyle = ast::BlockStyle::Braces;
-            } else if (!expect(TokenKind::Colon, "E1046",
-                               "expected ':' or '{' after trait name in 'attach'")) {
+            if (check(TokenKind::Colon)) {
+                reportLegacyBlockSyntax(peek().span, "'attach' declaration");
                 return std::nullopt;
             }
-        }
-    }
-
-    if (!isBraceAttach) {
-        if (!expect(TokenKind::Newline, "E1046", "expected newline after ':' in 'attach'")) {
-            return std::nullopt;
-        }
-        skipNewlines();
-        if (check(TokenKind::Indent)) {
-            advance();
-            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
+            if (!expect(TokenKind::LBrace, "E1046",
+                        "expected '{' after trait name in 'attach'")) {
+                return std::nullopt;
+            }
         } else {
-            isFlatEndAttach = true;
-            decl.blockStyle = ast::BlockStyle::End;
-            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
-        }
-    }
-
-    std::optional<BraceBlockGuard> bg;
-    if (isBraceAttach) {
-        bg.emplace(*this);
-    }
-    auto atAttachEnd = [&]() -> bool {
-        if (isAtEnd()) return true;
-        if (isBraceAttach) return check(TokenKind::RBrace);
-        if (isFlatEndAttach) {
-            return checkContextualEnd() || check(TokenKind::Dedent) || check(TokenKind::RBrace);
-        }
-        return check(TokenKind::Dedent);
-    };
-
-    while (!atAttachEnd()) {
-        skipLineSeparators();
-        if (atAttachEnd()) break;
-        if (match(TokenKind::KwPass)) {
-            consumeLineEnd("E1047", "expected newline after 'pass'");
-            continue;
-        }
-        if (matchIdent("type")) {
-            const Span tStart = previous().span;
-            if (!check(TokenKind::Ident)) {
-                diags_.error("E1068", "expected associated type name after 'type'", peek().span);
-                synchronizeLine();
-                continue;
-            }
-            const Token atName = advance();
-            if (!expect(TokenKind::Eq, "E1068", "expected '=' in associated type binding")) {
-                synchronizeLine();
-                continue;
-            }
-            auto ty = parseType();
-            if (!ty) {
-                synchronizeLine();
-                continue;
-            }
-            ast::AssocTypeDecl at;
-            at.name = atName.text;
-            at.nameSpan = atName.span;
-            at.defaultType = std::move(ty);
-            at.span = Span::merge(tStart, previous().span);
-            decl.assocTypes.push_back(std::move(at));
-            consumeLineEnd("E1068", "expected newline after associated type binding");
-            continue;
-        }
-
-        std::vector<ast::HintAttr> mHints;
-        if (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
-            (void)parseHints(mHints);
-        }
-        const Span mStart = mHints.empty() ? peek().span : mHints.front().span;
-        const bool mPub = match(TokenKind::KwPub);
-        const bool mConst = match(TokenKind::KwConst);
-        if (match(TokenKind::KwFunc)) {
-            if (auto fn = parseFnDecl(false, mPub, true, mConst, CallingConv::Stag, mStart)) {
-                fn->hints = std::move(mHints);
-                decl.methods.push_back(std::move(*fn));
-            } else {
-                synchronizeLine();
-            }
-        } else if (checkIdent("fn")) {
-            reportLegacySyntax(advance().span, "fn", "'func'");
-            synchronizeLine();
-        } else {
-            diags_.error("E1047",
-                         "expected 'func' or 'type' inside 'attach' block, found " +
-                             describeToken(peek()),
+            diags_.error("E1046", "expected '{' or ': Trait {' after target type in 'attach'",
                          peek().span);
-            synchronizeLine();
+            return std::nullopt;
         }
-        skipLineSeparators();
     }
-    if (isBraceAttach) {
-        bg.reset();
-        if (!expect(TokenKind::RBrace, "E1046", "expected '}' to close 'attach' block")) {
-            return std::nullopt;
+
+    {
+        BraceBlockGuard bg(*this);
+        while (!isAtEnd() && !check(TokenKind::RBrace)) {
+            skipLineSeparators();
+            if (isAtEnd() || check(TokenKind::RBrace)) break;
+            if (match(TokenKind::KwPass)) {
+                consumeLineEnd("E1047", "expected newline after 'pass'");
+                continue;
+            }
+            if (matchIdent("type")) {
+                const Span tStart = previous().span;
+                if (!check(TokenKind::Ident)) {
+                    diags_.error("E1068", "expected associated type name after 'type'", peek().span);
+                    synchronizeLine();
+                    continue;
+                }
+                const Token atName = advance();
+                if (!expect(TokenKind::Eq, "E1068", "expected '=' in associated type binding")) {
+                    synchronizeLine();
+                    continue;
+                }
+                auto ty = parseType();
+                if (!ty) {
+                    synchronizeLine();
+                    continue;
+                }
+                ast::AssocTypeDecl at;
+                at.name = atName.text;
+                at.nameSpan = atName.span;
+                at.defaultType = std::move(ty);
+                at.span = Span::merge(tStart, previous().span);
+                decl.assocTypes.push_back(std::move(at));
+                consumeLineEnd("E1068", "expected newline after associated type binding");
+                continue;
+            }
+
+            std::vector<ast::HintAttr> mHints;
+            if (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
+                (void)parseHints(mHints);
+            }
+            const Span mStart = mHints.empty() ? peek().span : mHints.front().span;
+            const bool mPub = match(TokenKind::KwPub);
+            const bool mConst = match(TokenKind::KwConst);
+            if (match(TokenKind::KwFunc)) {
+                if (auto fn = parseFnDecl(false, mPub, true, mConst, CallingConv::Stag, mStart)) {
+                    fn->hints = std::move(mHints);
+                    decl.methods.push_back(std::move(*fn));
+                } else {
+                    synchronizeLine();
+                }
+            } else if (checkIdent("fn")) {
+                reportLegacySyntax(advance().span, "fn", "'func'");
+                synchronizeLine();
+            } else {
+                diags_.error("E1047",
+                             "expected 'func' or 'type' inside 'attach' block, found " +
+                                 describeToken(peek()),
+                             peek().span);
+                synchronizeLine();
+            }
+            skipLineSeparators();
         }
-    } else if (isFlatEndAttach) {
-        if (checkContextualEnd()) {
-            advance();
-        } else {
-            diags_.error("E1046", "expected 'end' to close 'attach' block", peek().span);
-            return std::nullopt;
-        }
-    } else {
-        match(TokenKind::Dedent);
-        if (checkContextualEnd()) {
-            advance();
-            decl.blockStyle = ast::BlockStyle::End;
-        }
+    }
+    if (!expect(TokenKind::RBrace, "E1046", "expected '}' to close 'attach' block")) {
+        return std::nullopt;
     }
     decl.span = Span::merge(startSpan, previous().span);
     return decl;
@@ -2386,9 +2232,8 @@ std::optional<ast::FnDecl> Parser::parseFnDecl(bool isExtern, bool isPub, bool a
     }
 
     if ((isExtern || allowBodyless) &&
-        (check(TokenKind::Newline) || check(TokenKind::Dedent) ||
-         check(TokenKind::Semicolon) || check(TokenKind::RBrace) ||
-         isBraceNewlineBreak() || checkContextualEnd() || isAtEnd())) {
+        (check(TokenKind::Newline) || check(TokenKind::Semicolon) ||
+         check(TokenKind::RBrace) || isBraceNewlineBreak() || isAtEnd())) {
         fn.span = Span::merge(startSpan, previous().span);
         fn.hasSemicolon = consumeLineEnd("E1008", "expected newline after function declaration");
         return fn;
@@ -2421,6 +2266,31 @@ ast::TypeExprPtr Parser::parseType() {
     DepthGuard dg(*this, peek().span);
     if (!dg.ok) return nullptr;
 
+    auto first = parsePrimaryType();
+    if (!first) return nullptr;
+
+    if (!check(TokenKind::Pipe)) {
+        return first;
+    }
+
+    const Span startSpan = first->span;
+    std::vector<ast::TypeExprPtr> members;
+    members.push_back(std::move(first));
+    while (match(TokenKind::Pipe)) {
+        auto nextTy = parsePrimaryType();
+        if (!nextTy) return nullptr;
+        members.push_back(std::move(nextTy));
+    }
+    auto uTy = std::make_unique<ast::TypeExpr>();
+    uTy->span = Span::merge(startSpan, members.back()->span);
+    uTy->node = ast::ErrorUnionTypeExpr{std::move(members)};
+    return uTy;
+}
+
+ast::TypeExprPtr Parser::parsePrimaryType() {
+    DepthGuard dg(*this, peek().span);
+    if (!dg.ok) return nullptr;
+
     const Span startSpan = peek().span;
 
     // Reject legacy `^T` pointer type with migration hint
@@ -2432,7 +2302,7 @@ ast::TypeExprPtr Parser::parseType() {
     // Pointer type: `*T` or `*mut T`
     if (match(TokenKind::Star)) {
         const bool isMut = match(TokenKind::KwMut);
-        auto pointee = parseType();
+        auto pointee = parsePrimaryType();
         if (!pointee) return nullptr;
         auto ty = std::make_unique<ast::TypeExpr>();
         ty->span = Span::merge(startSpan, pointee->span);
@@ -2445,7 +2315,7 @@ ast::TypeExprPtr Parser::parseType() {
         GroupingGuard gg(*this);
         if (match(TokenKind::RBracket)) {
             const bool isMut = match(TokenKind::KwMut);
-            auto elem = parseType();
+            auto elem = parsePrimaryType();
             if (!elem) return nullptr;
             auto ty = std::make_unique<ast::TypeExpr>();
             ty->span = Span::merge(startSpan, elem->span);
@@ -2458,7 +2328,7 @@ ast::TypeExprPtr Parser::parseType() {
         if (!expect(TokenKind::RBracket, "E1022", "expected ']' in array type")) {
             return nullptr;
         }
-        auto elem = parseType();
+        auto elem = parsePrimaryType();
         if (!elem) return nullptr;
         auto ty = std::make_unique<ast::TypeExpr>();
         ty->span = Span::merge(startSpan, elem->span);
@@ -2546,7 +2416,7 @@ ast::TypeExprPtr Parser::parseType() {
                     return nullptr;
                 }
             }
-            auto elem = parseType();
+            auto elem = parsePrimaryType();
             if (!elem) return nullptr;
             auto ty = std::make_unique<ast::TypeExpr>();
             ty->span = Span::merge(startSpan, elem->span);
@@ -2628,182 +2498,39 @@ ast::TypeExprPtr Parser::parseType() {
     return nullptr;
 }
 
-uint32_t Parser::columnOfSpanStart(uint32_t offset) const noexcept {
-    if (tokens_.empty()) return 0;
-    size_t idx = pos_ < tokens_.size() ? pos_ : tokens_.size() - 1;
-    while (idx > 0 && tokens_[idx].span.begin > offset) {
-        --idx;
-    }
-    while (idx > 0 && !tokens_[idx].precededByNewline &&
-           tokens_[idx - 1].kind != TokenKind::Newline &&
-           tokens_[idx - 1].kind != TokenKind::Indent &&
-           tokens_[idx - 1].kind != TokenKind::Dedent) {
-        --idx;
-    }
-    return tokens_[idx].column;
-}
-
-void Parser::warnNonBraceBlock(Span span, ast::BlockStyle style) {
-    if (warnedNonBraceBlock_ || style == ast::BlockStyle::Braces) {
-        return;
-    }
-    const char *kindDesc =
-        (style == ast::BlockStyle::End) ? "'end'-terminated" : "indentation-based";
-    if (!allowLegacyBlocks_) {
-        warnedNonBraceBlock_ = true;
-        diags_.error(
-            "E1090",
-            std::string("non-brace block syntax (") + kindDesc +
-                ") is rejected by default; brace-delimited '{ ... }' is the official Stag block syntax",
-            span, {},
-            {"run 'stagc --fmt-experimental -i <file>' to automatically convert legacy blocks to '{ ... }'",
-             "pass '--allow-legacy-blocks' to permit legacy indentation/'end' blocks "
-             "(new compiler features are brace-only and not guaranteed to work with legacy blocks)"});
-        return;
-    }
-    if (suppressLegacyBlockWarning_) {
-        return;
-    }
-    warnedNonBraceBlock_ = true;
-    diags_.warning(
-        "W1001",
-        std::string("non-brace block syntax (") + kindDesc +
-            ") is a legacy compatibility mode; new Stag compiler features only support '{ ... }' braces",
+void Parser::reportLegacyBlockSyntax(Span span, const char *context) {
+    diags_.error(
+        "E1090",
+        std::string("non-brace block syntax (':' / indentation / 'end') is not valid in ") +
+            context + "; official Stag syntax requires brace-delimited '{ ... }' blocks",
         span, {},
-        {"run 'stagc --fmt-experimental -i <file>' to convert legacy blocks to official '{ ... }' syntax",
-         "indentation and 'end' block forms are frozen and carry no forward-compatibility guarantee"});
+        {"use '{ ... }' braces to delimit the block body",
+         "run 'stagc --fmt-experimental --migrate-legacy -i <file>' for one-way migration of legacy files"});
 }
 
 std::unique_ptr<ast::BlockExpr> Parser::parseSuiteBlock(Span headerSpan, const char *context,
-                                                        bool consumeTrailingEnd,
                                                         bool allowInlineColon) {
     if (check(TokenKind::LBrace)) {
         return parseBraceBlock(headerSpan);
     }
-    if (!expect(TokenKind::Colon, "E1011",
-                (std::string("expected ':' or '{' to start ") + context).c_str())) {
-        return nullptr;
-    }
-    if (check(TokenKind::Newline)) {
-        advance();
-        skipNewlines();
-        if (check(TokenKind::Indent)) {
-            auto blk = parseIndentedBlock(headerSpan);
-            if (!blk) return nullptr;
-            if (consumeTrailingEnd && checkContextualEnd()) {
-                const Token endTok = advance();
-                blk->span = Span::merge(headerSpan, endTok.span);
-                blk->blockStyle = ast::BlockStyle::End;
-                skipLineSeparators();
-            }
-            warnNonBraceBlock(headerSpan, blk->blockStyle);
-            return blk;
+    if (check(TokenKind::Colon)) {
+        const Span colonSpan = peek().span;
+        if (!allowInlineColon) {
+            reportLegacyBlockSyntax(colonSpan, context);
+            return nullptr;
         }
-        auto blk = parseEndBlock(headerSpan, !consumeTrailingEnd);
-        if (blk) {
-            warnNonBraceBlock(headerSpan, ast::BlockStyle::End);
+        advance(); // ':'
+        if (check(TokenKind::LBrace)) {
+            return parseBraceBlock(headerSpan);
         }
-        return blk;
-    }
-    if (isBraceNewlineBreak()) {
-        const uint32_t headerCol = columnOfSpanStart(headerSpan.begin);
-        const uint32_t bodyCol = peek().column;
-        if (bodyCol > headerCol) {
-            auto blk = parseBraceIndentedBlock(headerSpan, bodyCol);
-            if (!blk) return nullptr;
-            if (consumeTrailingEnd && checkContextualEnd()) {
-                const Token endTok = advance();
-                blk->span = Span::merge(headerSpan, endTok.span);
-                blk->blockStyle = ast::BlockStyle::End;
-                skipLineSeparators();
-            }
-            warnNonBraceBlock(headerSpan, blk->blockStyle);
-            return blk;
+        if (check(TokenKind::Newline) || isBraceNewlineBreak() || isAtEnd()) {
+            reportLegacyBlockSyntax(colonSpan, context);
+            return nullptr;
         }
-        auto blk = parseEndBlock(headerSpan, !consumeTrailingEnd);
-        if (blk) {
-            warnNonBraceBlock(headerSpan, ast::BlockStyle::End);
-        }
-        return blk;
+        return parseInlineBlock(headerSpan);
     }
-    auto blk = parseInlineBlock(headerSpan);
-    if (!blk) return nullptr;
-    if (consumeTrailingEnd && checkContextualEnd()) {
-        const Token endTok = advance();
-        blk->span = Span::merge(headerSpan, endTok.span);
-        blk->blockStyle = ast::BlockStyle::End;
-    }
-    if (!allowInlineColon || blk->blockStyle == ast::BlockStyle::End) {
-        warnNonBraceBlock(headerSpan, blk->blockStyle);
-    }
-    return blk;
-}
-
-std::unique_ptr<ast::BlockExpr> Parser::parseBraceIndentedBlock(Span startSpan, uint32_t bodyCol) {
-    DepthGuard dg(*this, peek().span);
-    if (!dg.ok) return nullptr;
-
-    auto block = std::make_unique<ast::BlockExpr>();
-    block->blockStyle = ast::BlockStyle::Indent;
-    auto atEnd = [&]() -> bool {
-        if (isAtEnd() || check(TokenKind::RBrace)) return true;
-        if (peek().precededByNewline && peek().column < bodyCol) return true;
-        return false;
-    };
-    while (!atEnd()) {
-        skipLineSeparators();
-        if (atEnd()) break;
-        const size_t before = pos_;
-        parseStmtIntoBlock(*block);
-        if (pos_ == before && !atEnd()) {
-            advance();
-        }
-    }
-    block->span = Span::merge(startSpan, previous().span);
-    if (!block->stmts.empty()) {
-        auto &last = block->stmts.back();
-        if (auto *es = std::get_if<ast::ExprStmt>(&last->node)) {
-            if (!es->hasSemicolon && es->expr) {
-                block->tail = std::move(es->expr);
-                block->stmts.pop_back();
-            }
-        }
-    }
-    return block;
-}
-
-std::unique_ptr<ast::BlockExpr> Parser::parseIndentedBlock(Span startSpan) {
-    DepthGuard dg(*this, peek().span);
-    if (!dg.ok) return nullptr;
-
-    if (!expect(TokenKind::Indent, "E1011", "expected indented block")) {
-        return nullptr;
-    }
-    auto block = std::make_unique<ast::BlockExpr>();
-    block->blockStyle = ast::BlockStyle::Indent;
-    while (!isAtEnd() && !check(TokenKind::Dedent)) {
-        skipLineSeparators();
-        if (check(TokenKind::Dedent) || isAtEnd()) break;
-        const size_t before = pos_;
-        parseStmtIntoBlock(*block);
-        if (pos_ == before && !isAtEnd() && !check(TokenKind::Dedent)) {
-            advance();
-        }
-    }
-    const Span endSpan = check(TokenKind::Dedent) ? advance().span : previous().span;
-    block->span = Span::merge(startSpan, endSpan);
-
-    // Promote last non-semicolon expression statement to block tail value.
-    if (!block->stmts.empty()) {
-        auto &last = block->stmts.back();
-        if (auto *es = std::get_if<ast::ExprStmt>(&last->node)) {
-            if (!es->hasSemicolon && es->expr) {
-                block->tail = std::move(es->expr);
-                block->stmts.pop_back();
-            }
-        }
-    }
-    return block;
+    diags_.error("E1011", std::string("expected '{' to start ") + context, peek().span);
+    return nullptr;
 }
 
 std::unique_ptr<ast::BlockExpr> Parser::parseBraceBlock(Span startSpan) {
@@ -2814,7 +2541,6 @@ std::unique_ptr<ast::BlockExpr> Parser::parseBraceBlock(Span startSpan) {
         return nullptr;
     }
     auto block = std::make_unique<ast::BlockExpr>();
-    block->blockStyle = ast::BlockStyle::Braces;
     {
         BraceBlockGuard bg(*this);
         while (!isAtEnd() && !check(TokenKind::RBrace)) {
@@ -2845,70 +2571,23 @@ std::unique_ptr<ast::BlockExpr> Parser::parseBraceBlock(Span startSpan) {
     return block;
 }
 
-std::unique_ptr<ast::BlockExpr> Parser::parseEndBlock(Span startSpan, bool stopAtElifElse) {
-    DepthGuard dg(*this, peek().span);
-    if (!dg.ok) return nullptr;
-
-    auto block = std::make_unique<ast::BlockExpr>();
-    block->blockStyle = ast::BlockStyle::End;
-    auto atEnd = [&]() -> bool {
-        if (isAtEnd() || check(TokenKind::Dedent) || check(TokenKind::RBrace)) return true;
-        if (checkContextualEnd()) return true;
-        if (stopAtElifElse && (check(TokenKind::KwElif) || check(TokenKind::KwElse))) return true;
-        return false;
-    };
-    while (!atEnd()) {
-        skipLineSeparators();
-        if (atEnd()) break;
-        const size_t before = pos_;
-        parseStmtIntoBlock(*block);
-        if (pos_ == before && !atEnd()) {
-            advance();
-        }
-    }
-    if (!stopAtElifElse) {
-        if (checkContextualEnd()) {
-            const Token endTok = advance();
-            block->span = Span::merge(startSpan, endTok.span);
-            skipLineSeparators();
-        } else {
-            diags_.error("E1011", "expected indented block or 'end' to close block", peek().span);
-            return nullptr;
-        }
-    } else {
-        block->span = Span::merge(startSpan, previous().span);
-    }
-
-    if (!block->stmts.empty()) {
-        auto &last = block->stmts.back();
-        if (auto *es = std::get_if<ast::ExprStmt>(&last->node)) {
-            if (!es->hasSemicolon && es->expr) {
-                block->tail = std::move(es->expr);
-                block->stmts.pop_back();
-            }
-        }
-    }
-    return block;
-}
-
 std::unique_ptr<ast::BlockExpr> Parser::parseInlineBlock(Span startSpan) {
     DepthGuard dg(*this, peek().span);
     if (!dg.ok) return nullptr;
 
     auto block = std::make_unique<ast::BlockExpr>();
-    block->blockStyle = ast::BlockStyle::Indent;
-    while (!isAtEnd() && !check(TokenKind::Newline) && !check(TokenKind::Dedent) &&
+    while (!isAtEnd() && !check(TokenKind::Newline) &&
            !check(TokenKind::KwElif) && !check(TokenKind::KwElse) &&
            !check(TokenKind::RParen) && !check(TokenKind::RBracket) &&
            !check(TokenKind::RBrace) && !check(TokenKind::Comma) &&
-           !isBraceNewlineBreak() && !checkContextualEnd()) {
+           !isBraceNewlineBreak()) {
         if (match(TokenKind::Semicolon)) {
             continue;
         }
         const size_t before = pos_;
         parseStmtIntoBlock(*block);
         if (pos_ == before) break;
-        // Inside an inline block `: s1; s2`, continue only when separated by `;`.
+        // Inside an inline arm `: s1; s2`, continue only when separated by `;`.
         if (previous().kind != TokenKind::Semicolon && !check(TokenKind::Semicolon)) {
             break;
         }
@@ -2961,9 +2640,29 @@ void Parser::parseStmtIntoBlock(ast::BlockExpr &block) {
         return;
     }
 
-    // Defer statement: `defer if cond: ...` / `defer: ...` / `defer { ... }` / `defer expr`
+    // Defer statement: `defer if cond { ... }` / `defer { ... }` / `defer expr`
     if (check(TokenKind::KwDefer)) {
         if (auto st = parseDeferStmt()) {
+            block.stmts.push_back(std::move(st));
+        } else {
+            synchronizeLine();
+        }
+        return;
+    }
+
+    // Error-only defer statement: `errdefer [|e|] { ... }` / `errdefer expr`
+    if (check(TokenKind::KwErrDefer)) {
+        if (auto st = parseErrDeferStmt()) {
+            block.stmts.push_back(std::move(st));
+        } else {
+            synchronizeLine();
+        }
+        return;
+    }
+
+    // Compile-time static assertion: `static_assert(cond [, "message"])`
+    if (check(TokenKind::KwStaticAssert)) {
+        if (auto st = parseStaticAssertStmt()) {
             block.stmts.push_back(std::move(st));
         } else {
             synchronizeLine();
@@ -2999,7 +2698,6 @@ void Parser::parseStmtIntoBlock(ast::BlockExpr &block) {
             bool foundColonEq = false;
             while (peek(scan).kind != TokenKind::Eof &&
                    peek(scan).kind != TokenKind::Newline &&
-                   peek(scan).kind != TokenKind::Dedent &&
                    peek(scan).kind != TokenKind::Semicolon &&
                    !(braceBlockDepth_ > 0 && groupingDepth_ == 0 &&
                      peek(scan).precededByNewline)) {
@@ -3237,6 +2935,165 @@ ast::StmtPtr Parser::parseDeferStmt() {
     return stmt;
 }
 
+std::optional<ast::StaticAssertDecl> Parser::parseStaticAssertDecl(Span startSpan) {
+    if (!expect(TokenKind::LParen, "E1085", "expected '(' after 'static_assert'")) {
+        return std::nullopt;
+    }
+    ast::ExprPtr cond;
+    std::string msg;
+    Span msgSpan{};
+    {
+        GroupingGuard gg(*this);
+        cond = parseExpr();
+        if (!cond) return std::nullopt;
+        if (match(TokenKind::Comma)) {
+            if (!check(TokenKind::StringLiteral)) {
+                diags_.error("E1085", "expected string literal message in 'static_assert'",
+                             peek().span);
+                return std::nullopt;
+            }
+            const Token mTok = advance();
+            msg = mTok.text;
+            msgSpan = mTok.span;
+        }
+    }
+    if (!expect(TokenKind::RParen, "E1085", "expected ')' to close 'static_assert'")) {
+        return std::nullopt;
+    }
+    const Span endSpan = previous().span;
+    const bool hadSemi = consumeLineEnd("E1085", "expected newline after 'static_assert'");
+    ast::StaticAssertDecl decl;
+    decl.condition = std::move(cond);
+    decl.message = std::move(msg);
+    decl.messageSpan = msgSpan;
+    decl.hasSemicolon = hadSemi;
+    decl.span = Span::merge(startSpan, endSpan);
+    return decl;
+}
+
+ast::StmtPtr Parser::parseStaticAssertStmt() {
+    const Span startSpan = advance().span; // consume `static_assert`
+    if (!expect(TokenKind::LParen, "E1085", "expected '(' after 'static_assert'")) {
+        return nullptr;
+    }
+    ast::ExprPtr cond;
+    std::string msg;
+    Span msgSpan{};
+    {
+        GroupingGuard gg(*this);
+        cond = parseExpr();
+        if (!cond) return nullptr;
+        if (match(TokenKind::Comma)) {
+            if (!check(TokenKind::StringLiteral)) {
+                diags_.error("E1085", "expected string literal message in 'static_assert'",
+                             peek().span);
+                return nullptr;
+            }
+            const Token mTok = advance();
+            msg = mTok.text;
+            msgSpan = mTok.span;
+        }
+    }
+    if (!expect(TokenKind::RParen, "E1085", "expected ')' to close 'static_assert'")) {
+        return nullptr;
+    }
+    const Span endSpan = previous().span;
+    const bool hadSemi = match(TokenKind::Semicolon);
+    if (!hadSemi && check(TokenKind::Newline)) {
+        advance();
+    }
+    auto stmt = std::make_unique<ast::Stmt>();
+    stmt->span = Span::merge(startSpan, endSpan);
+    stmt->node = ast::StaticAssertStmt{std::move(cond), std::move(msg), msgSpan, hadSemi};
+    return stmt;
+}
+
+ast::StmtPtr Parser::parseErrDeferStmt() {
+    const Span startSpan = advance().span; // consume `errdefer`
+    std::optional<std::string> bindName;
+    Span bindSpan{};
+    if (match(TokenKind::Pipe)) {
+        if (!check(TokenKind::Ident)) {
+            diags_.error("E1086", "expected error binding identifier inside 'errdefer |e|'",
+                         peek().span);
+            return nullptr;
+        }
+        const Token bTok = advance();
+        bindName = bTok.text;
+        bindSpan = bTok.span;
+        if (!expect(TokenKind::Pipe, "E1086", "expected '|' after 'errdefer' error binding")) {
+            return nullptr;
+        }
+    }
+    ast::ExprPtr body;
+    if (check(TokenKind::LBrace) || check(TokenKind::Colon)) {
+        auto blk = parseSuiteBlock(startSpan, "'errdefer' block");
+        if (!blk) return nullptr;
+        auto bExpr = std::make_unique<ast::Expr>();
+        bExpr->span = blk->span;
+        bExpr->node = std::move(blk);
+        body = std::move(bExpr);
+    } else {
+        body = parseExpr();
+        if (!body) return nullptr;
+    }
+    const Span endSpan = body->span;
+    const bool hadSemi = match(TokenKind::Semicolon);
+    if (!hadSemi && check(TokenKind::Newline)) {
+        advance();
+    }
+    auto stmt = std::make_unique<ast::Stmt>();
+    stmt->span = Span::merge(startSpan, endSpan);
+    stmt->node = ast::ErrDeferStmt{std::move(bindName), bindSpan, std::move(body), hadSemi};
+    return stmt;
+}
+
+ast::ExprPtr Parser::parseConstForExpr(Span startSpan) {
+    DepthGuard dg(*this, startSpan);
+    if (!dg.ok) return nullptr;
+
+    if (!expect(TokenKind::KwFor, "E1087", "expected 'for' after 'const' in compile-time loop")) {
+        return nullptr;
+    }
+    if (!check(TokenKind::Ident)) {
+        diags_.error("E1087", "expected reflection variable name after 'const for'", peek().span);
+        return nullptr;
+    }
+    const Token varTok = advance();
+    if (!expect(TokenKind::KwIn, "E1087", "expected 'in' in 'const for' loop")) {
+        return nullptr;
+    }
+    ast::ReflectKind kind = ast::ReflectKind::FieldsOf;
+    if (matchIdent("fields_of")) {
+        kind = ast::ReflectKind::FieldsOf;
+    } else if (matchIdent("variants_of")) {
+        kind = ast::ReflectKind::VariantsOf;
+    } else {
+        diags_.error("E1087",
+                     "expected 'fields_of[T]' or 'variants_of[T]' after 'in' in 'const for'",
+                     peek().span);
+        return nullptr;
+    }
+    if (!expect(TokenKind::LBracket, "E1087", "expected '[' after reflection source")) {
+        return nullptr;
+    }
+    ast::TypeExprPtr targetTy;
+    {
+        GroupingGuard gg(*this);
+        targetTy = parseType();
+        if (!targetTy) return nullptr;
+    }
+    if (!expect(TokenKind::RBracket, "E1087", "expected ']' after reflection target type")) {
+        return nullptr;
+    }
+    auto body = parseSuiteBlock(startSpan, "'const for' loop");
+    if (!body) return nullptr;
+    auto e = std::make_unique<ast::Expr>();
+    e->span = Span::merge(startSpan, body->span);
+    e->node = ast::ConstForExpr{varTok.text, varTok.span, kind, std::move(targetTy), std::move(body)};
+    return e;
+}
+
 bool Parser::parseCallArgs(std::vector<ast::ExprPtr> &args,
                            std::vector<std::optional<std::string>> &argNames,
                            std::vector<Span> &argNameSpans, const char *closeErrCode,
@@ -3316,11 +3173,10 @@ ast::ExprPtr Parser::parsePrecedence(int minPrec, bool allowRecordLit) {
     if (!lhs) return nullptr;
 
     while (!isAtEnd()) {
-        if (check(TokenKind::Newline) || check(TokenKind::Dedent) || isBraceNewlineBreak()) {
+        if (check(TokenKind::Newline) || isBraceNewlineBreak()) {
             break;
         }
-        if (lhs->isBlockLike() &&
-            (previous().kind == TokenKind::Dedent || previous().kind == TokenKind::Newline)) {
+        if (lhs->isBlockLike() && previous().kind == TokenKind::Newline) {
             break;
         }
         const TokenKind opKind = peek().kind;
@@ -3336,11 +3192,25 @@ ast::ExprPtr Parser::parsePrecedence(int minPrec, bool allowRecordLit) {
 
         if (opKind == TokenKind::KwAs) {
             advance();
-            auto targetType = parseType();
+            // Use `parsePrimaryType()` so bitwise OR `x as u8 | y` parses as `(x as u8) | y`
+            // rather than greedily forming an error-union type `u8 | y`.
+            auto targetType = parsePrimaryType();
             if (!targetType) return nullptr;
             auto expr = std::make_unique<ast::Expr>();
             expr->span = Span::merge(lhs->span, targetType->span);
             expr->node = ast::CastExpr{std::move(lhs), std::move(targetType)};
+            lhs = std::move(expr);
+            continue;
+        }
+
+        if (opKind == TokenKind::QuestionQuestion) {
+            advance();
+            // Right-associative: `a ?? b ?? c` == `a ?? (b ?? c)`
+            auto rhs = parsePrecedence(prec, allowRecordLit);
+            if (!rhs) return nullptr;
+            auto expr = std::make_unique<ast::Expr>();
+            expr->span = Span::merge(lhs->span, rhs->span);
+            expr->node = ast::CoalesceExpr{std::move(lhs), std::move(rhs)};
             lhs = std::move(expr);
             continue;
         }
@@ -3380,6 +3250,59 @@ ast::ExprPtr Parser::parsePrecedence(int minPrec, bool allowRecordLit) {
         expr->span = Span::merge(lhs->span, rhs->span);
         expr->node = ast::BinaryExpr{tokenToBinaryOp(opKind), std::move(lhs), std::move(rhs)};
         lhs = std::move(expr);
+    }
+
+    // Contextual inline error/None handler: `expr or |e| { ... }`, `expr or { ... }`,
+    // `expr or return [val]`, `expr or break [val]`, `expr or continue`
+    if (minPrec <= 1 && !isAtEnd() && !check(TokenKind::Newline) && !isBraceNewlineBreak() &&
+        checkIdent("or")) {
+        const TokenKind nextK = peek(1).kind;
+        const bool isOrHandler =
+            (nextK == TokenKind::LBrace || nextK == TokenKind::Pipe ||
+             nextK == TokenKind::KwReturn || nextK == TokenKind::KwBreak ||
+             nextK == TokenKind::KwContinue);
+        if (isOrHandler) {
+            const Span orSpan = advance().span; // consume contextual `or`
+            std::optional<std::string> errBind;
+            Span errBindSpan{};
+            if (match(TokenKind::Pipe)) {
+                if (!check(TokenKind::Ident)) {
+                    diags_.error("E1086", "expected error binding identifier inside 'or |e|'",
+                                 peek().span);
+                    return nullptr;
+                }
+                const Token bTok = advance();
+                errBind = bTok.text;
+                errBindSpan = bTok.span;
+                if (!expect(TokenKind::Pipe, "E1086", "expected '|' after error binding in 'or'")) {
+                    return nullptr;
+                }
+            }
+            ast::ExprPtr handler;
+            if (check(TokenKind::LBrace)) {
+                auto blk = parseBraceBlock(orSpan);
+                if (!blk) return nullptr;
+                handler = std::make_unique<ast::Expr>();
+                handler->span = blk->span;
+                handler->node = std::move(blk);
+            } else if (check(TokenKind::KwReturn)) {
+                handler = parseReturnExpr(allowRecordLit);
+            } else if (check(TokenKind::KwBreak)) {
+                handler = parseBreakExpr(allowRecordLit);
+            } else if (check(TokenKind::KwContinue)) {
+                handler = parseContinueExpr();
+            } else {
+                diags_.error("E1086", "expected '{ ... }', 'return', 'break', or 'continue' after 'or'",
+                             peek().span);
+                return nullptr;
+            }
+            if (!handler) return nullptr;
+            auto expr = std::make_unique<ast::Expr>();
+            expr->span = Span::merge(lhs->span, handler->span);
+            expr->node = ast::OrElseExpr{std::move(lhs), std::move(errBind), errBindSpan,
+                                         std::move(handler)};
+            lhs = std::move(expr);
+        }
     }
 
     return lhs;
@@ -3438,11 +3361,10 @@ ast::ExprPtr Parser::parsePostfix(bool allowRecordLit) {
     if (!expr) return nullptr;
 
     while (!isAtEnd()) {
-        if (check(TokenKind::Newline) || check(TokenKind::Dedent) || isBraceNewlineBreak()) {
+        if (check(TokenKind::Newline) || isBraceNewlineBreak()) {
             break;
         }
-        if (expr->isBlockLike() &&
-            (previous().kind == TokenKind::Dedent || previous().kind == TokenKind::Newline)) {
+        if (expr->isBlockLike() && previous().kind == TokenKind::Newline) {
             break;
         }
 
@@ -3467,6 +3389,26 @@ ast::ExprPtr Parser::parsePostfix(bool allowRecordLit) {
                 reportLegacySyntax(Span::merge(previous().span, peek().span), ".^",
                                    "prefix '*p' for pointer dereference");
                 return nullptr;
+            }
+            // Compile-time reflective field access: `obj.(f)` inside `const for f in fields_of[T]`
+            if (match(TokenKind::LParen)) {
+                GroupingGuard gg(*this);
+                if (!check(TokenKind::Ident)) {
+                    diags_.error("E1088",
+                                 "expected reflection field variable name inside '.(field)'",
+                                 peek().span);
+                    return nullptr;
+                }
+                const Token fTok = advance();
+                if (!expect(TokenKind::RParen, "E1088",
+                            "expected ')' to close reflective field access '.(field)'")) {
+                    return nullptr;
+                }
+                auto rf = std::make_unique<ast::Expr>();
+                rf->span = Span::merge(expr->span, previous().span);
+                rf->node = ast::ReflectFieldExpr{std::move(expr), fTok.text, fTok.span};
+                expr = std::move(rf);
+                continue;
             }
             if (check(TokenKind::IntLiteral)) {
                 const Token idxTok = advance();
@@ -3784,7 +3726,11 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
     }
 
     // Control-flow & structured expressions
-    if (check(TokenKind::KwIf)) return parseIfExpr(true, allowRecordLit);
+    if (check(TokenKind::KwIf)) return parseIfExpr(allowRecordLit);
+    if (check(TokenKind::KwConst) && peek(1).kind == TokenKind::KwFor) {
+        const Span cSpan = advance().span;
+        return parseConstForExpr(cSpan);
+    }
     if (check(TokenKind::KwMatch)) return parseMatchExpr();
     if (check(TokenKind::KwDo)) return parseDoBlockExpr();
     if (check(TokenKind::KwZone)) return parseZoneExpr();
@@ -3872,7 +3818,7 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
             return targetExpr;
         }
         if (check(TokenKind::KwIf)) {
-            targetExpr = parseIfExpr(true, allowRecordLit);
+            targetExpr = parseIfExpr(allowRecordLit);
             if (targetExpr) {
                 if (auto *ie = std::get_if<ast::IfExpr>(&targetExpr->node)) {
                     ie->hints = std::move(exprHints);
@@ -4296,11 +4242,12 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
     return nullptr;
 }
 
-ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd, bool allowRecordLit) {
+ast::ExprPtr Parser::parseIfExpr(bool allowRecordLit) {
     DepthGuard dg(*this, peek().span);
     if (!dg.ok) return nullptr;
 
     const Span startSpan = advance().span; // consume `if` or `elif`
+    const bool isConstIf = match(TokenKind::KwConst);
     auto cond = parseExpr(false);
     if (!cond) return nullptr;
 
@@ -4313,46 +4260,29 @@ ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd, bool allowRecordLit) {
         if (!thenExpr) return nullptr;
         thenBranch = wrapExprInBlock(std::move(thenExpr), startSpan);
     } else {
-        thenBranch = parseSuiteBlock(startSpan, "'if' expression", /*consumeTrailingEnd=*/false);
+        thenBranch = parseSuiteBlock(startSpan, "'if' expression");
         if (!thenBranch) return nullptr;
     }
 
     ast::ExprPtr elseBranch;
 
-    // Allow `elif` / `else` directly after Dedent OR after a single newline following inline `if`.
+    // Allow `elif` / `else` after a single newline following inline `if`.
     if (check(TokenKind::Newline) &&
         (peek(1).kind == TokenKind::KwElif || peek(1).kind == TokenKind::KwElse)) {
         advance();
     }
 
     if (check(TokenKind::KwElif)) {
-        elseBranch = parseIfExpr(allowOuterEnd, allowRecordLit);
+        elseBranch = parseIfExpr(allowRecordLit);
         if (!elseBranch) return nullptr;
-        if (auto *eif = std::get_if<ast::IfExpr>(&elseBranch->node)) {
-            if (eif->thenBranch && eif->thenBranch->blockStyle == ast::BlockStyle::End &&
-                thenBranch->blockStyle == ast::BlockStyle::Indent) {
-                thenBranch->blockStyle = ast::BlockStyle::End;
-            }
-        }
     } else if (match(TokenKind::KwElse)) {
         const Span elseSpan = previous().span;
         if (check(TokenKind::KwIf)) {
-            elseBranch = parseIfExpr(allowOuterEnd, allowRecordLit);
+            elseBranch = parseIfExpr(allowRecordLit);
             if (!elseBranch) return nullptr;
-            if (auto *eif = std::get_if<ast::IfExpr>(&elseBranch->node)) {
-                if (eif->thenBranch && eif->thenBranch->blockStyle == ast::BlockStyle::End &&
-                    thenBranch->blockStyle == ast::BlockStyle::Indent) {
-                    thenBranch->blockStyle = ast::BlockStyle::End;
-                }
-            }
-        } else if (check(TokenKind::Colon) || check(TokenKind::LBrace)) {
-            auto elseBlk = parseSuiteBlock(elseSpan, "'else' branch",
-                                           /*consumeTrailingEnd=*/allowOuterEnd);
+        } else if (check(TokenKind::LBrace) || check(TokenKind::Colon)) {
+            auto elseBlk = parseSuiteBlock(elseSpan, "'else' branch");
             if (!elseBlk) return nullptr;
-            if (elseBlk->blockStyle == ast::BlockStyle::End &&
-                thenBranch->blockStyle == ast::BlockStyle::Indent) {
-                thenBranch->blockStyle = ast::BlockStyle::End;
-            }
             elseBranch = std::make_unique<ast::Expr>();
             elseBranch->span = elseBlk->span;
             elseBranch->node = std::move(elseBlk);
@@ -4364,19 +4294,7 @@ ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd, bool allowRecordLit) {
             elseBranch->span = elseBlk->span;
             elseBranch->node = std::move(elseBlk);
         } else {
-            diags_.error("E1011", "expected ':' or '{' after 'else'", peek().span);
-            return nullptr;
-        }
-    } else {
-        // No `elif` or `else`: check for trailing `end`!
-        if (allowOuterEnd && checkContextualEnd()) {
-            const Token endTok = advance();
-            thenBranch->span = Span::merge(thenBranch->span, endTok.span);
-            thenBranch->blockStyle = ast::BlockStyle::End;
-            skipLineSeparators();
-        } else if (thenBranch->blockStyle == ast::BlockStyle::End) {
-            diags_.error("E1011", "expected 'end', 'elif', or 'else' to close 'if' block",
-                         peek().span);
+            diags_.error("E1011", "expected '{' after 'else'", peek().span);
             return nullptr;
         }
     }
@@ -4384,7 +4302,8 @@ ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd, bool allowRecordLit) {
     const Span endSpan = elseBranch ? elseBranch->span : thenBranch->span;
     auto expr = std::make_unique<ast::Expr>();
     expr->span = Span::merge(startSpan, endSpan);
-    expr->node = ast::IfExpr{std::move(cond), std::move(thenBranch), std::move(elseBranch), {}};
+    expr->node =
+        ast::IfExpr{std::move(cond), std::move(thenBranch), std::move(elseBranch), {}, isConstIf};
     return expr;
 }
 
@@ -4399,124 +4318,58 @@ ast::ExprPtr Parser::parseMatchExpr() {
         if (!subject) return nullptr;
     }
 
-    ast::BlockStyle style = ast::BlockStyle::Indent;
-    const bool isBraceMatch = match(TokenKind::LBrace);
-    bool isFlatEndMatch = false;
-    bool isBraceIndentedMatch = false;
-    uint32_t braceMatchArmCol = 0;
-    if (isBraceMatch) {
-        style = ast::BlockStyle::Braces;
-    } else {
-        if (!expect(TokenKind::Colon, "E1014", "expected ':' or '{' after 'match' header")) {
-            return nullptr;
-        }
-        if (check(TokenKind::Newline)) {
-            advance();
-            skipNewlines();
-            if (check(TokenKind::Indent)) {
-                advance();
-                warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
-            } else {
-                isFlatEndMatch = true;
-                style = ast::BlockStyle::End;
-                warnNonBraceBlock(startSpan, ast::BlockStyle::End);
-            }
-        } else if (isBraceNewlineBreak()) {
-            const uint32_t matchCol = columnOfSpanStart(startSpan.begin);
-            const uint32_t armCol = peek().column;
-            if (armCol > matchCol) {
-                isBraceIndentedMatch = true;
-                braceMatchArmCol = armCol;
-                warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
-            } else {
-                isFlatEndMatch = true;
-                style = ast::BlockStyle::End;
-                warnNonBraceBlock(startSpan, ast::BlockStyle::End);
-            }
-        } else {
-            diags_.error("E1014", "expected newline after 'match:'", peek().span);
-            return nullptr;
-        }
+    if (check(TokenKind::Colon)) {
+        reportLegacyBlockSyntax(peek().span, "'match' expression");
+        return nullptr;
     }
-
-    std::optional<BraceBlockGuard> bg;
-    if (isBraceMatch) {
-        bg.emplace(*this);
+    if (!expect(TokenKind::LBrace, "E1014", "expected '{' after 'match' header")) {
+        return nullptr;
     }
-    auto atMatchEnd = [&]() -> bool {
-        if (isAtEnd()) return true;
-        if (isBraceMatch) return check(TokenKind::RBrace);
-        if (isBraceIndentedMatch) {
-            return check(TokenKind::RBrace) ||
-                   (peek().precededByNewline && peek().column < braceMatchArmCol);
-        }
-        if (isFlatEndMatch) {
-            return checkContextualEnd() || check(TokenKind::Dedent) || check(TokenKind::RBrace);
-        }
-        return check(TokenKind::Dedent);
-    };
 
     if (!subject) {
         // Guarded match (`WhenExpr`)
         ast::WhenExpr whenExpr;
-        whenExpr.blockStyle = style;
-        while (!atMatchEnd()) {
-            skipLineSeparators();
-            if (atMatchEnd()) break;
-            const size_t beforePos = pos_;
-            const Span armStart = peek().span;
-            if (match(TokenKind::KwCase)) {
-                auto cond = parseExpr(false);
-                if (!cond) return nullptr;
-                auto blk = parseSuiteBlock(armStart, "'case' arm", true, true);
-                if (!blk) return nullptr;
-                auto bodyExpr = std::make_unique<ast::Expr>();
-                bodyExpr->span = blk->span;
-                bodyExpr->node = std::move(blk);
-                whenExpr.arms.push_back(ast::WhenArm{
-                    false, std::move(cond), std::move(bodyExpr),
-                    Span::merge(armStart, previous().span)});
-            } else if (match(TokenKind::KwElse)) {
-                auto blk = parseSuiteBlock(armStart, "'else' arm", true, true);
-                if (!blk) return nullptr;
-                auto bodyExpr = std::make_unique<ast::Expr>();
-                bodyExpr->span = blk->span;
-                bodyExpr->node = std::move(blk);
-                whenExpr.arms.push_back(ast::WhenArm{
-                    true, nullptr, std::move(bodyExpr),
-                    Span::merge(armStart, previous().span)});
-            } else {
-                diags_.error("E1015", "expected 'case' or 'else' inside 'match' block", peek().span);
-                synchronizeLine();
-                if (pos_ == beforePos && !atMatchEnd()) advance();
-                continue;
-            }
-            if (pos_ == beforePos && !atMatchEnd()) advance();
-            skipLineSeparators();
-        }
-        Span endSpan = previous().span;
-        if (isBraceMatch) {
-            bg.reset();
-            if (!expect(TokenKind::RBrace, "E1014", "expected '}' to close 'match' block")) {
-                return nullptr;
-            }
-            endSpan = previous().span;
-        } else if (isFlatEndMatch) {
-            if (checkContextualEnd()) {
-                endSpan = advance().span;
+        {
+            BraceBlockGuard bg(*this);
+            while (!isAtEnd() && !check(TokenKind::RBrace)) {
                 skipLineSeparators();
-            } else {
-                diags_.error("E1014", "expected 'end' to close 'match' block", peek().span);
-                return nullptr;
-            }
-        } else {
-            endSpan = check(TokenKind::Dedent) ? advance().span : previous().span;
-            if (checkContextualEnd()) {
-                endSpan = advance().span;
-                whenExpr.blockStyle = ast::BlockStyle::End;
+                if (isAtEnd() || check(TokenKind::RBrace)) break;
+                const size_t beforePos = pos_;
+                const Span armStart = peek().span;
+                if (match(TokenKind::KwCase)) {
+                    auto cond = parseExpr(false);
+                    if (!cond) return nullptr;
+                    auto blk = parseSuiteBlock(armStart, "'case' arm", true);
+                    if (!blk) return nullptr;
+                    auto bodyExpr = std::make_unique<ast::Expr>();
+                    bodyExpr->span = blk->span;
+                    bodyExpr->node = std::move(blk);
+                    whenExpr.arms.push_back(ast::WhenArm{
+                        false, std::move(cond), std::move(bodyExpr),
+                        Span::merge(armStart, previous().span)});
+                } else if (match(TokenKind::KwElse)) {
+                    auto blk = parseSuiteBlock(armStart, "'else' arm", true);
+                    if (!blk) return nullptr;
+                    auto bodyExpr = std::make_unique<ast::Expr>();
+                    bodyExpr->span = blk->span;
+                    bodyExpr->node = std::move(blk);
+                    whenExpr.arms.push_back(ast::WhenArm{
+                        true, nullptr, std::move(bodyExpr),
+                        Span::merge(armStart, previous().span)});
+                } else {
+                    diags_.error("E1015", "expected 'case' or 'else' inside 'match' block", peek().span);
+                    synchronizeLine();
+                    if (pos_ == beforePos && !isAtEnd() && !check(TokenKind::RBrace)) advance();
+                    continue;
+                }
+                if (pos_ == beforePos && !isAtEnd() && !check(TokenKind::RBrace)) advance();
                 skipLineSeparators();
             }
         }
+        if (!expect(TokenKind::RBrace, "E1014", "expected '}' to close 'match' block")) {
+            return nullptr;
+        }
+        const Span endSpan = previous().span;
         auto e = std::make_unique<ast::Expr>();
         e->span = Span::merge(startSpan, endSpan);
         e->node = std::move(whenExpr);
@@ -4526,65 +4379,48 @@ ast::ExprPtr Parser::parseMatchExpr() {
     // Subject match (`WhenMatchExpr`)
     ast::WhenMatchExpr matchExpr;
     matchExpr.subject = std::move(subject);
-    matchExpr.blockStyle = style;
-    while (!atMatchEnd()) {
-        skipLineSeparators();
-        if (atMatchEnd()) break;
-        const size_t beforePos = pos_;
-        const Span armStart = peek().span;
-        if (match(TokenKind::KwCase)) {
-            auto pat = parseMatchPattern();
-            if (!pat) return nullptr;
-            auto blk = parseSuiteBlock(armStart, "'case' arm", true, true);
-            if (!blk) return nullptr;
-            auto bodyExpr = std::make_unique<ast::Expr>();
-            bodyExpr->span = blk->span;
-            bodyExpr->node = std::move(blk);
-            matchExpr.arms.push_back(ast::MatchArm{
-                std::move(*pat), std::move(bodyExpr), Span::merge(armStart, previous().span)});
-        } else if (match(TokenKind::KwElse)) {
-            ast::MatchPattern elsePat;
-            elsePat.node = ast::ElsePattern{};
-            elsePat.span = armStart;
-            auto blk = parseSuiteBlock(armStart, "'else' arm", true, true);
-            if (!blk) return nullptr;
-            auto bodyExpr = std::make_unique<ast::Expr>();
-            bodyExpr->span = blk->span;
-            bodyExpr->node = std::move(blk);
-            matchExpr.arms.push_back(ast::MatchArm{
-                std::move(elsePat), std::move(bodyExpr), Span::merge(armStart, previous().span)});
-        } else {
-            diags_.error("E1015", "expected 'case' or 'else' inside 'match' block", peek().span);
-            synchronizeLine();
-            if (pos_ == beforePos && !atMatchEnd()) advance();
-            continue;
-        }
-        if (pos_ == beforePos && !atMatchEnd()) advance();
-        skipLineSeparators();
-    }
-    Span endSpan = previous().span;
-    if (isBraceMatch) {
-        bg.reset();
-        if (!expect(TokenKind::RBrace, "E1014", "expected '}' to close 'match' block")) {
-            return nullptr;
-        }
-        endSpan = previous().span;
-    } else if (isFlatEndMatch) {
-        if (checkContextualEnd()) {
-            endSpan = advance().span;
+    {
+        BraceBlockGuard bg(*this);
+        while (!isAtEnd() && !check(TokenKind::RBrace)) {
             skipLineSeparators();
-        } else {
-            diags_.error("E1014", "expected 'end' to close 'match' block", peek().span);
-            return nullptr;
-        }
-    } else {
-        endSpan = check(TokenKind::Dedent) ? advance().span : previous().span;
-        if (checkContextualEnd()) {
-            endSpan = advance().span;
-            matchExpr.blockStyle = ast::BlockStyle::End;
+            if (isAtEnd() || check(TokenKind::RBrace)) break;
+            const size_t beforePos = pos_;
+            const Span armStart = peek().span;
+            if (match(TokenKind::KwCase)) {
+                auto pat = parseMatchPattern();
+                if (!pat) return nullptr;
+                auto blk = parseSuiteBlock(armStart, "'case' arm", true);
+                if (!blk) return nullptr;
+                auto bodyExpr = std::make_unique<ast::Expr>();
+                bodyExpr->span = blk->span;
+                bodyExpr->node = std::move(blk);
+                matchExpr.arms.push_back(ast::MatchArm{
+                    std::move(*pat), std::move(bodyExpr), Span::merge(armStart, previous().span)});
+            } else if (match(TokenKind::KwElse)) {
+                ast::MatchPattern elsePat;
+                elsePat.node = ast::ElsePattern{};
+                elsePat.span = armStart;
+                auto blk = parseSuiteBlock(armStart, "'else' arm", true);
+                if (!blk) return nullptr;
+                auto bodyExpr = std::make_unique<ast::Expr>();
+                bodyExpr->span = blk->span;
+                bodyExpr->node = std::move(blk);
+                matchExpr.arms.push_back(ast::MatchArm{
+                    std::move(elsePat), std::move(bodyExpr), Span::merge(armStart, previous().span)});
+            } else {
+                diags_.error("E1015", "expected 'case' or 'else' inside 'match' block", peek().span);
+                synchronizeLine();
+                if (pos_ == beforePos && !isAtEnd() && !check(TokenKind::RBrace)) advance();
+                continue;
+            }
+            if (pos_ == beforePos && !isAtEnd() && !check(TokenKind::RBrace)) advance();
             skipLineSeparators();
         }
     }
+    if (!expect(TokenKind::RBrace, "E1014", "expected '}' to close 'match' block")) {
+        return nullptr;
+    }
+    const Span endSpan = previous().span;
     auto e = std::make_unique<ast::Expr>();
     e->span = Span::merge(startSpan, endSpan);
     e->node = std::move(matchExpr);
@@ -4618,6 +4454,34 @@ std::optional<ast::MatchPattern> Parser::parseMatchPattern() {
         return ast::MatchPattern{ast::IntPattern{tok.intValue, false, tok.suffix}, tok.span};
     }
 
+    // Primitive error-union member pattern: `case i64(code): ...` or `case str(msg): ...`
+    if (isTypeKeyword(peek().kind) && peek(1).kind == TokenKind::LParen) {
+        const Token tyTok = advance();
+        ast::ChoicePattern cp;
+        cp.isErrorUnionPattern = true;
+        cp.variantName = tyTok.text;
+        cp.variantSpan = tyTok.span;
+        advance(); // '('
+        {
+            GroupingGuard gg(*this);
+            cp.hasTupleBind = true;
+            cp.tupleBindDeref = match(TokenKind::Star);
+            cp.tupleBindMutable = match(TokenKind::KwVar);
+            if (!check(TokenKind::Ident)) {
+                diags_.error("E1016", "expected binding name or '_' in error union pattern",
+                             peek().span);
+                return std::nullopt;
+            }
+            const Token bTok = advance();
+            cp.tupleBindName = bTok.text;
+            cp.tupleBindSpan = bTok.span;
+        }
+        if (!expect(TokenKind::RParen, "E1016", "expected ')' after error union pattern binding")) {
+            return std::nullopt;
+        }
+        return ast::MatchPattern{std::move(cp), Span::merge(startSpan, previous().span)};
+    }
+
     if (check(TokenKind::Ident)) {
         struct PatSeg {
             Token tok;
@@ -4646,6 +4510,34 @@ std::optional<ast::MatchPattern> Parser::parseMatchPattern() {
         }
 
         if (segs.size() == 1) {
+            if (match(TokenKind::LParen)) {
+                // Error-union member pattern: `case IoErr(e): ...` or `case BoxErr[i64](e): ...`
+                ast::ChoicePattern cp;
+                cp.isErrorUnionPattern = true;
+                cp.variantName = segs[0].tok.text;
+                cp.variantSpan = segs[0].tok.span;
+                cp.typeArgs = std::move(segs[0].typeArgs);
+                {
+                    GroupingGuard gg(*this);
+                    cp.hasTupleBind = true;
+                    cp.tupleBindDeref = match(TokenKind::Star);
+                    cp.tupleBindMutable = match(TokenKind::KwVar);
+                    if (!check(TokenKind::Ident)) {
+                        diags_.error("E1016",
+                                     "expected binding name or '_' in error union pattern",
+                                     peek().span);
+                        return std::nullopt;
+                    }
+                    const Token bTok = advance();
+                    cp.tupleBindName = bTok.text;
+                    cp.tupleBindSpan = bTok.span;
+                }
+                if (!expect(TokenKind::RParen, "E1016",
+                            "expected ')' after error union pattern binding")) {
+                    return std::nullopt;
+                }
+                return ast::MatchPattern{std::move(cp), Span::merge(startSpan, previous().span)};
+            }
             if (!segs[0].typeArgs.empty()) {
                 diags_.error("E1016", "expected '.Variant' after generic choice name in pattern",
                              peek().span);
@@ -4905,7 +4797,7 @@ ast::ExprPtr Parser::parseClosureExpr(bool allowRecordLit) {
         bExpr->node = std::move(blk);
         closure.body = std::move(bExpr);
     } else {
-        diags_.error("E1029", "expected '=', ':', or '{' for closure body", peek().span);
+        diags_.error("E1029", "expected '=' or '{' for closure body", peek().span);
         return nullptr;
     }
 
@@ -4973,7 +4865,7 @@ bool Parser::looksLikeDispatchExpr() const noexcept {
     for (size_t i = 1; i < 64; ++i) {
         const Token &t = peek(i);
         if (t.kind == TokenKind::Eof || t.kind == TokenKind::Newline ||
-            t.kind == TokenKind::Semicolon || t.kind == TokenKind::Dedent) {
+            t.kind == TokenKind::Semicolon) {
             return false;
         }
         if (t.kind == TokenKind::LParen) {
@@ -5027,87 +4919,48 @@ ast::ExprPtr Parser::parseDispatchExpr() {
         return nullptr;
     }
 
-    bool isBraceDispatch = false;
-    bool isFlatEndDispatch = false;
-    ast::BlockStyle style = ast::BlockStyle::Indent;
-    std::optional<BraceBlockGuard> bg;
-    if (match(TokenKind::LBrace)) {
-        isBraceDispatch = true;
-        style = ast::BlockStyle::Braces;
-        bg.emplace(*this);
-        skipLineSeparators();
-    } else {
-        if (!expect(TokenKind::Colon, "E1098", "expected ':' or '{' after 'dispatch' header")) {
-            return nullptr;
-        }
-        skipLineSeparators();
-        if (match(TokenKind::Indent)) {
-            style = ast::BlockStyle::Indent;
-            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
-        } else {
-            isFlatEndDispatch = true;
-            style = ast::BlockStyle::End;
-            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
-        }
+    if (check(TokenKind::Colon)) {
+        reportLegacyBlockSyntax(peek().span, "'dispatch' expression");
+        return nullptr;
+    }
+    if (!expect(TokenKind::LBrace, "E1098", "expected '{' after 'dispatch' header")) {
+        return nullptr;
     }
 
-    auto atDispatchEnd = [&]() -> bool {
-        if (isAtEnd()) return true;
-        if (isBraceDispatch) return check(TokenKind::RBrace);
-        if (isFlatEndDispatch) return checkContextualEnd();
-        return check(TokenKind::Dedent) || checkContextualEnd();
-    };
-
-    disp.blockStyle = style;
     ++dispatchDepth_;
-    while (!atDispatchEnd()) {
+    {
+        BraceBlockGuard bg(*this);
         skipLineSeparators();
-        if (atDispatchEnd()) break;
-        const size_t beforePos = pos_;
-        const Span armStart = peek().span;
-        if (!check(TokenKind::Label)) {
-            diags_.error("E1098", "expected '@label:' arm inside 'dispatch' block", peek().span);
-            synchronizeLine();
-            if (pos_ == beforePos && !atDispatchEnd()) advance();
-            continue;
+        while (!isAtEnd() && !check(TokenKind::RBrace)) {
+            skipLineSeparators();
+            if (isAtEnd() || check(TokenKind::RBrace)) break;
+            const size_t beforePos = pos_;
+            const Span armStart = peek().span;
+            if (!check(TokenKind::Label)) {
+                diags_.error("E1098", "expected '@label' arm inside 'dispatch' block", peek().span);
+                synchronizeLine();
+                if (pos_ == beforePos && !isAtEnd() && !check(TokenKind::RBrace)) advance();
+                continue;
+            }
+            const Token lbl = advance();
+            auto blk = parseSuiteBlock(armStart, "'dispatch' arm", true);
+            if (!blk) {
+                --dispatchDepth_;
+                return nullptr;
+            }
+            disp.arms.push_back(
+                ast::DispatchArm{lbl.text, lbl.span, std::move(blk),
+                                 Span::merge(armStart, previous().span)});
+            if (pos_ == beforePos && !isAtEnd() && !check(TokenKind::RBrace)) advance();
+            skipLineSeparators();
         }
-        const Token lbl = advance();
-        auto blk = parseSuiteBlock(armStart, "'dispatch' arm", true, true);
-        if (!blk) {
-            --dispatchDepth_;
-            return nullptr;
-        }
-        disp.arms.push_back(
-            ast::DispatchArm{lbl.text, lbl.span, std::move(blk),
-                             Span::merge(armStart, previous().span)});
-        if (pos_ == beforePos && !atDispatchEnd()) advance();
-        skipLineSeparators();
     }
     --dispatchDepth_;
 
-    Span endSpan = previous().span;
-    if (isBraceDispatch) {
-        bg.reset();
-        if (!expect(TokenKind::RBrace, "E1098", "expected '}' to close 'dispatch' block")) {
-            return nullptr;
-        }
-        endSpan = previous().span;
-    } else if (isFlatEndDispatch) {
-        if (checkContextualEnd()) {
-            endSpan = advance().span;
-            skipLineSeparators();
-        } else {
-            diags_.error("E1098", "expected 'end' to close 'dispatch' block", peek().span);
-            return nullptr;
-        }
-    } else {
-        endSpan = check(TokenKind::Dedent) ? advance().span : previous().span;
-        if (checkContextualEnd()) {
-            endSpan = advance().span;
-            disp.blockStyle = ast::BlockStyle::End;
-            skipLineSeparators();
-        }
+    if (!expect(TokenKind::RBrace, "E1098", "expected '}' to close 'dispatch' block")) {
+        return nullptr;
     }
+    const Span endSpan = previous().span;
 
     auto e = std::make_unique<ast::Expr>();
     e->span = Span::merge(startSpan, endSpan);
@@ -5209,8 +5062,7 @@ ast::ExprPtr Parser::parseAsmExpr() {
     }
 
     // Optional clauses: `in(...)`, `out(...)`, `inout(...)`, `clobber(...)`
-    while (!isAtEnd() && !check(TokenKind::Newline) && !check(TokenKind::Dedent) &&
-           !isBraceNewlineBreak()) {
+    while (!isAtEnd() && !check(TokenKind::Newline) && !isBraceNewlineBreak()) {
         if (match(TokenKind::KwIn)) {
             if (!expect(TokenKind::LParen, "E1097", "expected '(' after 'in' in asm")) {
                 return nullptr;
@@ -5487,7 +5339,7 @@ ast::ExprPtr Parser::parseFStringExpr(const Token &tok) {
             if (exprSrc.find_first_not_of(" \t\r\n") == std::string_view::npos) {
                 diags_.error("E1093", "empty interpolation '{}' in formatted string", exprSpan);
             } else {
-                Lexer subLexer(tok.span.fileId, exprSrc, diags_, exprBase, false);
+                Lexer subLexer(tok.span.fileId, exprSrc, diags_, exprBase);
                 auto subTokens = subLexer.tokenize();
                 Parser subParser(subTokens, diags_, depth_);
                 auto subExpr = subParser.parseStandaloneExpr();

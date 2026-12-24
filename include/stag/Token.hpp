@@ -27,10 +27,8 @@ enum class TokenKind : uint16_t {
     Eof = 0,
     Invalid,
 
-    // Indentation & logical line structure
+    // Logical line structure
     Newline,
-    Indent,
-    Dedent,
 
     // Identifiers and literals
     Ident,
@@ -51,6 +49,8 @@ enum class TokenKind : uint16_t {
     KwIn,
     KwSelf,
     KwDefer,
+    KwErrDefer,
+    KwStaticAssert,
     KwRecord,
     KwUnion,
     KwChoice,
@@ -111,8 +111,9 @@ enum class TokenKind : uint16_t {
     DotDot,   // ..
     DotDotEq, // ..=
     Ellipsis, // ...
-    Question, // ?
-    Hash,     // #
+    Question,         // ?
+    QuestionQuestion, // ??
+    Hash,             // #
 
     // Arrows and pipe
     Arrow,  // ->

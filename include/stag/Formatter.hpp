@@ -17,7 +17,6 @@
 
 #include "stag/Ast.hpp"
 #include "stag/Diagnostics.hpp"
-#include "stag/FormatConfig.hpp"
 #include "stag/SourceManager.hpp"
 
 #include <cstdint>
@@ -35,20 +34,10 @@ struct Comment {
 };
 
 struct FormatOptions {
-    int indentWidth = 4;
-    IndentStylePolicy indentStyle = IndentStylePolicy::Spaces;
-    BlockStylePolicy blockStyle = BlockStylePolicy::Braces;
-    SemicolonPolicy semicolons = SemicolonPolicy::Optional;
-
-    [[nodiscard]] static FormatOptions fromConfig(const FormatConfig &cfg) noexcept {
-        FormatOptions opts;
-        opts.indentWidth = cfg.indentWidth;
-        opts.indentStyle = cfg.indentStyle;
-        // Official Stag block syntax is always brace-delimited `{ ... }`.
-        opts.blockStyle = BlockStylePolicy::Braces;
-        opts.semicolons = cfg.semicolons;
-        return opts;
-    }
+    // Official Stag style is fixed canonical 4-space `{ ... }` braces (gofmt/clang-format model).
+    // When `migrateLegacy` is true (`--fmt-experimental --migrate-legacy`), perform a one-way
+    // translation from legacy indentation (`:`) and `end`-delimited blocks to `{ ... }` first.
+    bool migrateLegacy = false;
 };
 
 struct FormatResult {
@@ -56,7 +45,11 @@ struct FormatResult {
     std::string formatted;
 };
 
-// Format a Stag source buffer into canonical style (or style matching `options`) without changing semantics.
+// One-way mechanical translator from legacy indentation (`:`) and `end` blocks to official
+// `{ ... }` brace syntax. Reverse translation is intentionally unsupported.
+[[nodiscard]] std::string migrateLegacyBlocksToBraces(std::string_view source);
+
+// Format a Stag source buffer into canonical `{ ... }` brace layout without changing semantics.
 [[nodiscard]] FormatResult formatSource(std::string_view source, const std::string &virtualPath,
                                         DiagnosticEngine &diags,
                                         const FormatOptions &options = {});

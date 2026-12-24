@@ -21,7 +21,7 @@
 #include <utility>
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.2.0"
+#define STAG_VERSION_STRING "0.2.1"
 #endif
 #ifndef STAG_VERSION_MAJOR
 #define STAG_VERSION_MAJOR 0
@@ -179,7 +179,7 @@ LexOutput lex(std::string_view source, std::string virtualPath, const LexOptions
     out.diagnostics = DiagnosticEngine(options.maxErrors);
     out.fileId = out.sources.addBuffer(std::move(virtualPath), std::string(source));
     const SourceFile *file = out.sources.getFile(out.fileId);
-    Lexer lexer(out.fileId, file->content, out.diagnostics, 0, options.trackIndentation,
+    Lexer lexer(out.fileId, file->content, out.diagnostics, 0,
                 options.captureComments ? &out.comments : nullptr);
     out.tokens = lexer.tokenize();
     return out;
@@ -200,11 +200,11 @@ ParseOutput parse(std::string_view source, std::string virtualPath, const ParseO
     out.diagnostics = DiagnosticEngine(options.maxErrors);
     out.fileId = out.sources.addBuffer(std::move(virtualPath), std::string(source));
     const SourceFile *file = out.sources.getFile(out.fileId);
-    Lexer lexer(out.fileId, file->content, out.diagnostics, 0, true,
+    Lexer lexer(out.fileId, file->content, out.diagnostics, 0,
                 options.captureComments ? &out.comments : nullptr);
     out.tokens = lexer.tokenize();
     if (!out.diagnostics.hasErrors()) {
-        Parser parser(out.tokens, out.diagnostics, 0, options.allowLegacyBlocks);
+        Parser parser(out.tokens, out.diagnostics, 0);
         out.program = parser.parseProgram();
     }
     return out;
@@ -235,53 +235,10 @@ FormatOutput format(std::string_view source, std::string virtualPath, const Form
     return out;
 }
 
-std::optional<FormatConfig> parseFormatConfig(std::string_view jsonText, std::string &errorOut) {
-    FormatConfig cfg;
-    if (!parseFormatConfigJson(jsonText, cfg, errorOut)) {
-        return std::nullopt;
-    }
-    return cfg;
-}
-
-std::optional<FormatConfig> loadFormatConfig(const std::string &configPath, std::string &errorOut) {
-    DiagnosticEngine diags;
-    FormatConfig cfg;
-    if (!loadFormatConfigFile(configPath, cfg, diags)) {
-        if (!diags.diagnostics().empty()) {
-            errorOut = diags.diagnostics()[0].message;
-        } else {
-            errorOut = "failed to load format config '" + configPath + "'";
-        }
-        return std::nullopt;
-    }
-    return cfg;
-}
-
-std::optional<std::string> findFormatConfig(const std::string &sourcePath) {
-    return discoverFormatConfig(sourcePath);
-}
-
-std::string StyleCheckOutput::renderDiagnostics(bool useColor) const {
-    return diagnostics.renderToString(sources, useColor);
-}
-
-StyleCheckOutput checkStyle(std::string_view source, const FormatConfig &config,
-                            std::string virtualPath, bool runtimeChecksEnabled) {
-    StyleCheckOutput out;
-    const FileId fid = out.sources.addBuffer(std::move(virtualPath), std::string(source));
-    const SourceFile *file = out.sources.getFile(fid);
-    Lexer lexer(fid, file->content, out.diagnostics);
-    auto tokens = lexer.tokenize();
-    if (out.diagnostics.hasErrors()) {
-        return out;
-    }
-    Parser parser(tokens, out.diagnostics);
-    ast::Program prog = parser.parseProgram();
-    if (out.diagnostics.hasErrors()) {
-        return out;
-    }
-    validateProgramStyle(prog, file->content, fid, config, runtimeChecksEnabled, out.diagnostics);
-    return out;
+FormatOutput migrateLegacy(std::string_view source, std::string virtualPath) {
+    FormatOptions opts;
+    opts.migrateLegacy = true;
+    return format(source, std::move(virtualPath), opts);
 }
 
 std::string ModuleLoadOutput::renderDiagnostics(bool useColor) const {
@@ -293,8 +250,7 @@ ModuleLoadOutput loadModules(std::string_view rootSource, std::string rootPath,
     ModuleLoadOutput out;
     out.diagnostics = DiagnosticEngine(options.maxErrors);
     ModuleLoader loader(out.sources, out.diagnostics, options.importPaths, options.virtualFiles,
-                        options.kitPath, options.enableEmbeddedKit, CImportOptions{},
-                        options.allowLegacyBlocks);
+                        options.kitPath, options.enableEmbeddedKit, CImportOptions{});
     out.graph = loader.loadFromRootBuffer(rootPath, std::string(rootSource));
     return out;
 }
@@ -350,8 +306,7 @@ AnalysisOutput analyze(std::string_view rootSource, std::string rootPath,
 
     ModuleLoader loader(out.sources, out.diagnostics, options.load.importPaths,
                         options.load.virtualFiles, options.load.kitPath,
-                        options.load.enableEmbeddedKit, CImportOptions{},
-                        options.load.allowLegacyBlocks);
+                        options.load.enableEmbeddedKit, CImportOptions{});
     out.graph = loader.loadFromRootBuffer(rootPath, std::string(rootSource));
     if (out.diagnostics.hasErrors()) {
         return out;

@@ -479,21 +479,12 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
 
     // ------------------------------------------------------------------------
     // Stage 2: Strict Formatter Round-Trip + Idempotence Oracle
-    // (Tests all 3 BlockStyle policies + all 3 Semicolon policies!)
     // ------------------------------------------------------------------------
     std::string formattedForSemaCheck;
     if (source.size() <= 4096 && (nExec & 1) == 0) {
         stag::DiagnosticEngine fmtDiags;
         stag::FormatOptions fOpts;
-        const uint32_t styleSel = static_cast<uint32_t>(nExec % 3);
-        if (styleSel == 0) fOpts.blockStyle = stag::BlockStylePolicy::Indent;
-        else if (styleSel == 1) fOpts.blockStyle = stag::BlockStylePolicy::Braces;
-        else fOpts.blockStyle = stag::BlockStylePolicy::End;
-
-        const uint32_t semiSel = static_cast<uint32_t>((nExec / 3) % 3);
-        if (semiSel == 0) fOpts.semicolons = stag::SemicolonPolicy::Optional;
-        else if (semiSel == 1) fOpts.semicolons = stag::SemicolonPolicy::Required;
-        else fOpts.semicolons = stag::SemicolonPolicy::Forbidden;
+        fOpts.migrateLegacy = ((nExec & 2) != 0);
 
         auto fmtRes = stag::formatSource(source, "<fuzz.stag>", fmtDiags, fOpts);
         if (!fmtRes.success || fmtDiags.hasErrors()) {

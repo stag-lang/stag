@@ -139,8 +139,10 @@ void runStructuredValidMode(Rng64 &rng, uint64_t iter, bool hasZ3) {
     const bool includeStaticInline = (iter % 7U) == 0U; // Exercise bitcode bridge periodically
 
     std::ostringstream hdr;
-    hdr << "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n";
+    hdr << "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <wchar.h>\n";
     hdr << "#define CI_LIT_" << tag << " (" << (10 + rng.range(200)) << ")\n";
+    hdr << "#define CI_CHAIN_A_" << tag << " CI_CHAIN_B_" << tag << "\n";
+    hdr << "#define CI_CHAIN_B_" << tag << " CI_LIT_" << tag << "\n";
     hdr << "#define CI_NEG_" << tag << " (-" << (1 + rng.range(50)) << ")\n";
     hdr << "#define CI_HEX_" << tag << " 0x" << std::hex << (0x10U + maskVal) << std::dec << "u\n";
     hdr << "#define CI_EXPR_" << tag << " ((1u << " << shiftAmt << ") | " << maskVal << "u)\n";
@@ -182,11 +184,16 @@ void runStructuredValidMode(Rng64 &rng, uint64_t iter, bool hasZ3) {
         << "    uint32_t len;\n"
         << "    uint8_t data[];\n"
         << "};\n";
+    hdr << "struct CiWide {\n"
+        << "    wchar_t wc;\n"
+        << "    __int128 raw128;\n"
+        << "};\n";
     hdr << "extern int ci_ext_fn(const int *" << (useRestrict ? " restrict " : " ") << "p, "
         << "const void *buf, size_t n) "
         << (usePure ? "__attribute__((pure)) " : "")
         << "__attribute__((nonnull(1)));\n";
     hdr << "extern int ci_const_fn(int x, int y) __attribute__((const));\n";
+    hdr << "#define CI_CAST_WRAP(a, b) ((int)ci_const_fn((int)(a), (int)(b)))\n";
     hdr << "extern void ci_mut_void(void *dst, size_t n);\n";
     hdr << "extern int ci_varargs(const char *fmt, ...);\n";
     hdr << "#define CI_FN_ALIAS ci_const_fn\n";
@@ -212,7 +219,9 @@ void runStructuredValidMode(Rng64 &rng, uint64_t iter, bool hasZ3) {
         << "    x := 5i32\n"
         << "    var y: i32 = 6i32\n"
         << "    r1 := ci.ci_ext_fn(&x, &fr, 8u64)\n"
-        << "    r2 := ci.CI_FN_ALIAS(x, y)\n"
+        << "    r2 := ci.CI_FN_ALIAS(x, y) + ci.CI_CAST_WRAP(x, y) + (ci.CI_CHAIN_A_" << tag
+        << " as i32)\n"
+        << "    _ := sizeof(ci.CiWide)\n"
         << "    ci.ci_mut_void(&mut y, 4u64)\n"
         << "    _ := ci.ci_varargs(\"%d\".ptr, r1)\n";
     if (includeStaticInline) {

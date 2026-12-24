@@ -41,10 +41,47 @@ attach[T] Maybe[T] {
         }
     }
 
+    pub func expect(self, msg: str) -> T {
+        match self {
+            case Maybe.Some(v): v
+            case Maybe.None {
+                _ := msg.len
+                trap()
+            }
+        }
+    }
+
     pub func unwrap_or(self, fallback: T) -> T {
         match self {
             case Maybe.Some(v): v
             case Maybe.None: fallback
+        }
+    }
+
+    pub func unwrap_or_else(self, f: func() -> T) -> T {
+        match self {
+            case Maybe.Some(v): v
+            case Maybe.None: f()
+        }
+    }
+
+    pub func or_else(self, f: func() -> Maybe[T]) -> Maybe[T] {
+        match self {
+            case Maybe.Some(v): Maybe.Some(v)
+            case Maybe.None: f()
+        }
+    }
+
+    pub func filter(self, pred: func(*T) -> bool) -> Maybe[T] {
+        match self {
+            case Maybe.Some(v) {
+                if pred(&v) {
+                    Maybe.Some(v)
+                } else {
+                    Maybe.None
+                }
+            }
+            case Maybe.None: Maybe.None
         }
     }
 

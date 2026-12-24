@@ -195,6 +195,17 @@ private:
         std::unordered_map<std::string, uint32_t> labelToIndex;
     };
 
+    struct ReflectVarBinding {
+        ast::ReflectKind kind = ast::ReflectKind::FieldsOf;
+        std::string name;
+        int64_t index = 0;
+        TypeId type = TypeRegistry::kError;
+        bool isBitfield = false;
+        bool hasPayload = false;
+        RecordId ownerRecordId = kInvalidRecordId;
+        ChoiceId ownerChoiceId = kInvalidChoiceId;
+    };
+
     struct SavedSemaState {
         ModuleId modId = kRootModuleId;
         hir::FnId currentFnId = hir::kInvalidFnId;
@@ -210,6 +221,7 @@ private:
         uint32_t inCriticalDepth = 0;
         uint32_t currentTaskInstDepth = 0;
         std::unordered_map<std::string, TypeId> typeParamBindings;
+        std::unordered_map<std::string, ReflectVarBinding> reflectBindings;
         bool inPlaceContext = false;
         std::unordered_map<std::string, std::tuple<hir::LocalId, RecordId, uint32_t, bool>>
             activeClosureCaptures;
@@ -265,6 +277,7 @@ private:
     void registerAllExternGlobals();
     void registerAllStatics();
     void evaluateAllStatics();
+    void evaluateAllStaticAsserts();
     void drainBodyWorklist();
     bool ensureFnBodyChecked(hir::FnId fnId);
 
@@ -426,6 +439,13 @@ private:
     hir::ExprPtr checkUnary(const ast::UnaryExpr &u, Span span, std::optional<TypeId> expected);
     hir::ExprPtr checkAddrOf(const ast::AddrOfExpr &a, Span span);
     hir::ExprPtr checkDeref(const ast::DerefExpr &d, Span span);
+    hir::ExprPtr checkCoalesceExpr(const ast::CoalesceExpr &c, Span span,
+                                   std::optional<TypeId> expected);
+    hir::ExprPtr checkOrElseExpr(const ast::OrElseExpr &oe, Span span,
+                                 std::optional<TypeId> expected);
+    hir::ExprPtr checkReflectField(const ast::ReflectFieldExpr &rf, Span span);
+    hir::ExprPtr checkConstFor(const ast::ConstForExpr &cf, Span span);
+    std::optional<hir::FnId> findFromConversionMethod(TypeId dstTy, TypeId srcTy);
     hir::ExprPtr checkFieldAccess(const ast::FieldAccessExpr &f, Span span,
                                   std::optional<TypeId> expected);
     hir::ExprPtr checkMethodCall(const ast::MethodCallExpr &mc, Span span,
@@ -569,6 +589,7 @@ private:
     uint32_t totalInstantiations_ = 0;
     uint32_t nextInstMangleId_ = 0;
     std::unordered_map<std::string, TypeId> typeParamBindings_;
+    std::unordered_map<std::string, ReflectVarBinding> reflectBindings_;
     std::unordered_map<std::string, RecordId> recordInstCache_;
     std::unordered_map<std::string, ChoiceId> choiceInstCache_;
     std::unordered_map<std::string, hir::FnId> fnInstCache_;

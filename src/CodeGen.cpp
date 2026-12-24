@@ -2443,7 +2443,7 @@ void CodeGen::emitFunctionBody(const hir::Program & /*program*/, const hir::Func
     }
 
     if (!isTerminated()) {
-        emitDefersDownTo(0);
+        emitDefersDownTo(0, bodyVal, useSRetDirect ? currentSRetPtr_ : nullptr);
     }
     deferStack_.clear();
 
@@ -3005,7 +3005,7 @@ void CodeGen::emitExprInto(const hir::Expr &expr, llvm::Value *dstPtr, uint64_t 
                     }
                     return;
                 }
-                llvm::Value *v = emitIntrinsic(node, expr.type);
+                llvm::Value *v = emitIntrinsic(node, expr.type, expr.span);
                 if (!isTerminated() && v != nullptr) {
                     llvm::StoreInst *st = builder_.CreateStore(v, dstPtr);
                     st->setAlignment(llvm::Align(align));
@@ -3184,7 +3184,7 @@ llvm::Value *CodeGen::emitExpr(const hir::Expr &expr) {
             } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
                 return emitPtrOffset(node);
             } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
-                return emitIntrinsic(node, expr.type);
+                return emitIntrinsic(node, expr.type, expr.span);
             } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
                 return emitZone(node, expr.type);
             } else if constexpr (std::is_same_v<T, hir::ZoneOpExpr>) {
@@ -5024,7 +5024,7 @@ void CodeGen::emitDropValue(llvm::Value *val, TypeId ty) {
 }
 
 void CodeGen::emitCleanupAction(const CleanupAction &act) {
-    if (isTerminated()) {
+    if (isTerminated() || act.isErrDefer) {
         return;
     }
     if (act.deferExpr != nullptr) {
@@ -5054,7 +5054,36 @@ void CodeGen::emitCleanupAction(const CleanupAction &act) {
     }
 }
 
-void CodeGen::emitDefersDownTo(size_t targetDepth) {
+bool CodeGen::hasPendingErrDefers(size_t targetDepth) const noexcept {
+    if (deferStack_.size() <= targetDepth) return false;
+    for (size_t s = deferStack_.size(); s > targetDepth; --s) {
+        for (const auto &act : deferStack_[s - 1].actions) {
+            if (act.isErrDefer) return true;
+        }
+    }
+    return false;
+}
+
+void CodeGen::ensureErrorTraceGlobals() {
+    if (errTraceBufGlobal_ != nullptr && errTraceLenGlobal_ != nullptr) {
+        return;
+    }
+    llvm::Type *i64Ty = llvm::Type::getInt64Ty(ctx_);
+    llvm::Type *strTy = toLlvmType(TypeRegistry::kStr);
+    errTraceFrameTy_ = llvm::StructType::create(ctx_, {strTy, i64Ty, strTy}, "__stag_err_frame");
+    llvm::ArrayType *bufTy = llvm::ArrayType::get(errTraceFrameTy_, 16);
+    errTraceBufGlobal_ = new llvm::GlobalVariable(
+        *module_, bufTy, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantAggregateZero::get(bufTy), "__stag_err_trace_buf", nullptr,
+        llvm::GlobalValue::GeneralDynamicTLSModel);
+    errTraceLenGlobal_ = new llvm::GlobalVariable(
+        *module_, i64Ty, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantInt::get(i64Ty, 0), "__stag_err_trace_len", nullptr,
+        llvm::GlobalValue::GeneralDynamicTLSModel);
+}
+
+void CodeGen::emitDefersDownTo(size_t targetDepth, llvm::Value *retValForErr,
+                               llvm::Value *sretPtrForErr) {
     if (isTerminated() || deferStack_.size() <= targetDepth) {
         return;
     }
@@ -5065,9 +5094,95 @@ void CodeGen::emitDefersDownTo(size_t targetDepth) {
             toRun.push_back(*it);
         }
     }
+
+    // Determine whether we are unwinding on function return with active `errdefer` actions.
+    llvm::Value *isErrExit = nullptr;
+    llvm::Value *errPayloadPtr = nullptr;
+    TypeId errPayloadTy = TypeRegistry::kError;
+    const bool returningWithErrDefer =
+        (targetDepth == 0 && currentHirFn_ != nullptr &&
+         (retValForErr != nullptr || sretPtrForErr != nullptr) &&
+         hasPendingErrDefers(targetDepth) && types().isChoice(currentHirFn_->returnType));
+    if (returningWithErrDefer) {
+        const TypeId retTy = currentHirFn_->returnType;
+        const ChoiceId cid = types().get(retTy).choiceId;
+        const ChoiceDef &ch = types().getChoice(cid);
+        std::optional<uint32_t> errVarIdx;
+        for (uint32_t i = 0; i < ch.variants.size(); ++i) {
+            if (ch.variants[i].name == "Err" && ch.variants[i].kind == VariantKind::Tuple) {
+                errVarIdx = i;
+                errPayloadTy = ch.variants[i].tuplePayloadType;
+                break;
+            }
+            if (ch.variants[i].name == "None" && ch.variants[i].kind == VariantKind::Unit) {
+                errVarIdx = i;
+                break;
+            }
+        }
+        if (errVarIdx.has_value()) {
+            llvm::Type *i32Ty = llvm::Type::getInt32Ty(ctx_);
+            llvm::Value *tagVal = nullptr;
+            if (ch.isTagOnly) {
+                if (sretPtrForErr != nullptr) {
+                    tagVal = builder_.CreateLoad(i32Ty, sretPtrForErr, "errdefer.tag");
+                } else {
+                    tagVal = retValForErr;
+                }
+            } else {
+                llvm::StructType *choiceTy = llvmChoiceTypes_[cid];
+                llvm::Value *slotPtr = sretPtrForErr;
+                if (slotPtr == nullptr) {
+                    llvm::AllocaInst *tmp =
+                        createEntryAlloca(currentLlvmFn_, choiceTy, "errdefer.ret");
+                    tmp->setAlignment(llvm::Align(typeAlignment(retTy)));
+                    builder_.CreateStore(retValForErr, tmp);
+                    slotPtr = tmp;
+                }
+                llvm::Value *tagPtr =
+                    builder_.CreateStructGEP(choiceTy, slotPtr, 0, "errdefer.tag.ptr");
+                tagVal = builder_.CreateLoad(i32Ty, tagPtr, "errdefer.tag");
+                errPayloadPtr =
+                    builder_.CreateStructGEP(choiceTy, slotPtr, 1, "errdefer.payload.ptr");
+            }
+            isErrExit = builder_.CreateICmpEQ(
+                tagVal, llvm::ConstantInt::get(i32Ty, *errVarIdx), "errdefer.is_err");
+        }
+    }
+
     for (const CleanupAction &act : toRun) {
         if (isTerminated()) {
             break;
+        }
+        if (act.isErrDefer) {
+            if (isErrExit == nullptr || act.deferExpr == nullptr) {
+                continue;
+            }
+            llvm::BasicBlock *runBB =
+                llvm::BasicBlock::Create(ctx_, "errdefer.run", currentLlvmFn_);
+            llvm::BasicBlock *doneBB =
+                llvm::BasicBlock::Create(ctx_, "errdefer.done", currentLlvmFn_);
+            auto *br = builder_.CreateCondBr(isErrExit, runBB, doneBB);
+            llvm::MDBuilder mdb(ctx_);
+            br->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights(1, 2000));
+            builder_.SetInsertPoint(runBB);
+            if (act.errBindLocal != hir::kInvalidLocalId && errPayloadPtr != nullptr &&
+                !types().isError(errPayloadTy) && !types().isZeroSized(errPayloadTy)) {
+                const TypeId bindTy = currentHirFn_->locals[act.errBindLocal].type;
+                llvm::Value *dst = localAllocas_[act.errBindLocal];
+                if (dst != nullptr) {
+                    if (bindTy == errPayloadTy) {
+                        emitCopyValue(dst, errPayloadPtr, errPayloadTy);
+                    } else if (types().isPointer(bindTy)) {
+                        builder_.CreateStore(errPayloadPtr, dst);
+                    }
+                }
+            }
+            (void)emitExpr(*act.deferExpr);
+            if (!isTerminated()) {
+                builder_.CreateBr(doneBB);
+            }
+            builder_.SetInsertPoint(doneBB);
+            continue;
         }
         emitCleanupAction(act);
     }
@@ -5091,6 +5206,7 @@ llvm::Value *CodeGen::emitCriticalBlockOutlined(const hir::BlockExpr &b, Span bl
             } else if (const auto *es = std::get_if<hir::ExprStmt>(&st.node)) {
                 if (es->expr) selfExpr(*es->expr, selfExpr, selfBlk);
             } else if (const auto *ds = std::get_if<hir::DeferStmt>(&st.node)) {
+                if (ds->isErrDefer) escapesBlock = true;
                 if (ds->action) selfExpr(*ds->action, selfExpr, selfBlk);
             }
         }
@@ -5573,8 +5689,11 @@ llvm::Value *CodeGen::emitBlock(const hir::BlockExpr &b, Span blockSpan,
             }
         } else if (const auto *def = std::get_if<hir::DeferStmt>(&stmt.node)) {
             if (def->action) {
-                deferStack_.back().actions.push_back(
-                    CleanupAction{def->action.get(), hir::kInvalidLocalId});
+                CleanupAction act;
+                act.deferExpr = def->action.get();
+                act.isErrDefer = def->isErrDefer;
+                act.errBindLocal = def->errBindLocal.value_or(hir::kInvalidLocalId);
+                deferStack_.back().actions.push_back(act);
             }
         }
     }
@@ -5592,11 +5711,25 @@ llvm::Value *CodeGen::emitBlock(const hir::BlockExpr &b, Span blockSpan,
     deferStack_.pop_back();
 
     if (!isTerminated()) {
-        for (auto it = scope.actions.rbegin(); it != scope.actions.rend(); ++it) {
-            if (isTerminated()) {
+        bool scopeHasErrDefer = false;
+        for (const auto &act : scope.actions) {
+            if (act.isErrDefer) {
+                scopeHasErrDefer = true;
                 break;
             }
-            emitCleanupAction(*it);
+        }
+        if (deferStack_.empty() && scopeHasErrDefer) {
+            // Top-level function body implicit tail exit: run `errdefer` conditionally on Err/None.
+            deferStack_.push_back(std::move(scope));
+            emitDefersDownTo(0, tailVal, dstPtr);
+            deferStack_.pop_back();
+        } else {
+            for (auto it = scope.actions.rbegin(); it != scope.actions.rend(); ++it) {
+                if (isTerminated()) {
+                    break;
+                }
+                emitCleanupAction(*it);
+            }
         }
     }
 
@@ -5997,6 +6130,10 @@ llvm::Value *CodeGen::emitWhenMatch(const hir::WhenMatchExpr &wm, TypeId resultT
 
     llvm::SwitchInst *sw =
         builder_.CreateSwitch(discrim, defaultBB, static_cast<unsigned>(caseArmIndices.size()));
+    if (wm.isTryColdErr && caseArmIndices.size() == 2) {
+        llvm::MDBuilder mdb(ctx_);
+        sw->setMetadata(llvm::LLVMContext::MD_prof, mdb.createBranchWeights({1, 2000, 1}));
+    }
     std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>> incomings;
 
     for (size_t idx : caseArmIndices) {
@@ -6585,7 +6722,7 @@ llvm::Value *CodeGen::emitReturn(const hir::ReturnExpr &ret) {
         }
     }
 
-    emitDefersDownTo(0);
+    emitDefersDownTo(0, val, useSRetDirect ? currentSRetPtr_ : nullptr);
     if (isTerminated()) {
         return nullptr;
     }
@@ -6834,7 +6971,8 @@ llvm::Value *CodeGen::emitPtrOffset(const hir::PtrOffsetExpr &po) {
     return builder_.CreateGEP(toLlvmType(po.pointeeType), basePtr, {offVal}, "ptr.off");
 }
 
-llvm::Value *CodeGen::emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resultType) {
+llvm::Value *CodeGen::emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resultType,
+                                    Span intrSpan) {
     llvm::Type *i64Ty = llvm::Type::getInt64Ty(ctx_);
     switch (intr.kind) {
     case hir::IntrinsicKind::Trap: {
@@ -7836,6 +7974,110 @@ llvm::Value *CodeGen::emitIntrinsic(const hir::IntrinsicExpr &intr, TypeId resul
                 old, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 0), "rmw.b");
         }
         return old;
+    }
+
+    // 6. Zero-cost error return trace (thread-local 16-slot ring buffer, cold path only)
+    case hir::IntrinsicKind::ErrorTracePush: {
+        if (!options_.runtimeChecks) {
+            return nullptr;
+        }
+        ensureErrorTraceGlobals();
+        std::string fileStr = "<unknown>";
+        int64_t lineNum = 0;
+        if (sources_ != nullptr && intrSpan.isValid()) {
+            if (const SourceFile *sf = sources_->getFile(intrSpan.fileId)) {
+                fileStr = sf->path;
+            }
+            const LineCol lc = sources_->getLineCol(intrSpan.fileId, intrSpan.begin);
+            lineNum = static_cast<int64_t>(lc.line);
+        }
+        const std::string fnStr =
+            (currentHirFn_ != nullptr) ? currentHirFn_->name : std::string("<unknown>");
+        llvm::Value *curLen = builder_.CreateLoad(i64Ty, errTraceLenGlobal_, "et.len");
+        llvm::Value *hasRoom =
+            builder_.CreateICmpULT(curLen, llvm::ConstantInt::get(i64Ty, 16), "et.room");
+        llvm::BasicBlock *pushBB = llvm::BasicBlock::Create(ctx_, "et.push", currentLlvmFn_);
+        llvm::BasicBlock *doneBB = llvm::BasicBlock::Create(ctx_, "et.done", currentLlvmFn_);
+        builder_.CreateCondBr(hasRoom, pushBB, doneBB);
+        builder_.SetInsertPoint(pushBB);
+        llvm::ArrayType *bufTy = llvm::ArrayType::get(errTraceFrameTy_, 16);
+        llvm::Value *zero = llvm::ConstantInt::get(i64Ty, 0);
+        llvm::Value *slotPtr =
+            builder_.CreateInBoundsGEP(bufTy, errTraceBufGlobal_, {zero, curLen}, "et.slot");
+        llvm::Value *filePtr = builder_.CreateStructGEP(errTraceFrameTy_, slotPtr, 0, "et.f.ptr");
+        llvm::Value *linePtr = builder_.CreateStructGEP(errTraceFrameTy_, slotPtr, 1, "et.l.ptr");
+        llvm::Value *fnPtr = builder_.CreateStructGEP(errTraceFrameTy_, slotPtr, 2, "et.fn.ptr");
+        builder_.CreateStore(emitStrConst(fileStr), filePtr);
+        builder_.CreateStore(llvm::ConstantInt::get(i64Ty, static_cast<uint64_t>(lineNum)),
+                             linePtr);
+        builder_.CreateStore(emitStrConst(fnStr), fnPtr);
+        llvm::Value *nextLen =
+            builder_.CreateAdd(curLen, llvm::ConstantInt::get(i64Ty, 1), "et.next");
+        builder_.CreateStore(nextLen, errTraceLenGlobal_);
+        builder_.CreateBr(doneBB);
+        builder_.SetInsertPoint(doneBB);
+        return nullptr;
+    }
+    case hir::IntrinsicKind::ErrorTraceDepth: {
+        if (!options_.runtimeChecks) {
+            return llvm::ConstantInt::get(i64Ty, 0);
+        }
+        ensureErrorTraceGlobals();
+        return builder_.CreateLoad(i64Ty, errTraceLenGlobal_, "et.depth");
+    }
+    case hir::IntrinsicKind::ErrorTraceClear: {
+        if (!options_.runtimeChecks) {
+            return nullptr;
+        }
+        ensureErrorTraceGlobals();
+        builder_.CreateStore(llvm::ConstantInt::get(i64Ty, 0), errTraceLenGlobal_);
+        return nullptr;
+    }
+    case hir::IntrinsicKind::ErrorTraceFile:
+    case hir::IntrinsicKind::ErrorTraceLine:
+    case hir::IntrinsicKind::ErrorTraceFunc: {
+        llvm::Value *idx = emitExpr(*intr.args[0]);
+        if (isTerminated() || !idx) return nullptr;
+        const bool isLine = (intr.kind == hir::IntrinsicKind::ErrorTraceLine);
+        llvm::Type *resLlvmTy = isLine ? static_cast<llvm::Type *>(i64Ty)
+                                       : toLlvmType(TypeRegistry::kStr);
+        if (!options_.runtimeChecks) {
+            return isLine ? static_cast<llvm::Value *>(llvm::ConstantInt::get(i64Ty, 0))
+                          : emitStrConst("");
+        }
+        ensureErrorTraceGlobals();
+        llvm::Value *curLen = builder_.CreateLoad(i64Ty, errTraceLenGlobal_, "et.len");
+        llvm::Value *nonNeg =
+            builder_.CreateICmpSGE(idx, llvm::ConstantInt::get(i64Ty, 0), "et.ge0");
+        llvm::Value *inLen = builder_.CreateICmpSLT(idx, curLen, "et.lt");
+        llvm::Value *inCap =
+            builder_.CreateICmpSLT(idx, llvm::ConstantInt::get(i64Ty, 16), "et.cap");
+        llvm::Value *ok =
+            builder_.CreateAnd(builder_.CreateAnd(nonNeg, inLen), inCap, "et.ok");
+        llvm::BasicBlock *loadBB = llvm::BasicBlock::Create(ctx_, "et.load", currentLlvmFn_);
+        llvm::BasicBlock *emptyBB = llvm::BasicBlock::Create(ctx_, "et.empty", currentLlvmFn_);
+        llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(ctx_, "et.merge", currentLlvmFn_);
+        builder_.CreateCondBr(ok, loadBB, emptyBB);
+        builder_.SetInsertPoint(loadBB);
+        llvm::ArrayType *bufTy = llvm::ArrayType::get(errTraceFrameTy_, 16);
+        llvm::Value *slotPtr = builder_.CreateInBoundsGEP(
+            bufTy, errTraceBufGlobal_, {llvm::ConstantInt::get(i64Ty, 0), idx}, "et.slot");
+        const unsigned fIdx = (intr.kind == hir::IntrinsicKind::ErrorTraceFile)
+                                  ? 0U
+                                  : (isLine ? 1U : 2U);
+        llvm::Value *fieldPtr =
+            builder_.CreateStructGEP(errTraceFrameTy_, slotPtr, fIdx, "et.fld.ptr");
+        llvm::Value *loaded = builder_.CreateLoad(resLlvmTy, fieldPtr, "et.fld");
+        builder_.CreateBr(mergeBB);
+        builder_.SetInsertPoint(emptyBB);
+        llvm::Value *fallback = isLine ? static_cast<llvm::Value *>(llvm::ConstantInt::get(i64Ty, 0))
+                                       : emitStrConst("");
+        builder_.CreateBr(mergeBB);
+        builder_.SetInsertPoint(mergeBB);
+        llvm::PHINode *phi = builder_.CreatePHI(resLlvmTy, 2, "et.res");
+        phi->addIncoming(loaded, loadBB);
+        phi->addIncoming(fallback, emptyBB);
+        return phi;
     }
     }
     return nullptr;

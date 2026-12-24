@@ -16,10 +16,13 @@
 #include "stag/ConstEval.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace stag {
@@ -109,11 +112,119 @@ double roundToF32NoUb(double v) noexcept {
     return static_cast<double>(static_cast<float>(v));
 }
 
+bool constValueEquals(const ConstValue &a, const ConstValue &b) noexcept {
+    if (a.kind != b.kind || a.type != b.type) return false;
+    switch (a.kind) {
+    case ConstKind::Error:
+    case ConstKind::Unit:
+    case ConstKind::NullPtr:
+        return true;
+    case ConstKind::Bool:
+        return a.boolVal == b.boolVal;
+    case ConstKind::Int:
+        return a.intBits == b.intBits;
+    case ConstKind::Float: {
+        uint64_t ba = 0, bb = 0;
+        std::memcpy(&ba, &a.floatVal, sizeof(ba));
+        std::memcpy(&bb, &b.floatVal, sizeof(bb));
+        return ba == bb;
+    }
+    case ConstKind::Str:
+        return a.strVal == b.strVal;
+    case ConstKind::FnPtr:
+        return a.fnId == b.fnId;
+    case ConstKind::Array:
+    case ConstKind::Tuple:
+    case ConstKind::Record:
+    case ConstKind::Choice:
+        if (a.activeIndex != b.activeIndex || a.elements.size() != b.elements.size()) return false;
+        for (size_t i = 0; i < a.elements.size(); ++i) {
+            if (!constValueEquals(a.elements[i], b.elements[i])) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+uint64_t hashMix64(uint64_t h, uint64_t v) noexcept {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+uint64_t hashConstValue(const ConstValue &v, uint32_t depth = 0) noexcept {
+    uint64_t h = hashMix64(static_cast<uint64_t>(v.kind), static_cast<uint64_t>(v.type));
+    if (depth > 32) return h;
+    switch (v.kind) {
+    case ConstKind::Bool:
+        return hashMix64(h, v.boolVal ? 1ULL : 0ULL);
+    case ConstKind::Int:
+        return hashMix64(h, v.intBits);
+    case ConstKind::Float: {
+        uint64_t fb = 0;
+        std::memcpy(&fb, &v.floatVal, sizeof(fb));
+        return hashMix64(h, fb);
+    }
+    case ConstKind::Str:
+        for (char ch : v.strVal) h = hashMix64(h, static_cast<uint64_t>(static_cast<unsigned char>(ch)));
+        return h;
+    case ConstKind::FnPtr:
+        return hashMix64(h, v.fnId);
+    case ConstKind::Array:
+    case ConstKind::Tuple:
+    case ConstKind::Record:
+    case ConstKind::Choice:
+        h = hashMix64(h, v.activeIndex);
+        h = hashMix64(h, v.elements.size());
+        for (const auto &e : v.elements) {
+            h = hashMix64(h, hashConstValue(e, depth + 1));
+        }
+        return h;
+    default:
+        return h;
+    }
+}
+
+uint64_t countConstCells(const ConstValue &v, uint32_t depth = 0) noexcept {
+    if (depth > 32) return 1ULL;
+    uint64_t c = 1ULL;
+    if (v.kind == ConstKind::Str) {
+        c += (v.strVal.size() / 8ULL);
+    }
+    for (const auto &e : v.elements) {
+        c += countConstCells(e, depth + 1);
+    }
+    return c;
+}
+
+bool localPtrEquals(const LocalPtr &a, const LocalPtr &b) noexcept {
+    if (a.valid != b.valid) return false;
+    if (!a.valid) return true;
+    if (a.frameIdx != b.frameIdx || a.localId != b.localId || a.steps.size() != b.steps.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.steps.size(); ++i) {
+        if (a.steps[i].isField != b.steps[i].isField || a.steps[i].index != b.steps[i].index) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t hashLocalPtr(const LocalPtr &p) noexcept {
+    if (!p.valid) return 0ULL;
+    uint64_t h = hashMix64(p.frameIdx, p.localId);
+    for (const auto &s : p.steps) {
+        h = hashMix64(h, (static_cast<uint64_t>(s.index) << 1) | (s.isField ? 1ULL : 0ULL));
+    }
+    return h;
+}
+
 class EvalSession {
 public:
     EvalSession(const hir::Program &program, DiagnosticEngine &diags,
-                const ConstEvaluator::EnsureFnBodyFn &ensureFnBody) noexcept
-        : program_(program), diags_(diags), ensureFnBody_(ensureFnBody) {}
+                const ConstEvaluator::EnsureFnBodyFn &ensureFnBody,
+                const ConstEvalLimits &limits) noexcept
+        : program_(program), diags_(diags), ensureFnBody_(ensureFnBody), limits_(limits) {}
 
     std::optional<ConstValue> runRoot(const hir::Expr &expr, Span rootSpan) {
         frames_.emplace_back(); // Synthetic root frame
@@ -148,16 +259,104 @@ private:
     const TypeRegistry &types() const noexcept { return program_.types; }
 
     bool tick(Span span) {
-        if (++steps_ > ConstEvaluator::kMaxSteps) {
+        if (++steps_ > limits_.maxSteps) {
             diags_.error("E2079",
                          "compile-time evaluation exceeded maximum step limit (" +
-                             std::to_string(ConstEvaluator::kMaxSteps) +
+                             std::to_string(limits_.maxSteps) +
                              "; possible infinite loop)",
                          span);
             return false;
         }
         return true;
     }
+
+    bool chargeCells(uint64_t n, Span span) {
+        if (n > limits_.maxCells || totalCells_ > limits_.maxCells - n) {
+            diags_.error("E2079",
+                         "compile-time evaluation exceeded maximum value-cell budget (" +
+                             std::to_string(limits_.maxCells) + " cells)",
+                         span);
+            return false;
+        }
+        totalCells_ += n;
+        return true;
+    }
+
+    struct LoopStateSnapshot {
+        std::vector<std::vector<ConstValue>> frameLocals;
+        std::vector<std::vector<LocalPtr>> framePtrs;
+
+        bool operator==(const LoopStateSnapshot &o) const noexcept {
+            if (frameLocals.size() != o.frameLocals.size() ||
+                framePtrs.size() != o.framePtrs.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < frameLocals.size(); ++i) {
+                if (frameLocals[i].size() != o.frameLocals[i].size()) return false;
+                for (size_t j = 0; j < frameLocals[i].size(); ++j) {
+                    if (!constValueEquals(frameLocals[i][j], o.frameLocals[i][j])) return false;
+                }
+            }
+            for (size_t i = 0; i < framePtrs.size(); ++i) {
+                if (framePtrs[i].size() != o.framePtrs[i].size()) return false;
+                for (size_t j = 0; j < framePtrs[i].size(); ++j) {
+                    if (!localPtrEquals(framePtrs[i][j], o.framePtrs[i][j])) return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    uint64_t hashAllFrames() const noexcept {
+        uint64_t h = hashMix64(0x517cc1b727220a95ULL, frames_.size());
+        for (const auto &fr : frames_) {
+            h = hashMix64(h, fr.locals.size());
+            for (const auto &lv : fr.locals) {
+                h = hashMix64(h, hashConstValue(lv));
+            }
+        }
+        for (const auto &pm : localPtrMap_) {
+            h = hashMix64(h, pm.size());
+            for (const auto &lp : pm) {
+                h = hashMix64(h, hashLocalPtr(lp));
+            }
+        }
+        return h;
+    }
+
+    LoopStateSnapshot captureAllFrames() const {
+        LoopStateSnapshot snap;
+        snap.frameLocals.reserve(frames_.size());
+        for (const auto &fr : frames_) {
+            snap.frameLocals.push_back(fr.locals);
+        }
+        snap.framePtrs = localPtrMap_;
+        return snap;
+    }
+
+    struct CallKey {
+        hir::FnId fnId = hir::kInvalidFnId;
+        std::vector<ConstValue> args;
+
+        bool operator==(const CallKey &o) const noexcept {
+            if (fnId != o.fnId || args.size() != o.args.size()) return false;
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (!constValueEquals(args[i], o.args[i])) return false;
+            }
+            return true;
+        }
+    };
+
+    struct CallKeyHash {
+        size_t operator()(const CallKey &k) const noexcept {
+            uint64_t h = hashMix64(0x9e3779b97f4a7c15ULL, k.fnId);
+            h = hashMix64(h, k.args.size());
+            for (const auto &a : k.args) {
+                h = hashMix64(h, hashConstValue(a));
+            }
+            return static_cast<size_t>(h);
+        }
+    };
 
     ConstValue makeDefaultValue(TypeId tid) const {
         if (types().isUnit(tid) || types().isNever(tid)) return ConstValue::makeUnit();
@@ -382,9 +581,18 @@ private:
                 return FlowResult::ok(EvalVal::fromConst(ConstValue::makeBool(lv.cv.strVal == rv.cv.strVal)));
             if (op == ast::BinaryOp::Ne)
                 return FlowResult::ok(EvalVal::fromConst(ConstValue::makeBool(lv.cv.strVal != rv.cv.strVal)));
+            if (op == ast::BinaryOp::Lt)
+                return FlowResult::ok(EvalVal::fromConst(ConstValue::makeBool(lv.cv.strVal < rv.cv.strVal)));
+            if (op == ast::BinaryOp::Le)
+                return FlowResult::ok(EvalVal::fromConst(ConstValue::makeBool(lv.cv.strVal <= rv.cv.strVal)));
+            if (op == ast::BinaryOp::Gt)
+                return FlowResult::ok(EvalVal::fromConst(ConstValue::makeBool(lv.cv.strVal > rv.cv.strVal)));
+            if (op == ast::BinaryOp::Ge)
+                return FlowResult::ok(EvalVal::fromConst(ConstValue::makeBool(lv.cv.strVal >= rv.cv.strVal)));
         }
-        if (types().isChoice(opTy)) {
-            const bool eq = (lv.cv.activeIndex == rv.cv.activeIndex);
+        if (types().isChoice(opTy) || types().isArray(opTy) || types().isTuple(opTy) ||
+            types().isRecord(opTy)) {
+            const bool eq = constValueEquals(lv.cv, rv.cv);
             if (op == ast::BinaryOp::Eq) return FlowResult::ok(EvalVal::fromConst(ConstValue::makeBool(eq)));
             if (op == ast::BinaryOp::Ne) return FlowResult::ok(EvalVal::fromConst(ConstValue::makeBool(!eq)));
         }
@@ -581,10 +789,10 @@ private:
             diags_.error("E2078", "invalid function call in compile-time evaluation", callSpan);
             return FlowResult::err();
         }
-        if (frames_.size() >= ConstEvaluator::kMaxCallDepth) {
+        if (frames_.size() >= limits_.maxCallDepth) {
             diags_.error("E2079",
                          "compile-time evaluation exceeded maximum call depth (" +
-                             std::to_string(ConstEvaluator::kMaxCallDepth) + ")",
+                             std::to_string(limits_.maxCallDepth) + ")",
                          callSpan);
             return FlowResult::err();
         }
@@ -596,8 +804,40 @@ private:
             diags_.error("E2078",
                          "cannot call non-const function '" + fn.name +
                              "' in compile-time evaluation",
-                         callSpan, {}, {"mark '" + fn.name + "' as 'const fn' to allow compile-time calls"});
+                         callSpan, {}, {"mark '" + fn.name + "' as 'const func' to allow compile-time calls"});
             return FlowResult::err();
+        }
+
+        // Pure value call (no pointer arguments): check exact recursion cycle & memoization cache!
+        bool hasPtrArg = false;
+        for (const auto &a : args) {
+            if (a.ptr.valid) {
+                hasPtrArg = true;
+                break;
+            }
+        }
+        std::optional<CallKey> pureKey;
+        if (!hasPtrArg) {
+            CallKey key;
+            key.fnId = fnId;
+            key.args.reserve(args.size());
+            for (const auto &a : args) key.args.push_back(a.cv);
+
+            // 1. Exact recursion cycle check (direct or mutual recursion with identical arguments).
+            for (const auto &active : activeCalls_) {
+                if (active == key) {
+                    diags_.error("E2079",
+                                 "compile-time call to 'const func " + fn.name +
+                                     "' entered an infinite recursion cycle with identical arguments",
+                                 callSpan);
+                    return FlowResult::err();
+                }
+            }
+            // 2. Memoization cache lookup (turns overlapping subproblems like fib(45) into O(N)).
+            if (auto it = memoCache_.find(key); it != memoCache_.end()) {
+                return FlowResult::ok(EvalVal::fromConst(it->second));
+            }
+            pureKey = std::move(key);
         }
 
         Frame frame;
@@ -607,12 +847,7 @@ private:
         for (const auto &loc : fn.locals) {
             if (loc.isParam) {
                 if (argCursor < args.size()) {
-                    // Preserve LocalPtr if this param is a pointer passed by reference (e.g. `&self`)
-                    if (args[argCursor].ptr.valid) {
-                        frame.locals[loc.id] = args[argCursor].cv;
-                    } else {
-                        frame.locals[loc.id] = args[argCursor].cv;
-                    }
+                    frame.locals[loc.id] = args[argCursor].cv;
                     ++argCursor;
                 }
             } else {
@@ -633,9 +868,15 @@ private:
 
         frames_.push_back(std::move(frame));
         localPtrMap_.push_back(std::move(paramPtrs));
+        if (pureKey.has_value()) {
+            activeCalls_.push_back(*pureKey);
+        }
 
         FlowResult bodyRes = evalExpr(*fn.body);
 
+        if (pureKey.has_value()) {
+            activeCalls_.pop_back();
+        }
         frames_.pop_back();
         localPtrMap_.pop_back();
 
@@ -643,9 +884,13 @@ private:
             return FlowResult::err();
         }
         if (bodyRes.kind == FlowKind::Return || bodyRes.kind == FlowKind::Normal) {
+            if (pureKey.has_value() && !bodyRes.value.ptr.valid && bodyRes.value.cv.isValid() &&
+                memoCache_.size() < limits_.maxMemoEntries) {
+                memoCache_.emplace(std::move(*pureKey), bodyRes.value.cv);
+            }
             return FlowResult::ok(std::move(bodyRes.value));
         }
-        diags_.error("E2078", "unexpected break/continue escaped const fn '" + fn.name + "'",
+        diags_.error("E2078", "unexpected break/continue escaped const func '" + fn.name + "'",
                      callSpan);
         return FlowResult::err();
     }
@@ -897,9 +1142,12 @@ private:
                                  expr.span);
                     return FlowResult::err();
                 } else if constexpr (std::is_same_v<T, hir::SliceExpr>) {
-                    if (!types().isStr(node.baseContainerType)) {
+                    const bool isStrSlice = types().isStr(node.baseContainerType);
+                    const bool isArrOrSlice = types().isArray(node.baseContainerType) ||
+                                              types().isSlice(node.baseContainerType);
+                    if (!isStrSlice && !isArrOrSlice) {
                         diags_.error("E2078",
-                                     "only string slicing is supported in compile-time evaluation",
+                                     "unsupported slice container in compile-time evaluation",
                                      expr.span);
                         return FlowResult::err();
                     }
@@ -910,7 +1158,8 @@ private:
                         src = resolveLocalPtr(bv.value.ptr, expr.span);
                         if (!src) return FlowResult::err();
                     }
-                    const int64_t len = static_cast<int64_t>(src->strVal.size());
+                    const int64_t len = isStrSlice ? static_cast<int64_t>(src->strVal.size())
+                                                   : static_cast<int64_t>(src->elements.size());
                     int64_t lo = 0;
                     int64_t hi = len;
                     if (node.start) {
@@ -925,7 +1174,7 @@ private:
                         if (node.inclusive) {
                             if (hi == std::numeric_limits<int64_t>::max()) {
                                 diags_.error("E2078",
-                                             "inclusive string slice range overflow at compile time",
+                                             "inclusive slice range overflow at compile time",
                                              expr.span);
                                 return FlowResult::err();
                             }
@@ -933,12 +1182,26 @@ private:
                         }
                     }
                     if (lo < 0 || hi < lo || hi > len) {
-                        diags_.error("E2078", "string slice range out of bounds at compile time",
+                        diags_.error("E2078", "slice range out of bounds at compile time",
                                      expr.span);
                         return FlowResult::err();
                     }
-                    return FlowResult::ok(EvalVal::fromConst(ConstValue::makeStr(
-                        src->strVal.substr(static_cast<size_t>(lo), static_cast<size_t>(hi - lo)))));
+                    if (isStrSlice) {
+                        return FlowResult::ok(EvalVal::fromConst(ConstValue::makeStr(
+                            src->strVal.substr(static_cast<size_t>(lo),
+                                               static_cast<size_t>(hi - lo)))));
+                    }
+                    const size_t sliceCount = static_cast<size_t>(hi - lo);
+                    if (!chargeCells(sliceCount + 1ULL, expr.span)) {
+                        return FlowResult::err();
+                    }
+                    std::vector<ConstValue> sub;
+                    sub.reserve(sliceCount);
+                    for (int64_t k = lo; k < hi; ++k) {
+                        sub.push_back(src->elements[static_cast<size_t>(k)]);
+                    }
+                    return FlowResult::ok(
+                        EvalVal::fromConst(ConstValue::makeArray(expr.type, std::move(sub))));
                 } else if constexpr (std::is_same_v<T, hir::RecordLitExpr>) {
                     const RecordDef &rec = types().getRecord(node.recordId);
                     std::vector<ConstValue> fields;
@@ -1024,6 +1287,12 @@ private:
                         diags_.error("E2078",
                                      "cannot store local pointer inside array at compile time",
                                      node.value->span);
+                        return FlowResult::err();
+                    }
+                    const uint64_t elemCells = countConstCells(val.value.cv);
+                    if (node.count > limits_.maxCells ||
+                        (elemCells > 0 && node.count > limits_.maxCells / elemCells) ||
+                        !chargeCells(node.count * elemCells, expr.span)) {
                         return FlowResult::err();
                     }
                     std::vector<ConstValue> elems(static_cast<size_t>(node.count), val.value.cv);
@@ -1340,10 +1609,39 @@ private:
                     frames_.back().loopDeferDepths.emplace_back(node.id, baseDeferDepth);
                     FlowResult loopResult = FlowResult::ok(EvalVal::fromConst(ConstValue::makeUnit()));
 
+                    // Exact finite-state loop cycle detection: deterministic const evaluation
+                    // visiting the exact same local/pointer state twice at the same loop header is
+                    // a mathematical proof of non-termination (zero false positives).
+                    std::unordered_map<uint64_t, std::vector<LoopStateSnapshot>> seenStates;
+                    uint32_t trackedStateCount = 0;
+
                     while (true) {
                         if (!tick(expr.span)) {
                             loopResult = FlowResult::err();
                             break;
+                        }
+                        if (trackedStateCount < limits_.maxTrackedLoopStates) {
+                            const uint64_t stateHash = hashAllFrames();
+                            auto &bucket = seenStates[stateHash];
+                            LoopStateSnapshot curSnap = captureAllFrames();
+                            bool repeated = false;
+                            for (const auto &prev : bucket) {
+                                if (prev == curSnap) {
+                                    repeated = true;
+                                    break;
+                                }
+                            }
+                            if (repeated) {
+                                diags_.error(
+                                    "E2079",
+                                    "compile-time loop entered a repeating state cycle "
+                                    "(proven non-terminating)",
+                                    expr.span);
+                                loopResult = FlowResult::err();
+                                break;
+                            }
+                            bucket.push_back(std::move(curSnap));
+                            ++trackedStateCount;
                         }
                         if (node.condition) {
                             FlowResult cv = evalExpr(*node.condition);
@@ -1419,8 +1717,9 @@ private:
                                  "evaluation",
                                  expr.span);
                     return FlowResult::err();
+                } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                    return evalPureIntrinsic(node, expr.type, expr.span);
                 } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr> ||
-                                     std::is_same_v<T, hir::IntrinsicExpr> ||
                                      std::is_same_v<T, hir::ZoneExpr> ||
                                      std::is_same_v<T, hir::ZoneOpExpr> ||
                                      std::is_same_v<T, hir::DispatchExpr> ||
@@ -1441,20 +1740,536 @@ private:
             expr.node);
     }
 
+    FlowResult evalPureIntrinsic(const hir::IntrinsicExpr &node, TypeId resultTy, Span span) {
+        auto evalArgs = [&](std::vector<EvalVal> &out) -> FlowResult {
+            out.reserve(node.args.size());
+            for (const auto &a : node.args) {
+                FlowResult r = evalExpr(*a);
+                if (r.kind != FlowKind::Normal) return r;
+                out.push_back(std::move(r.value));
+            }
+            return FlowResult::ok(EvalVal::fromConst(ConstValue::makeUnit()));
+        };
+
+        auto wrapF = [&](double r) {
+            const double out = (resultTy == TypeRegistry::kF32) ? roundToF32NoUb(r) : r;
+            return FlowResult::ok(EvalVal::fromConst(ConstValue::makeFloat(resultTy, out)));
+        };
+
+        switch (node.kind) {
+        case hir::IntrinsicKind::ExpectLikely:
+        case hir::IntrinsicKind::ExpectUnlikely:
+        case hir::IntrinsicKind::BlackBox: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (args.empty()) return FlowResult::err();
+            return FlowResult::ok(std::move(args[0]));
+        }
+        case hir::IntrinsicKind::SelectBranchless:
+        case hir::IntrinsicKind::CtSelect: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (args.size() < 3) return FlowResult::err();
+            return FlowResult::ok(args[0].cv.boolVal ? std::move(args[1]) : std::move(args[2]));
+        }
+        case hir::IntrinsicKind::Assume: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (!args.empty() && !args[0].cv.boolVal) {
+                diags_.error("E2077", "'assume(false)' violated during compile-time evaluation",
+                             span);
+                return FlowResult::err();
+            }
+            return FlowResult::ok(EvalVal::fromConst(ConstValue::makeUnit()));
+        }
+        case hir::IntrinsicKind::ErrorTracePush:
+            // Zero-cost runtime error trace push is a benign no-op during compile-time `?` evaluation.
+            return FlowResult::ok(EvalVal::fromConst(ConstValue::makeUnit()));
+        case hir::IntrinsicKind::UnreachableUnchecked:
+            diags_.error("E2077",
+                         "'unreachable_unchecked()' reached during compile-time evaluation", span);
+            return FlowResult::err();
+        case hir::IntrinsicKind::MathSqrt:
+        case hir::IntrinsicKind::MathAbs:
+        case hir::IntrinsicKind::MathFloor:
+        case hir::IntrinsicKind::MathCeil:
+        case hir::IntrinsicKind::MathRound:
+        case hir::IntrinsicKind::MathTrunc:
+        case hir::IntrinsicKind::MathSin:
+        case hir::IntrinsicKind::MathCos:
+        case hir::IntrinsicKind::MathExp:
+        case hir::IntrinsicKind::MathLog:
+        case hir::IntrinsicKind::MathLog10: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (args.empty()) return FlowResult::err();
+            const double x = args[0].cv.floatVal;
+            switch (node.kind) {
+            case hir::IntrinsicKind::MathSqrt: return wrapF(std::sqrt(x));
+            case hir::IntrinsicKind::MathAbs: return wrapF(std::fabs(x));
+            case hir::IntrinsicKind::MathFloor: return wrapF(std::floor(x));
+            case hir::IntrinsicKind::MathCeil: return wrapF(std::ceil(x));
+            case hir::IntrinsicKind::MathRound: return wrapF(std::round(x));
+            case hir::IntrinsicKind::MathTrunc: return wrapF(std::trunc(x));
+            case hir::IntrinsicKind::MathSin: return wrapF(std::sin(x));
+            case hir::IntrinsicKind::MathCos: return wrapF(std::cos(x));
+            case hir::IntrinsicKind::MathExp: return wrapF(std::exp(x));
+            case hir::IntrinsicKind::MathLog: return wrapF(std::log(x));
+            case hir::IntrinsicKind::MathLog10: return wrapF(std::log10(x));
+            default: break;
+            }
+            return FlowResult::err();
+        }
+        case hir::IntrinsicKind::MathMin:
+        case hir::IntrinsicKind::MathMax:
+        case hir::IntrinsicKind::MathPow: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (args.size() < 2) return FlowResult::err();
+            const double a = args[0].cv.floatVal;
+            const double b = args[1].cv.floatVal;
+            if (node.kind == hir::IntrinsicKind::MathMin) return wrapF(std::fmin(a, b));
+            if (node.kind == hir::IntrinsicKind::MathMax) return wrapF(std::fmax(a, b));
+            return wrapF(std::pow(a, b));
+        }
+        case hir::IntrinsicKind::MathFma: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (args.size() < 3) return FlowResult::err();
+            return wrapF(std::fma(args[0].cv.floatVal, args[1].cv.floatVal, args[2].cv.floatVal));
+        }
+        case hir::IntrinsicKind::BitClz:
+        case hir::IntrinsicKind::BitCtz:
+        case hir::IntrinsicKind::BitPopcnt:
+        case hir::IntrinsicKind::BitBswap:
+        case hir::IntrinsicKind::BitReverse: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (args.empty() || !types().isConcreteInt(resultTy)) return FlowResult::err();
+            const uint32_t bits = types().bitWidth(resultTy);
+            const uint64_t mask = maskForBits(bits);
+            const uint64_t x = args[0].cv.intBits & mask;
+            uint64_t res = 0;
+            if (node.kind == hir::IntrinsicKind::BitClz) {
+                res = (x == 0) ? bits : static_cast<uint64_t>(static_cast<uint32_t>(std::countl_zero(x)) - (64U - bits));
+            } else if (node.kind == hir::IntrinsicKind::BitCtz) {
+                res = (x == 0) ? bits : static_cast<uint64_t>(std::countr_zero(x));
+            } else if (node.kind == hir::IntrinsicKind::BitPopcnt) {
+                res = static_cast<uint64_t>(std::popcount(x));
+            } else if (node.kind == hir::IntrinsicKind::BitBswap) {
+                const uint32_t bytes = bits / 8U;
+                for (uint32_t i = 0; i < bytes; ++i) {
+                    res |= ((x >> (i * 8U)) & 0xFFULL) << ((bytes - 1U - i) * 8U);
+                }
+            } else {
+                for (uint32_t i = 0; i < bits; ++i) {
+                    if (((x >> i) & 1ULL) != 0ULL) res |= (1ULL << (bits - 1U - i));
+                }
+            }
+            return FlowResult::ok(EvalVal::fromConst(ConstValue::makeInt(resultTy, res & mask)));
+        }
+        case hir::IntrinsicKind::BitRotl:
+        case hir::IntrinsicKind::BitRotr:
+        case hir::IntrinsicKind::BitPdep:
+        case hir::IntrinsicKind::BitPext: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (args.size() < 2 || !types().isConcreteInt(resultTy)) return FlowResult::err();
+            const uint32_t bits = types().bitWidth(resultTy);
+            const uint64_t mask = maskForBits(bits);
+            const uint64_t x = args[0].cv.intBits & mask;
+            const uint64_t y = args[1].cv.intBits & mask;
+            uint64_t res = 0;
+            if (node.kind == hir::IntrinsicKind::BitRotl) {
+                const uint32_t s = static_cast<uint32_t>(y % bits);
+                res = (s == 0) ? x : (((x << s) | (x >> (bits - s))) & mask);
+            } else if (node.kind == hir::IntrinsicKind::BitRotr) {
+                const uint32_t s = static_cast<uint32_t>(y % bits);
+                res = (s == 0) ? x : (((x >> s) | (x << (bits - s))) & mask);
+            } else if (node.kind == hir::IntrinsicKind::BitPdep) {
+                uint64_t k = 0;
+                for (uint32_t i = 0; i < bits; ++i) {
+                    if (((y >> i) & 1ULL) != 0ULL) {
+                        if (((x >> k) & 1ULL) != 0ULL) res |= (1ULL << i);
+                        ++k;
+                    }
+                }
+            } else {
+                uint64_t k = 0;
+                for (uint32_t i = 0; i < bits; ++i) {
+                    if (((y >> i) & 1ULL) != 0ULL) {
+                        if (((x >> i) & 1ULL) != 0ULL) res |= (1ULL << k);
+                        ++k;
+                    }
+                }
+            }
+            return FlowResult::ok(EvalVal::fromConst(ConstValue::makeInt(resultTy, res & mask)));
+        }
+        case hir::IntrinsicKind::BitCast: {
+            std::vector<EvalVal> args;
+            FlowResult ar = evalArgs(args);
+            if (ar.kind != FlowKind::Normal) return ar;
+            if (args.empty()) return FlowResult::err();
+            const TypeId fromTy = node.args[0]->type;
+            if (types().isConcreteInt(fromTy) && types().isConcreteInt(resultTy) &&
+                types().bitWidth(fromTy) == types().bitWidth(resultTy)) {
+                return FlowResult::ok(EvalVal::fromConst(ConstValue::makeInt(
+                    resultTy, args[0].cv.intBits & maskForBits(types().bitWidth(resultTy)))));
+            }
+            if (fromTy == TypeRegistry::kF32 && types().isConcreteInt(resultTy) &&
+                types().bitWidth(resultTy) == 32) {
+                const float f = static_cast<float>(args[0].cv.floatVal);
+                uint32_t bits32 = 0;
+                std::memcpy(&bits32, &f, sizeof(bits32));
+                return FlowResult::ok(EvalVal::fromConst(ConstValue::makeInt(resultTy, bits32)));
+            }
+            if (types().isConcreteInt(fromTy) && types().bitWidth(fromTy) == 32 &&
+                resultTy == TypeRegistry::kF32) {
+                const uint32_t bits32 = static_cast<uint32_t>(args[0].cv.intBits & 0xFFFFFFFFULL);
+                float f = 0.0f;
+                std::memcpy(&f, &bits32, sizeof(f));
+                return FlowResult::ok(
+                    EvalVal::fromConst(ConstValue::makeFloat(resultTy, static_cast<double>(f))));
+            }
+            if (fromTy == TypeRegistry::kF64 && types().isConcreteInt(resultTy) &&
+                types().bitWidth(resultTy) == 64) {
+                uint64_t bits64 = 0;
+                std::memcpy(&bits64, &args[0].cv.floatVal, sizeof(bits64));
+                return FlowResult::ok(EvalVal::fromConst(ConstValue::makeInt(resultTy, bits64)));
+            }
+            if (types().isConcreteInt(fromTy) && types().bitWidth(fromTy) == 64 &&
+                resultTy == TypeRegistry::kF64) {
+                double d = 0.0;
+                std::memcpy(&d, &args[0].cv.intBits, sizeof(d));
+                return FlowResult::ok(EvalVal::fromConst(ConstValue::makeFloat(resultTy, d)));
+            }
+            diags_.error("E2078",
+                         "unsupported 'bit_cast' types in compile-time evaluation", span);
+            return FlowResult::err();
+        }
+        default:
+            diags_.error("E2078",
+                         "low-level pointer/zone/memory intrinsic cannot be executed in "
+                         "compile-time evaluation",
+                         span);
+            return FlowResult::err();
+        }
+    }
+
     const hir::Program &program_;
     DiagnosticEngine &diags_;
     const ConstEvaluator::EnsureFnBodyFn &ensureFnBody_;
+    ConstEvalLimits limits_;
     std::vector<Frame> frames_;
     std::vector<std::vector<LocalPtr>> localPtrMap_;
+    std::vector<CallKey> activeCalls_;
+    std::unordered_map<CallKey, ConstValue, CallKeyHash> memoCache_;
     uint64_t steps_ = 0;
+    uint64_t totalCells_ = 0;
     uint32_t evalDepth_ = 0;
 };
+
+// ============================================================================
+// Opportunistic Compile-Time Constant Folding over HIR (fast, bounded, safe)
+// ============================================================================
+
+bool isLiteralLeaf(const hir::Expr &e) noexcept {
+    return std::holds_alternative<hir::IntConst>(e.node) ||
+           std::holds_alternative<hir::FloatConst>(e.node) ||
+           std::holds_alternative<hir::BoolConst>(e.node) ||
+           std::holds_alternative<hir::StrConst>(e.node) ||
+           std::holds_alternative<hir::UnitConst>(e.node) ||
+           std::holds_alternative<hir::NullConst>(e.node);
+}
+
+bool isPureFoldableCandidate(const hir::Expr &e, const hir::Program &prog, uint32_t depth = 0) {
+    if (depth > 32) return false;
+    return std::visit(
+        [&](const auto &n) -> bool {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, hir::IntConst> ||
+                          std::is_same_v<T, hir::FloatConst> ||
+                          std::is_same_v<T, hir::BoolConst> ||
+                          std::is_same_v<T, hir::StrConst> ||
+                          std::is_same_v<T, hir::UnitConst> ||
+                          std::is_same_v<T, hir::NullConst> ||
+                          std::is_same_v<T, hir::FnRef>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, hir::UnaryExpr>) {
+                return n.operand && isPureFoldableCandidate(*n.operand, prog, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::BinaryExpr>) {
+                return n.lhs && n.rhs &&
+                       isPureFoldableCandidate(*n.lhs, prog, depth + 1) &&
+                       isPureFoldableCandidate(*n.rhs, prog, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::CastExpr>) {
+                return n.expr && isPureFoldableCandidate(*n.expr, prog, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::SliceExpr>) {
+                return !n.autoDeref && n.base &&
+                       isPureFoldableCandidate(*n.base, prog, depth + 1) &&
+                       (!n.start || isPureFoldableCandidate(*n.start, prog, depth + 1)) &&
+                       (!n.end || isPureFoldableCandidate(*n.end, prog, depth + 1));
+            } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                if (n.callee >= prog.functions.size()) return false;
+                const auto &cf = prog.functions[n.callee];
+                if (!cf.isConst || cf.isExtern || !cf.hasBody || !cf.body) return false;
+                for (const auto &a : n.args) {
+                    if (!a || !isPureFoldableCandidate(*a, prog, depth + 1)) return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                switch (n.kind) {
+                case hir::IntrinsicKind::BitClz:
+                case hir::IntrinsicKind::BitCtz:
+                case hir::IntrinsicKind::BitPopcnt:
+                case hir::IntrinsicKind::BitBswap:
+                case hir::IntrinsicKind::BitReverse:
+                case hir::IntrinsicKind::BitRotl:
+                case hir::IntrinsicKind::BitRotr:
+                case hir::IntrinsicKind::BitPdep:
+                case hir::IntrinsicKind::BitPext:
+                case hir::IntrinsicKind::BitCast:
+                case hir::IntrinsicKind::MathSqrt:
+                case hir::IntrinsicKind::MathAbs:
+                case hir::IntrinsicKind::MathFloor:
+                case hir::IntrinsicKind::MathCeil:
+                case hir::IntrinsicKind::MathRound:
+                case hir::IntrinsicKind::MathTrunc:
+                case hir::IntrinsicKind::MathFma:
+                case hir::IntrinsicKind::MathMin:
+                case hir::IntrinsicKind::MathMax:
+                case hir::IntrinsicKind::MathSin:
+                case hir::IntrinsicKind::MathCos:
+                case hir::IntrinsicKind::MathExp:
+                case hir::IntrinsicKind::MathLog:
+                case hir::IntrinsicKind::MathLog10:
+                case hir::IntrinsicKind::MathPow:
+                case hir::IntrinsicKind::SelectBranchless:
+                case hir::IntrinsicKind::CtSelect:
+                    for (const auto &a : n.args) {
+                        if (!a || !isPureFoldableCandidate(*a, prog, depth + 1)) return false;
+                    }
+                    return true;
+                default:
+                    return false;
+                }
+            } else if constexpr (std::is_same_v<T, hir::SlicePropExpr>) {
+                return !n.isPtr && !n.autoDeref && n.base &&
+                       isPureFoldableCandidate(*n.base, prog, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::IndexExpr>) {
+                return !n.autoDeref && n.base && n.index &&
+                       isPureFoldableCandidate(*n.base, prog, depth + 1) &&
+                       isPureFoldableCandidate(*n.index, prog, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::ArrayLitExpr>) {
+                if (n.elements.size() > 64) return false;
+                for (const auto &el : n.elements) {
+                    if (!el || !isPureFoldableCandidate(*el, prog, depth + 1)) return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, hir::TupleLitExpr>) {
+                for (const auto &el : n.elements) {
+                    if (!el || !isPureFoldableCandidate(*el, prog, depth + 1)) return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, hir::RecordLitExpr>) {
+                for (const auto &[_, fe] : n.fieldInits) {
+                    if (!fe || !isPureFoldableCandidate(*fe, prog, depth + 1)) return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, hir::FieldAccessExpr>) {
+                return !n.autoDeref && n.base && isPureFoldableCandidate(*n.base, prog, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::TupleIndexExpr>) {
+                return !n.autoDeref && n.base && isPureFoldableCandidate(*n.base, prog, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                return n.condition && n.thenBranch && n.elseBranch &&
+                       isPureFoldableCandidate(*n.condition, prog, depth + 1) &&
+                       isPureFoldableCandidate(*n.thenBranch, prog, depth + 1) &&
+                       isPureFoldableCandidate(*n.elseBranch, prog, depth + 1);
+            }
+            return false;
+        },
+        e.node);
+}
+
+bool materializeScalarConstIntoExpr(const ConstValue &cv, hir::Expr &target) {
+    switch (cv.kind) {
+    case ConstKind::Int:
+        target.node = hir::IntConst{cv.intBits};
+        return true;
+    case ConstKind::Float:
+        if (!std::isfinite(cv.floatVal)) return false;
+        target.node = hir::FloatConst{cv.floatVal};
+        return true;
+    case ConstKind::Bool:
+        target.node = hir::BoolConst{cv.boolVal};
+        return true;
+    case ConstKind::Str:
+        target.node = hir::StrConst{cv.strVal};
+        return true;
+    default:
+        return false;
+    }
+}
+
+void foldHirExpr(hir::Expr &expr, const hir::Program &prog, const ConstEvalLimits &limits,
+                 uint32_t depth = 0) {
+    if (depth > 128) return;
+
+    // 1. Respect @critical blocks untouched.
+    if (const auto *blk = std::get_if<hir::BlockExpr>(&expr.node)) {
+        if (blk->isCritical) return;
+    }
+
+    // 2. Try folding this entire expression first if it is a non-trivial pure candidate producing a scalar/str.
+    if (!isLiteralLeaf(expr) &&
+        (prog.types.isConcreteInt(expr.type) || prog.types.isConcreteFloat(expr.type) ||
+         prog.types.isBool(expr.type) || prog.types.isStr(expr.type)) &&
+        isPureFoldableCandidate(expr, prog)) {
+        DiagnosticEngine silentDiags;
+        ConstEvaluator ev(prog, silentDiags, {}, limits);
+        if (auto cv = ev.evaluateExpr(expr, expr.span); cv.has_value() && !silentDiags.hasErrors()) {
+            if (materializeScalarConstIntoExpr(*cv, expr)) {
+                return;
+            }
+        }
+    }
+
+    // 3. Otherwise recurse into child expressions.
+    std::visit(
+        [&](auto &n) {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, hir::UnaryExpr> ||
+                          std::is_same_v<T, hir::DerefExpr>) {
+                if (n.operand) foldHirExpr(*n.operand, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::CastExpr>) {
+                if (n.expr) foldHirExpr(*n.expr, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::AddrOfExpr>) {
+                if (n.operand) foldHirExpr(*n.operand, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::BinaryExpr>) {
+                if (n.lhs) foldHirExpr(*n.lhs, prog, limits, depth + 1);
+                if (n.rhs) foldHirExpr(*n.rhs, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::AssignExpr>) {
+                if (n.target) foldHirExpr(*n.target, prog, limits, depth + 1);
+                if (n.value) foldHirExpr(*n.value, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                for (auto &a : n.args) {
+                    if (a) foldHirExpr(*a, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::IndirectCallExpr>) {
+                if (n.callee) foldHirExpr(*n.callee, prog, limits, depth + 1);
+                for (auto &a : n.args) {
+                    if (a) foldHirExpr(*a, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                for (auto &a : n.args) {
+                    if (a) foldHirExpr(*a, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::IndexExpr>) {
+                if (n.base) foldHirExpr(*n.base, prog, limits, depth + 1);
+                if (n.index) foldHirExpr(*n.index, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::SliceExpr>) {
+                if (n.base) foldHirExpr(*n.base, prog, limits, depth + 1);
+                if (n.start) foldHirExpr(*n.start, prog, limits, depth + 1);
+                if (n.end) foldHirExpr(*n.end, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::FieldAccessExpr> ||
+                                 std::is_same_v<T, hir::TupleIndexExpr> ||
+                                 std::is_same_v<T, hir::SlicePropExpr>) {
+                if (n.base) foldHirExpr(*n.base, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::ArrayLitExpr> ||
+                                 std::is_same_v<T, hir::TupleLitExpr>) {
+                for (auto &el : n.elements) {
+                    if (el) foldHirExpr(*el, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::ArrayRepeatExpr>) {
+                if (n.value) foldHirExpr(*n.value, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::RecordLitExpr>) {
+                for (auto &[_, fe] : n.fieldInits) {
+                    if (fe) foldHirExpr(*fe, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::ChoiceLitExpr>) {
+                if (n.tuplePayload) foldHirExpr(*n.tuplePayload, prog, limits, depth + 1);
+                for (auto &[_, fe] : n.fieldInits) {
+                    if (fe) foldHirExpr(*fe, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                for (auto &st : n.stmts) {
+                    if (auto *b = std::get_if<hir::BindingStmt>(&st.node)) {
+                        if (b->init) foldHirExpr(*b->init, prog, limits, depth + 1);
+                    } else if (auto *es = std::get_if<hir::ExprStmt>(&st.node)) {
+                        if (es->expr) foldHirExpr(*es->expr, prog, limits, depth + 1);
+                    } else if (auto *df = std::get_if<hir::DeferStmt>(&st.node)) {
+                        if (df->action) foldHirExpr(*df->action, prog, limits, depth + 1);
+                    }
+                }
+                if (n.tail) foldHirExpr(*n.tail, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                if (n.condition) foldHirExpr(*n.condition, prog, limits, depth + 1);
+                if (n.thenBranch) foldHirExpr(*n.thenBranch, prog, limits, depth + 1);
+                if (n.elseBranch) foldHirExpr(*n.elseBranch, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::WhenExpr>) {
+                for (auto &arm : n.arms) {
+                    if (arm.condition) foldHirExpr(*arm.condition, prog, limits, depth + 1);
+                    if (arm.body) foldHirExpr(*arm.body, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::WhenMatchExpr>) {
+                if (n.subject) foldHirExpr(*n.subject, prog, limits, depth + 1);
+                for (auto &arm : n.arms) {
+                    if (arm.body) foldHirExpr(*arm.body, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::LoopExpr>) {
+                if (n.condition) foldHirExpr(*n.condition, prog, limits, depth + 1);
+                if (n.body) foldHirExpr(*n.body, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::ReturnExpr> ||
+                                 std::is_same_v<T, hir::BreakExpr>) {
+                if (n.value) foldHirExpr(*n.value, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
+                if (n.body) foldHirExpr(*n.body, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::ZoneOpExpr>) {
+                if (n.arg0) foldHirExpr(*n.arg0, prog, limits, depth + 1);
+                if (n.arg1) foldHirExpr(*n.arg1, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
+                if (n.base) foldHirExpr(*n.base, prog, limits, depth + 1);
+                if (n.offset) foldHirExpr(*n.offset, prog, limits, depth + 1);
+            } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                if (n.indexExpr) foldHirExpr(*n.indexExpr, prog, limits, depth + 1);
+                for (auto &arm : n.arms) {
+                    if (arm.body) foldHirExpr(*arm.body, prog, limits, depth + 1);
+                }
+            } else if constexpr (std::is_same_v<T, hir::JumpExpr>) {
+                if (n.target) foldHirExpr(*n.target, prog, limits, depth + 1);
+            }
+        },
+        expr.node);
+}
 
 } // namespace
 
 std::optional<ConstValue> ConstEvaluator::evaluateExpr(const hir::Expr &expr, Span rootSpan) {
-    EvalSession session(program_, diags_, ensureFnBody_);
+    EvalSession session(program_, diags_, ensureFnBody_, limits_);
     return session.runRoot(expr, rootSpan);
+}
+
+void foldProgramConstants(hir::Program &program) {
+    ConstEvalLimits oppLimits;
+    oppLimits.maxSteps = 4096ULL;
+    oppLimits.maxCallDepth = 32U;
+    oppLimits.maxCells = 16384ULL;
+    oppLimits.maxTrackedLoopStates = 512U;
+    oppLimits.maxMemoEntries = 512U;
+
+    for (auto &fn : program.functions) {
+        if (fn.isExtern || !fn.hasBody || !fn.body || fn.hints.criticalHint) {
+            continue;
+        }
+        foldHirExpr(*fn.body, program, oppLimits);
+    }
 }
 
 } // namespace stag

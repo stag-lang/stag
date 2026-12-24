@@ -66,7 +66,6 @@ bool checkArbitraryInputSoundness(const std::string &src, std::string &failureDe
     Driver driver;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.verifyOnly = true;
@@ -89,6 +88,9 @@ bool checkFormatIdempotentAndAstEqual(const std::string &src, std::string &outFo
     const FormatResult r1 = formatSource(src, "<fuzz_fmt1>", d1);
     if (!r1.success || d1.hasErrors()) {
         errOut = "formatSource pass 1 failed";
+        if (!d1.diagnostics().empty()) {
+            errOut += " (" + d1.diagnostics()[0].code + ": " + d1.diagnostics()[0].message + ")";
+        }
         return false;
     }
     DiagnosticEngine d2;
@@ -104,7 +106,7 @@ bool checkFormatIdempotentAndAstEqual(const std::string &src, std::string &outFo
     const FileId fb = smB.addBuffer("<b.stag>", r1.formatted);
     auto toksA = Lexer(fa, smA.getFile(fa)->content, da).tokenize();
     auto toksB = Lexer(fb, smB.getFile(fb)->content, db).tokenize();
-    auto astA = Parser(toksA, da, 0, true).parseProgram();
+    auto astA = Parser(toksA, da).parseProgram();
     auto astB = Parser(toksB, db).parseProgram();
     if (da.hasErrors() || db.hasErrors()) {
         errOut = "AST verification parse failed";
@@ -393,7 +395,7 @@ private:
             return;
         }
         if (ty == sliceI64Ty_) {
-            out << "(do: _sa: [ARR_LEN]i64 := [1, 2, 3, 4]; _sa[0..2])";
+            out << "(do { _sa: [ARR_LEN]i64 := [1, 2, 3, 4]; _sa[0..2] })";
             return;
         }
         if (ty == tagChoiceTy_) {
@@ -817,7 +819,7 @@ private:
         }
 
         if (kind == 6 && depth < 3) {
-            out << "(do: ";
+            out << "(do { ";
             auto innerVars = vars;
             const TypeId locTy = pickAnyType();
             const std::string locName = "b_" + std::to_string(varCounter_++);
@@ -826,7 +828,7 @@ private:
             out << "; ";
             innerVars.push_back(VarInfo{locName, locTy, false});
             emitExpr(out, targetTy, innerVars, loops, fnRet, depth + 1);
-            out << ")";
+            out << " })";
             return;
         }
 
@@ -1155,7 +1157,7 @@ STAG_TEST(fuzz_grammar_directed_valid_programs_and_codegen) {
 
     const int genCount = 3000 * fuzzScale();
     for (int i = 0; i < genCount; ++i) {
-        const std::string program = gen.generateProgram();
+        const std::string program = migrateLegacyBlocksToBraces(gen.generateProgram());
         if ((i % 25) == 0) {
             std::string formatted;
             std::string fmtErr;
@@ -1169,7 +1171,6 @@ STAG_TEST(fuzz_grammar_directed_valid_programs_and_codegen) {
 
         for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.optLevel = opt;
             opts.debugInfo = ((i % 3) == 0);
@@ -1366,7 +1367,7 @@ STAG_TEST(fuzz_multi_abi_random_c_signatures) {
             << makeExprFor(aggs[0].name, makeExprFor) << ", 1i8, 2.5f32)\n";
         src << "    sizeof(" << aggs[0].name << ") as i32\n";
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         if ((i % 20) == 0) {
             std::string formatted, fmtErr;
             if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
@@ -1378,7 +1379,6 @@ STAG_TEST(fuzz_multi_abi_random_c_signatures) {
         }
         for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.optLevel = opt;
             opts.debugInfo = ((i % 3) == 0);
@@ -1501,7 +1501,7 @@ STAG_TEST(fuzz_phase9_drop_for_closures_and_optional_semis) {
         }
         src << "    (acc + DROP_ACC) as i32\n";
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         if ((iter % 20) == 0) {
             std::string formatted, fmtErr;
             if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
@@ -1512,7 +1512,6 @@ STAG_TEST(fuzz_phase9_drop_for_closures_and_optional_semis) {
             }
         }
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -1637,7 +1636,7 @@ STAG_TEST(fuzz_phase10_assoc_ops_try_coercion_and_intrinsics) {
         }
         src << "    (total + ACC) as i32\n";
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         if ((iter % 20) == 0) {
             std::string formatted, fmtErr;
             if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
@@ -1648,7 +1647,6 @@ STAG_TEST(fuzz_phase10_assoc_ops_try_coercion_and_intrinsics) {
             }
         }
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -1738,7 +1736,7 @@ STAG_TEST(fuzz_phase11_use_and_embedded_kit) {
         }
         src << "    acc as i32\n";
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         if ((iter % 15) == 0) {
             std::string formatted, fmtErr;
             if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
@@ -1749,7 +1747,6 @@ STAG_TEST(fuzz_phase11_use_and_embedded_kit) {
             }
         }
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -1828,7 +1825,7 @@ STAG_TEST(fuzz_phase12_fstrings_cli_args_and_full_kit) {
         }
         src << "    acc as i32\n";
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         if ((iter % 15) == 0) {
             std::string formatted, fmtErr;
             if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
@@ -1839,7 +1836,6 @@ STAG_TEST(fuzz_phase12_fstrings_cli_args_and_full_kit) {
             }
         }
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -1884,10 +1880,9 @@ STAG_TEST(fuzz_phase13_single_syntax_inline_methods_json_rand_and_tests) {
             } else if (legKind == 3) {
                 src << "func f(p: ^i64) -> i64 = p.^\n";
             } else {
-                src << "func f() -> i64:\n    let x = 1\n    x\nend\n";
+                src << "func f() -> i64 {\n    let x = 1\n    x\n}\n";
             }
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             llvm::LLVMContext ctx;
             SourceManager sm;
@@ -1973,7 +1968,7 @@ STAG_TEST(fuzz_phase13_single_syntax_inline_methods_json_rand_and_tests) {
             src << "\nfunc main() -> i32 = work() as i32\n";
         }
 
-        std::string prog = src.str();
+        std::string prog = migrateLegacyBlocksToBraces(src.str());
         if (mode == 1) {
             std::string formatted, fmtErr;
             if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
@@ -1986,7 +1981,6 @@ STAG_TEST(fuzz_phase13_single_syntax_inline_methods_json_rand_and_tests) {
         }
 
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.testMode = testMode;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
@@ -2097,7 +2091,7 @@ STAG_TEST(fuzz_phase14_zones_escape_separation_and_mem_analysis) {
                 << "    (out + sum) as i32\n";
         }
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         if (!expectError && (iter % 4) == 0) {
             std::string formatted, fmtErr;
             if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
@@ -2109,7 +2103,6 @@ STAG_TEST(fuzz_phase14_zones_escape_separation_and_mem_analysis) {
         }
 
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.enableEmbeddedKit = false;
@@ -2229,9 +2222,8 @@ STAG_TEST(fuzz_phase15_auto_parallel_codegen_and_soundness) {
                 << "    mixed(arr[..], 16) as i32\n";
         }
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -2394,7 +2386,7 @@ STAG_TEST(fuzz_phase16_adversarial_parallel_and_compiler_qa) {
             }
         }
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         if ((iter % 6) == 0) {
             std::string formatted, fmtErr;
             if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
@@ -2406,7 +2398,6 @@ STAG_TEST(fuzz_phase16_adversarial_parallel_and_compiler_qa) {
         }
 
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -2439,65 +2430,54 @@ STAG_TEST(fuzz_phase17_tri_style_tuples_named_args_widening_and_recursion) {
     std::mt19937_64 rng(0xB0C170FFULL);
     Driver driver;
 
-    static constexpr BlockStylePolicy kStyles[] = {
-        BlockStylePolicy::Indent,
-        BlockStylePolicy::Braces,
-        BlockStylePolicy::End,
-    };
-    static constexpr SemicolonPolicy kSemis[] = {
-        SemicolonPolicy::Optional,
-        SemicolonPolicy::Required,
-        SemicolonPolicy::Forbidden,
-    };
-
     for (uint32_t iter = 0; iter < iters; ++iter) {
         const int64_t c1 = static_cast<int64_t>(1 + (rng() % 50));
         const int64_t c2 = static_cast<int64_t>(1 + (rng() % 50));
         const int64_t c3 = static_cast<int64_t>(1 + (rng() % 9));
-        const bool useBraces = ((iter % 3) == 1);
-        const bool useEnd = ((iter % 3) == 2);
+        const bool useSemi = ((iter % 2) == 1);
 
         std::ostringstream src;
-        src << "choice Opt[T]:\n"
+        src << "choice Opt[T] {\n"
             << "    None\n"
-            << "    Some(T)\n\n"
+            << "    Some(T)\n"
+            << "}\n\n"
             << "func helper(a: i64, b: i64 = " << c2 << ", s: i64 = " << c3
-            << ") -> (i64, (i64, i64))" << (useBraces ? " {\n" : ":\n")
-            << "    end := (a + b) * s" << (useBraces ? ";\n" : "\n")
-            << "    return (end, (a, b))" << (useBraces ? ";\n}\n\n" : (useEnd ? "\nend\n\n" : "\n\n"))
-            << "func zfill(in z: zone, n: i64) -> []mut i64" << (useBraces ? " {\n" : ":\n")
-            << "    xs := z.alloc[i64](n)" << (useBraces ? ";\n" : "\n")
-            << "    var i: i64 = 0" << (useBraces ? ";\n" : "\n")
-            << "    while i < n" << (useBraces ? " {\n" : ":\n")
-            << "        xs[i] = i + " << c1 << (useBraces ? ";\n" : "\n")
-            << "        i += 1" << (useBraces ? ";\n    }\n" : (useEnd ? "\n    end\n" : "\n"))
-            << "    return xs" << (useBraces ? ";\n}\n\n" : (useEnd ? "\nend\n\n" : "\n\n"))
-            << "func main() -> i32:\n"
+            << ") -> (i64, (i64, i64)) {\n"
+            << "    end := (a + b) * s" << (useSemi ? ";\n" : "\n")
+            << "    return (end, (a, b))" << (useSemi ? ";\n}\n\n" : "\n}\n\n")
+            << "func zfill(in z: zone, n: i64) -> []mut i64 {\n"
+            << "    xs := z.alloc[i64](n)" << (useSemi ? ";\n" : "\n")
+            << "    var i: i64 = 0" << (useSemi ? ";\n" : "\n")
+            << "    while i < n {\n"
+            << "        xs[i] = i + " << c1 << (useSemi ? ";\n" : "\n")
+            << "        i += 1" << (useSemi ? ";\n    }\n" : "\n    }\n")
+            << "    return xs" << (useSemi ? ";\n}\n\n" : "\n}\n\n")
+            << "func main() -> i32 {\n"
             << "    (tot, (x, _)) := helper(s=" << c3 << ", a=" << c1 << ")\n"
             << "    w: i64 := (3i32 + 1i8) + 2u8\n"
             << "    o := Opt.Some(tot + x + w)\n"
             << "    po := &o\n"
-            << "    v := match po:\n"
+            << "    v := match po {\n"
             << "        case Opt.Some(*n): n\n"
             << "        case Opt.None: 0\n"
-            << "    zv := zone sc:\n"
+            << "    }\n"
+            << "    zv := zone sc {\n"
             << "        arr := zfill(sc, 4)\n"
             << "        arr[3]\n"
-            << "    (v + zv) as i32\n";
+            << "    }\n"
+            << "    (v + zv) as i32\n"
+            << "}\n";
 
         const std::string prog = src.str();
-        // 1. Format into randomized target style & semicolon policy and check idempotency
-        FormatOptions fopt;
-        fopt.blockStyle = kStyles[rng() % 3];
-        fopt.semicolons = kSemis[rng() % 3];
+        // 1. Canonical format and check idempotency
         DiagnosticEngine df1, df2;
-        const FormatResult r1 = formatSource(prog, "<p17_fuzz>", df1, fopt);
+        const FormatResult r1 = formatSource(prog, "<p17_fuzz>", df1);
         if (!r1.success || df1.hasErrors()) {
             STAG_CHECK(false);
             std::cerr << "Phase 17 fuzz fmt1 failed at iter " << iter << "\n" << prog << "\n";
             return;
         }
-        const FormatResult r2 = formatSource(r1.formatted, "<p17_fuzz>", df2, fopt);
+        const FormatResult r2 = formatSource(r1.formatted, "<p17_fuzz>", df2);
         if (!r2.success || df2.hasErrors() || r2.formatted != r1.formatted) {
             STAG_CHECK(false);
             std::cerr << "Phase 17 fuzz fmt idempotency failed at iter " << iter << "\n";
@@ -2506,7 +2486,6 @@ STAG_TEST(fuzz_phase17_tri_style_tuples_named_args_widening_and_recursion) {
 
         // 2. Compile formatted output to LLVM IR + verifyModule
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -2544,7 +2523,7 @@ STAG_TEST(fuzz_phase17_tri_style_tuples_named_args_widening_and_recursion) {
         const FileId fid = sm.addBuffer("<deep>", deep);
         Lexer lex(fid, sm.getFile(fid)->content, diags);
         auto toks = lex.tokenize();
-        Parser parser(toks, diags, 0, true);
+        Parser parser(toks, diags);
         (void)parser.parseProgram();
         STAG_CHECK(diags.hasErrors());
     }
@@ -2693,9 +2672,8 @@ STAG_TEST(fuzz_phase18_smart_parallelizer_and_soundness_traps) {
                 << "    0i32\n";
         }
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -2746,7 +2724,7 @@ STAG_TEST(fuzz_lowlevel_synthesizer_and_formatter_oracle) {
         const FileId pFid = pSm.addBuffer("<ll_synth_parse.stag>", src);
         auto pToks = Lexer(pFid, pSm.getFile(pFid)->content, pDiags).tokenize();
         if (!pDiags.hasErrors()) {
-            (void)Parser(std::move(pToks), pDiags, 0, true).parseProgram();
+            (void)Parser(std::move(pToks), pDiags).parseProgram();
         }
         if (!pDiags.hasErrors()) {
             ++parseCleanCount;
@@ -2755,14 +2733,9 @@ STAG_TEST(fuzz_lowlevel_synthesizer_and_formatter_oracle) {
                 src.find("ll_atomics") != std::string::npos) {
                 ++lowLevelCleanCount;
             }
-            // 1. Formatter round-trip & idempotence across all 3 block styles
+            // 1. Canonical formatter round-trip & idempotence
             DiagnosticEngine fd1;
-            FormatOptions fOpts;
-            const int st = iter % 3;
-            fOpts.blockStyle = (st == 0)   ? BlockStylePolicy::Indent
-                               : (st == 1) ? BlockStylePolicy::Braces
-                                           : BlockStylePolicy::End;
-            const FormatResult fr1 = formatSource(src, "<ll_synth.stag>", fd1, fOpts);
+            const FormatResult fr1 = formatSource(src, "<ll_synth.stag>", fd1);
             if (!fr1.success || fd1.hasErrors()) {
                 STAG_CHECK(false);
                 std::cerr << "Low-level synth format pass 1 failed at iter " << iter << "\n"
@@ -2770,7 +2743,7 @@ STAG_TEST(fuzz_lowlevel_synthesizer_and_formatter_oracle) {
                 return;
             }
             DiagnosticEngine fd2;
-            const FormatResult fr2 = formatSource(fr1.formatted, "<ll_synth2.stag>", fd2, fOpts);
+            const FormatResult fr2 = formatSource(fr1.formatted, "<ll_synth2.stag>", fd2);
             if (!fr2.success || fd2.hasErrors() || fr2.formatted != fr1.formatted) {
                 STAG_CHECK(false);
                 std::cerr << "Low-level synth format idempotence failed at iter " << iter << "\n"
@@ -2783,7 +2756,6 @@ STAG_TEST(fuzz_lowlevel_synthesizer_and_formatter_oracle) {
         // 2. Full compiler pipeline verification (O0 & O2, allowUnsafeLowLevel=true, zero ICEs)
         for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.optLevel = opt;
             opts.allowUnsafeLowLevel = true;
@@ -2895,7 +2867,6 @@ STAG_TEST(fuzz_z3_formal_memory_verifier_stress) {
         src << "func main() -> i32:\n    0i32\n";
 
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.verifyMemoryZ3 = true;
         opts.emit = EmitKind::Mem;
         opts.z3TimeoutMs = 1500U;
@@ -2904,7 +2875,8 @@ STAG_TEST(fuzz_z3_formal_memory_verifier_stress) {
         llvm::LLVMContext ctx;
         SourceManager sm;
         DiagnosticEngine diags;
-        CompileResult res = driver.compileBuffer("<z3_fuzz.stag>", src.str(), opts, ctx, sm, diags);
+        const std::string z3Prog = migrateLegacyBlocksToBraces(src.str());
+        CompileResult res = driver.compileBuffer("<z3_fuzz.stag>", z3Prog, opts, ctx, sm, diags);
 
         if (hasInternalCompilerError(diags)) {
             STAG_CHECK(false);
@@ -3005,12 +2977,11 @@ STAG_TEST(fuzz_unsafe_lowlevel_heavy_permutations) {
             << "        return 0i32\n"
             << "    0i32\n";
 
-        const std::string prog = src.str();
+        const std::string prog = migrateLegacyBlocksToBraces(src.str());
 
         // 1. Must compile cleanly under `--unsafe` across O0 and O2 with zero ICEs!
         for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
             CompileOptions opts;
-            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.optLevel = opt;
             opts.allowUnsafeLowLevel = true;
@@ -3032,7 +3003,6 @@ STAG_TEST(fuzz_unsafe_lowlevel_heavy_permutations) {
         // 2. Periodically verify gate rejection: WITHOUT `--unsafe` -> E7001, WITH Z3 + `--unsafe` -> no ICE/E4011
         if ((iter % 6) == 0) {
             CompileOptions noUnsafe;
-            noUnsafe.allowLegacyBlocks = true;
             noUnsafe.emit = EmitKind::LlvmIr;
             noUnsafe.allowUnsafeLowLevel = false;
             noUnsafe.verifyOnly = true;
@@ -3049,7 +3019,6 @@ STAG_TEST(fuzz_unsafe_lowlevel_heavy_permutations) {
 
             if (findZ3Executable().has_value()) {
                 CompileOptions both;
-                both.allowLegacyBlocks = true;
                 both.emit = EmitKind::Mem;
                 both.allowUnsafeLowLevel = true;
                 both.verifyMemoryZ3 = true;
@@ -3164,7 +3133,6 @@ STAG_TEST(fuzz_z3_contracts_trusted_critical_and_shapes) {
 
         // 2. Z3 formal verification + termination + -O3 IR verification
         CompileOptions opts;
-        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = OptLevel::O3;
         opts.verifyMemoryZ3 = true;

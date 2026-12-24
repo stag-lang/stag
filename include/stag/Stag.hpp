@@ -37,7 +37,6 @@
 #include "stag/Diagnostics.hpp"
 #include "stag/Driver.hpp"
 #include "stag/EmbeddedKit.hpp"
-#include "stag/FormatConfig.hpp"
 #include "stag/Formatter.hpp"
 #include "stag/HintAnalysis.hpp"
 #include "stag/Hir.hpp"
@@ -132,8 +131,6 @@ struct SymbolSummary {
 
 /// Configuration options for lexical analysis (`lex`).
 struct LexOptions {
-    /// Emit indentation tokens (`Indent`/`Dedent`) for off-side rule blocks.
-    bool trackIndentation = true;
     /// Capture line and block comments into `LexOutput::comments`.
     bool captureComments = true;
     /// Maximum number of errors recorded before stopping diagnostic accumulation.
@@ -170,8 +167,6 @@ struct LexOutput {
 struct ParseOptions {
     /// Capture comments alongside the token stream (useful for formatters and doc tools).
     bool captureComments = true;
-    /// Permit legacy indentation and `end` block syntax (deprecated; emits W1001).
-    bool allowLegacyBlocks = false;
     /// Maximum number of errors recorded before stopping diagnostic accumulation.
     size_t maxErrors = 64;
 };
@@ -207,7 +202,7 @@ struct ParseOutput {
 [[nodiscard]] ParseOutput parseFile(const std::string &filePath, const ParseOptions &options = {});
 
 // ============================================================================
-// Stage 3: Source Formatting & Style Policy Validation
+// Stage 3: Source Formatting
 // ============================================================================
 
 /// Output of `format()`.
@@ -224,7 +219,8 @@ struct FormatOutput {
     [[nodiscard]] std::string renderDiagnostics(bool useColor = false) const;
 };
 
-/// Formats a Stag source buffer into canonical layout according to `options`.
+/// Formats a Stag source buffer into canonical '{ ... }' layout according to `options`.
+/// Set `options.migrateLegacy = true` for one-way migration of legacy indentation/'end' code.
 /// The formatter includes an internal re-parse verification pass (`E1999`) so a parse-clean
 /// input is never silently corrupted.
 /// @note The formatter is currently marked beta.
@@ -232,35 +228,11 @@ struct FormatOutput {
                                   std::string virtualPath = "<memory.stag>",
                                   const FormatOptions &options = {});
 
-/// Parses a `format.json` string into a `FormatConfig`.
-/// Returns `std::nullopt` and populates `errorOut` on invalid JSON or unknown keys/values.
-[[nodiscard]] std::optional<FormatConfig> parseFormatConfig(std::string_view jsonText,
-                                                            std::string &errorOut);
-
-/// Loads and parses a `format.json` file from disk.
-/// Returns `std::nullopt` and populates `errorOut` if the file cannot be read or parsed.
-[[nodiscard]] std::optional<FormatConfig> loadFormatConfig(const std::string &configPath,
-                                                           std::string &errorOut);
-
-/// Searches for a `format.json` file alongside `sourcePath`.
-[[nodiscard]] std::optional<std::string> findFormatConfig(const std::string &sourcePath);
-
-/// Output of `checkStyle()`.
-struct StyleCheckOutput {
-    SourceManager sources;
-    DiagnosticEngine diagnostics;
-
-    /// Returns true if parsing succeeded and zero style policy errors were emitted.
-    [[nodiscard]] bool ok() const noexcept { return !diagnostics.hasErrors(); }
-
-    /// Renders all parse and style diagnostics into a string.
-    [[nodiscard]] std::string renderDiagnostics(bool useColor = false) const;
-};
-
-/// Parses a Stag source buffer and validates it against a `FormatConfig` policy (`E5001..E5012`).
-[[nodiscard]] StyleCheckOutput checkStyle(std::string_view source, const FormatConfig &config,
-                                          std::string virtualPath = "<memory.stag>",
-                                          bool runtimeChecksEnabled = true);
+/// Translates legacy indentation-based (`:`) or `end`-delimited `.stag` source code one-way
+/// into canonical `{ ... }` brace syntax and formats the result.
+/// @note Reverse migration (to indentation or `end`) is intentionally unsupported.
+[[nodiscard]] FormatOutput migrateLegacy(std::string_view source,
+                                         std::string virtualPath = "<memory.stag>");
 
 // ============================================================================
 // Stage 4: Multi-Module Loading
@@ -276,8 +248,6 @@ struct LoadOptions {
     std::string kitPath;
     /// Enable resolution of embedded `kit.*` Standard Kit modules.
     bool enableEmbeddedKit = true;
-    /// Permit legacy indentation and `end` block syntax across loaded modules.
-    bool allowLegacyBlocks = false;
     /// Maximum number of errors recorded before stopping diagnostic accumulation.
     size_t maxErrors = 64;
 };

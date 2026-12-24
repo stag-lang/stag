@@ -31,8 +31,8 @@
 //       3. Z3 disproved counterexamples contain no undecoded bitvectors or duplicate variables.
 //       4. DiagnosticEngine::render() formats every error cleanly without crashing or UB.
 
-#include "stag/FormatConfig.hpp"
 #include "stag_sancov_engine.hpp"
+#include "stag/Formatter.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -139,7 +139,7 @@ struct ValidCase {
 };
 
 ValidCase generateValidCase(SplitMix64 &rng, uint64_t iter, bool hasZ3) {
-    const uint32_t kind = static_cast<uint32_t>(iter % 19U);
+    const uint32_t kind = static_cast<uint32_t>(iter % 23U);
     const std::string v = randIdent(rng, "x");
     const int64_t c1 = 2 + static_cast<int64_t>(rng.range(16));
     const int64_t c2 = 1 + static_cast<int64_t>(rng.range(8));
@@ -544,6 +544,141 @@ ValidCase generateValidCase(SplitMix64 &rng, uint64_t iter, bool hasZ3) {
         vc.source = o.str();
         break;
     }
+    case 18: { // Structural error unions + From in `?` + `??` + `or |e|` + `errdefer |e|` + match
+        vc.label = "error_handling_all_five";
+        std::ostringstream o;
+        o << "choice Maybe[T] { Some(T); None }\n"
+          << "choice Outcome[T, E] { Ok(T); Err(E) }\n"
+          << "record IoErr { code: i64 }\n"
+          << "record ParseErr { line: i64 }\n"
+          << "record SubErr { raw: i64 }\n"
+          << "attach IoErr {\n"
+          << "    func from(s: SubErr) -> IoErr { return IoErr { code: s.raw } }\n"
+          << "}\n"
+          << "func sub_fail(k: i64) -> Outcome[i64, SubErr] {\n"
+          << "    if k < 0 { return Outcome.Err(SubErr { raw: k }) }\n"
+          << "    return Outcome.Ok(k + " << c1 << ")\n"
+          << "}\n"
+          << "func pipe_err(k: i64, out: *mut i64) -> Outcome[i64, IoErr | ParseErr] {\n"
+          << "    errdefer |e| {\n"
+          << "        match e {\n"
+          << "            case IoErr(ie): *out = ie.code\n"
+          << "            case ParseErr(pe): *out = pe.line\n"
+          << "        }\n"
+          << "    }\n"
+          << "    if k == 0 { return Outcome.Err(ParseErr { line: " << c2 << " }) }\n"
+          << "    val := sub_fail(k)?\n"
+          << "    return Outcome.Ok(val)\n"
+          << "}\n"
+          << "func main() -> i32 {\n"
+          << "    var logged: i64 = 0\n"
+          << "    m1: Maybe[i64] := Maybe[i64].None\n"
+          << "    m2: Maybe[i64] := Maybe[i64].Some(" << c1 << ")\n"
+          << "    v1 := m1 ?? (m2 ?? 0)\n"
+          << "    v2 := pipe_err(-3, &mut logged) or |e| {\n"
+          << "        match e {\n"
+          << "            case IoErr(ie): ie.code\n"
+          << "            case ParseErr(pe): pe.line\n"
+          << "        }\n"
+          << "    }\n"
+          << "    arr: [4]i64 := [1, 2, 3, 4]\n"
+          << "    f1 := 1\n"
+          << "    f2 := 2\n"
+          << "    v3 := arr[f1 | f2]\n"
+          << "    return ((v1 + v2 + logged + v3) & 127) as i32\n"
+          << "}\n";
+        vc.source = o.str();
+        break;
+    }
+    case 19: { // Typed structural metaprogramming: static_assert, if const, const for, introspection
+        vc.label = "metaprog_reflection_and_if_const";
+        std::ostringstream o;
+        o << "record Boxed { a: i64; b: u32; ok: bool }\n"
+          << "choice Msg { Ping; Data(i64); Pair { x: i64, y: i64 } }\n"
+          << "attach Boxed {\n"
+          << "    func sum(in self) -> i64 { return self.a + (self.b as i64) }\n"
+          << "}\n"
+          << "static_assert(field_count[Boxed]() == 3, \"Boxed has 3 fields\")\n"
+          << "static_assert(variant_count[Msg]() == 3, \"Msg has 3 variants\")\n"
+          << "static_assert(has_field[Boxed](\"a\") && !has_field[Boxed](\"z\"))\n"
+          << "static_assert(has_method[Boxed](\"sum\") && !has_method[Boxed](\"nope\"))\n"
+          << "static_assert(is_record[Boxed]() && is_choice[Msg]() && is_int[i64]() && is_unsigned[u32]())\n"
+          << "static_assert(TARGET_PTR_BITS == 64 || TARGET_PTR_BITS == 32)\n"
+          << "func zero_ints[T](p: *mut T) -> i64 {\n"
+          << "    var count: i64 = 0\n"
+          << "    const for f in fields_of[T] {\n"
+          << "        if const is_signed[f.type]() {\n"
+          << "            p.(f) = " << c1 << "\n"
+          << "            count += f.index + 1\n"
+          << "        } elif const is_unsigned[f.type]() {\n"
+          << "            p.(f) = " << c2 << "u32\n"
+          << "            count += 1\n"
+          << "        } else {\n"
+          << "            count += 0\n"
+          << "        }\n"
+          << "    }\n"
+          << "    return count\n"
+          << "}\n"
+          << "func main() -> i32 {\n"
+          << "    var b = Boxed { a: 1, b: 2u32, ok: true }\n"
+          << "    c := zero_ints(&mut b)\n"
+          << "    var vc_cnt: i64 = 0\n"
+          << "    const for v in variants_of[Msg] {\n"
+          << "        if const v.has_payload { vc_cnt += 1 }\n"
+          << "    }\n"
+          << "    w := if const TARGET_PTR_BITS == 64 then 8 else 4\n"
+          << "    _ := type_name[Boxed]()\n"
+          << "    return ((b.sum() + c + vc_cnt + w) & 127) as i32\n"
+          << "}\n";
+        vc.source = o.str();
+        break;
+    }
+    case 20: { // Z3 shorthand contracts: @nonnull, @bounds, @disjoint
+        vc.label = "z3_shorthand_contracts";
+        vc.runZ3 = hasZ3;
+        std::ostringstream o;
+        o << "@nonnull(p)\n"
+          << "func read_nn(p: *i64) -> i64 { return *p }\n"
+          << "@bounds(p, n)\n"
+          << "@requires(n > 0)\n"
+          << "func first_elem(p: *i64, n: i64) -> i64 { return ptr_read(p) }\n"
+          << "@bounds(dst, n)\n"
+          << "@bounds(src, n)\n"
+          << "@disjoint(dst, n, src, n)\n"
+          << "@requires(n >= 0 && n <= 4)\n"
+          << "func copy_n(dst: *mut i64, src: *i64, n: i64) {\n"
+          << "    if n > 0 { mem_copy(dst, src, n) }\n"
+          << "}\n"
+          << "func main() -> i32 {\n"
+          << "    var a: [4]i64 = [1, 2, 3, 4]\n"
+          << "    var b: [4]i64 = [0, 0, 0, 0]\n"
+          << "    copy_n(&mut b[0], &a[0], 4)\n"
+          << "    return ((read_nn(&b[0]) + first_elem(&a[0], 4)) & 127) as i32\n"
+          << "}\n";
+        vc.source = o.str();
+        break;
+    }
+    case 21: { // Error union pointer/slice/array types + inline if const + formatter stress
+        vc.label = "error_union_compound_types";
+        std::ostringstream o;
+        o << "record E1 { a: i64 }\n"
+          << "record E2 { b: i64 }\n"
+          << "func inspect_ptr(p: *(E1 | E2)) -> i64 {\n"
+          << "    val := *p\n"
+          << "    return match val {\n"
+          << "        case E1(e): e.a\n"
+          << "        case E2(e): e.b\n"
+          << "    }\n"
+          << "}\n"
+          << "func main() -> i32 {\n"
+          << "    e: E1 | E2 := E1 { a: " << c1 << " }\n"
+          << "    r := inspect_ptr(&e)\n"
+          << "    cond := (r != 0) != false\n"
+          << "    return (if cond then (r & 127) else 0) as i32\n"
+          << "}\n";
+        vc.source = o.str();
+        break;
+    }
     default: { // Z3: Exact bitwise mask bounding `x & 3` -> `arr[idx]`
         vc.label = "z3_bitwise_mask";
         vc.runZ3 = hasZ3;
@@ -593,7 +728,7 @@ struct InvalidCase {
 };
 
 InvalidCase generateInvalidCase(SplitMix64 &rng, uint64_t iter) {
-    const uint32_t kind = static_cast<uint32_t>(iter % 31U);
+    const uint32_t kind = static_cast<uint32_t>(iter % 38U);
     const std::string v = randIdent(rng, "bad");
     const int64_t n = 4 + static_cast<int64_t>(rng.range(12));
     InvalidCase ic;
@@ -840,20 +975,18 @@ InvalidCase generateInvalidCase(SplitMix64 &rng, uint64_t iter) {
                     "func main() -> i32 { return 0 }\n";
         break;
 
-    // --- FormatConfig (`format.json`) Error Paths ---
+    // --- Removed Legacy Indentation & `end` Block Syntax Error Paths ---
     case 24:
-        ic.label = "FORMAT_JSON_INVALID_KEY_OR_VALUE";
-        ic.stage = ErrorStage::FormatJson;
-        ic.expectedCodePrefix = "E5";
-        ic.formatJson = rng.coin() ? "{\"block_style\": \"invalid_style_xyz\"}"
-                                   : "{\"unknown_key_" + v + "\": 123}";
+        ic.label = "LEGACY_INDENT_BLOCK_REJECTED";
+        ic.stage = ErrorStage::LexerParser;
+        ic.expectedCodePrefix = "E1090";
+        ic.source = "func main() -> i32:\n    var " + v + ": i64 = 1\n    return 0\n";
         break;
     case 25:
-        ic.label = "FORMAT_STYLE_POLICY_VIOLATION";
-        ic.stage = ErrorStage::FormatStyle;
-        ic.expectedCodePrefix = "E5";
-        ic.formatJson = "{\"block_style\": \"braces\", \"semicolons\": \"required\"}";
-        ic.source = "func main() -> i32 {\n    var " + v + ": i64 = 1\n    return 0\n}\n";
+        ic.label = "LEGACY_END_BLOCK_REJECTED";
+        ic.stage = ErrorStage::LexerParser;
+        ic.expectedCodePrefix = "E1090";
+        ic.source = "func main() -> i32:\nvar " + v + ": i64 = 1\nreturn 0\nend\n";
         break;
 
     // --- Hints & Contracts Error Paths ---
@@ -910,6 +1043,86 @@ InvalidCase generateInvalidCase(SplitMix64 &rng, uint64_t iter) {
                         "}\n"
                         "func main() -> i32 { return 0 }\n";
         }
+        break;
+
+    // --- Metaprogramming & Error Handling Soundness Error Paths ---
+    case 30:
+        ic.label = "METAPROG_STATIC_ASSERT_FAIL";
+        ic.stage = ErrorStage::Sema;
+        ic.expectedCodePrefix = "E2080";
+        ic.source = "static_assert(1 + 1 == 3, \"bad_" + v + "\")\n"
+                    "func main() -> i32 { return 0 }\n";
+        break;
+    case 31:
+        ic.label = "METAPROG_IF_CONST_NONCONST";
+        ic.stage = ErrorStage::Sema;
+        ic.expectedCodePrefix = "E2080";
+        ic.source = "func f(" + v + ": bool) -> i32 {\n"
+                    "    if const " + v + " { return 1 }\n"
+                    "    return 0\n"
+                    "}\n"
+                    "func main() -> i32 { return f(true) }\n";
+        break;
+    case 32:
+        ic.label = "METAPROG_FIELDS_OF_NON_RECORD";
+        ic.stage = ErrorStage::Sema;
+        ic.expectedCodePrefix = "E2082";
+        ic.source = "func main() -> i32 {\n"
+                    "    const for f in fields_of[i64] { _ := f.index }\n"
+                    "    return 0\n"
+                    "}\n";
+        break;
+    case 33:
+        ic.label = "ERRHANDLING_ERRDEFER_NON_FALLIBLE";
+        ic.stage = ErrorStage::Sema;
+        ic.expectedCodePrefix = "E2087";
+        ic.source = "func main() -> i32 {\n"
+                    "    errdefer { _ := 1 }\n"
+                    "    return 0\n"
+                    "}\n";
+        break;
+    case 34:
+        ic.label = "ERRHANDLING_OR_BIND_ON_MAYBE";
+        ic.stage = ErrorStage::Sema;
+        ic.expectedCodePrefix = "E2157";
+        ic.source = "choice Maybe[T] { Some(T); None }\n"
+                    "func main() -> i32 {\n"
+                    "    m: Maybe[i64] := Maybe[i64].None\n"
+                    "    _ := m or |e| { 0 }\n"
+                    "    return 0\n"
+                    "}\n";
+        break;
+    case 35:
+        ic.label = "ERRHANDLING_UNION_NON_MEMBER_MATCH";
+        ic.stage = ErrorStage::Sema;
+        ic.expectedCodePrefix = "E2083";
+        ic.source = "record Ea { x: i64 }\n"
+                    "record Eb { y: i64 }\n"
+                    "record Ec { z: i64 }\n"
+                    "func f(e: Ea | Eb) -> i64 {\n"
+                    "    return match e {\n"
+                    "        case Ea(a): a.x\n"
+                    "        case Ec(c): c.z\n"
+                    "    }\n"
+                    "}\n"
+                    "func main() -> i32 { return 0 }\n";
+        break;
+    case 36:
+        ic.label = "ERRHANDLING_AMBIGUOUS_FROM_IN_UNION";
+        ic.stage = ErrorStage::Sema;
+        ic.expectedCodePrefix = "E2155";
+        ic.source = "choice Outcome[T, E] { Ok(T); Err(E) }\n"
+                    "record Src { x: i64 }\n"
+                    "record DstA { x: i64 }\n"
+                    "record DstB { x: i64 }\n"
+                    "attach DstA { func from(s: Src) -> DstA { return DstA { x: s.x } } }\n"
+                    "attach DstB { func from(s: Src) -> DstB { return DstB { x: s.x } } }\n"
+                    "func sub() -> Outcome[i64, Src] { return Outcome.Err(Src { x: 1 }) }\n"
+                    "func f() -> Outcome[i64, DstA | DstB] {\n"
+                    "    v := sub()?\n"
+                    "    return Outcome.Ok(v)\n"
+                    "}\n"
+                    "func main() -> i32 { return 0 }\n";
         break;
 
     // --- Unsafe Low-Level Gate (`--unsafe` required) ---
@@ -1011,51 +1224,35 @@ void runValidOracle(const ValidCase &vc, uint64_t iter) {
     if (llvm::verifyModule(*mod, &vos)) {
         vos.flush();
         stag::fuzz::recordHuntedBug("LLVM_IR_VERIFIER_DS_" + vc.label, verifyErr, vc.source);
+        return;
+    }
+
+    // Verify canonical Formatter idempotency (`format(format(src)) == format(src)`) on every valid program.
+    {
+        stag::DiagnosticEngine fmtDiags1;
+        stag::FormatOptions fOpts;
+        const auto fmt1 = stag::formatSource(vc.source, "<ds_fmt.stag>", fmtDiags1, fOpts);
+        if (!fmt1.success || fmtDiags1.hasErrors()) {
+            stag::fuzz::recordHuntedBug("FORMATTER_FAILED_DS_" + vc.label,
+                                        firstErrorSummary(fmtDiags1), vc.source);
+            return;
+        }
+        stag::DiagnosticEngine fmtDiags2;
+        const auto fmt2 = stag::formatSource(fmt1.formatted, "<ds_fmt2.stag>", fmtDiags2, fOpts);
+        if (!fmt2.success || fmtDiags2.hasErrors()) {
+            stag::fuzz::recordHuntedBug("FORMATTER_PASS2_FAILED_DS_" + vc.label,
+                                        firstErrorSummary(fmtDiags2), fmt1.formatted);
+            return;
+        }
+        if (fmt1.formatted != fmt2.formatted) {
+            stag::fuzz::recordHuntedBug("FORMATTER_NON_IDEMPOTENT_DS_" + vc.label,
+                                        "format(format(src)) differed from format(src)",
+                                        fmt1.formatted);
+        }
     }
 }
 
 void runInvalidOracle(const InvalidCase &ic, uint64_t iter, bool hasZ3) {
-    if (ic.stage == ErrorStage::FormatJson) {
-        stag::FormatConfig fc;
-        std::string errOut;
-        if (stag::parseFormatConfigJson(ic.formatJson, fc, errOut)) {
-            stag::fuzz::recordHuntedBug("DIAG_FALSE_NEGATIVE_FORMAT_" + ic.label,
-                                        "Invalid format.json was accepted: " + ic.formatJson,
-                                        ic.formatJson);
-        } else if (errOut.empty()) {
-            stag::fuzz::recordHuntedBug("DIAG_INVALID_ERROR_QUALITY_" + ic.label,
-                                        "parseFormatConfigJson returned false with empty error",
-                                        ic.formatJson);
-        }
-        return;
-    }
-
-    if (ic.stage == ErrorStage::FormatStyle) {
-        stag::FormatConfig fc;
-        std::string errOut;
-        if (!stag::parseFormatConfigJson(ic.formatJson, fc, errOut)) {
-            stag::fuzz::recordHuntedBug("DIAG_FALSE_POSITIVE_FORMAT_" + ic.label,
-                                        "Valid format.json rejected: " + errOut, ic.formatJson);
-            return;
-        }
-        stag::SourceManager sm;
-        stag::DiagnosticEngine diags;
-        const stag::FileId fid = sm.addBuffer("<ds_style.stag>", ic.source);
-        stag::Lexer lex(fid, sm.getFile(fid)->content, diags);
-        auto toks = lex.tokenize();
-        stag::Parser parser(std::move(toks), diags);
-        auto prog = parser.parseProgram();
-        stag::validateProgramStyle(prog, sm.getFile(fid)->content, fid, fc, true, diags);
-        exerciseDiagRender(diags, sm, (iter & 1) != 0);
-        if (!hasDiagWithPrefix(diags, ic.expectedCodePrefix)) {
-            stag::fuzz::recordHuntedBug("DIAG_FALSE_NEGATIVE_FORMAT_" + ic.label,
-                                        "Expected " + ic.expectedCodePrefix + " style error, got: " +
-                                            firstErrorSummary(diags),
-                                        ic.source);
-        }
-        return;
-    }
-
     if (ic.stage == ErrorStage::Z3UnsafeExcl) {
         if (!hasZ3) return;
         stag::Driver drv;
@@ -1194,6 +1391,7 @@ void runInvalidOracle(const InvalidCase &ic, uint64_t iter, bool hasZ3) {
         stag::MemoryAnalysisOptions z3Opts;
         z3Opts.mode = stag::MemoryVerifyMode::Z3;
         z3Opts.z3.deepMode = ic.z3Deep;
+        z3Opts.z3.autoFallbackOnUnknown = (ic.expectedCodePrefix != "E4018");
         z3Opts.z3.proveTermination = ic.z3Term;
         z3Opts.z3.checkAllOverflow = ic.z3Overflow;
         z3Opts.z3.vcTimeoutMs = ic.z3Deep ? 1000U : 400U;

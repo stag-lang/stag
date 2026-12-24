@@ -62,7 +62,7 @@ public:
                  std::vector<std::string> importPaths = {},
                  std::unordered_map<std::string, std::string> virtualFiles = {},
                  std::string kitPath = "", bool enableEmbeddedKit = true,
-                 CImportOptions cImportOptions = {}, bool allowLegacyBlocks = false);
+                 CImportOptions cImportOptions = {});
 
     [[nodiscard]] ModuleGraph loadFromRootBuffer(const std::string &rootPath,
                                                  std::string rootSource);
@@ -93,7 +93,6 @@ private:
     std::string kitPath_;
     bool enableEmbeddedKit_ = true;
     CImportOptions cImportOptions_;
-    bool allowLegacyBlocks_ = false;
 
     ModuleGraph graph_;
     std::unordered_map<std::string, ModuleId> loadedByKey_;
