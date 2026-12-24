@@ -238,7 +238,7 @@ FormatOutput format(std::string_view source, std::string virtualPath, const Form
 FormatOutput migrateLegacy(std::string_view source, std::string virtualPath) {
     FormatOptions opts;
     opts.migrateLegacy = true;
-    return format(source, std::move(virtualPath), opts);
+    return stag::api::format(source, std::move(virtualPath), opts);
 }
 
 std::string ModuleLoadOutput::renderDiagnostics(bool useColor) const {
