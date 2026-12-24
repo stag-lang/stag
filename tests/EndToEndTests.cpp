@@ -7681,7 +7681,7 @@ func main() -> i32 {
     _ := zl.deflateEnd(&mut dstrm)
 
     var istrm: zl.z_stream = zl.z_stream {
-        next_in: &mut comp[0], avail_in: compLen, total_in: 0u32,
+        next_in: &mut comp[0], avail_in: compLen as u32, total_in: 0u32,
         next_out: &mut decomp[0], avail_out: 64u32, total_out: 0u32,
         msg: null, state: null, zalloc: null, zfree: null, opaque: null,
         data_type: 0i32, adler: 0u32, reserved: 0u32,

@@ -64,6 +64,7 @@ constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
 constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
 constexpr const char *kSyncSentinel = "__STAG_Z3_SYNC__";
 
+#ifdef _WIN32
 std::string quoteWindowsArg(const std::string &arg) {
     if (arg.find_first_of(" \t\"") == std::string::npos) {
         return arg;
@@ -76,6 +77,7 @@ std::string quoteWindowsArg(const std::string &arg) {
     out.push_back('"');
     return out;
 }
+#endif
 
 std::string trimSpaces(std::string_view s) {
     size_t b = 0;
