@@ -88,6 +88,19 @@ std::string findClangExecutable() {
     }
     searched = true;
 
+#ifdef __APPLE__
+    const char *appleUpstream[] = {
+        "/opt/homebrew/opt/llvm/bin/clang",
+        "/usr/local/opt/llvm/bin/clang",
+    };
+    for (const char *p : appleUpstream) {
+        std::error_code ec;
+        if (fs::is_regular_file(p, ec)) {
+            cachedPath = p;
+            return cachedPath;
+        }
+    }
+#endif
     const char *candidates[] = {
         "clang",    "clang-23", "clang-22", "clang-21",
         "clang-20", "clang-19", "clang-18",
@@ -2860,6 +2873,14 @@ bool linkCInlineUnitsIntoModule(llvm::Module &targetModule, llvm::LLVMContext &l
         }
 
         for (llvm::Function &f : *cMod) {
+            // Strip vendor/host-specific attributes (e.g. Apple Clang's
+            // "probe-stack"="___chkstk_darwin" and Apple-only "+zcm"/"+zcz" target-features)
+            // so bitcode links cleanly into Stag's upstream LLVM TargetMachine on all OSes.
+            f.removeFnAttr("probe-stack");
+            f.removeFnAttr("stack-probe-size");
+            f.removeFnAttr("target-cpu");
+            f.removeFnAttr("target-features");
+            f.removeFnAttr("tune-cpu");
             if (f.isDeclaration()) {
                 continue;
             }
