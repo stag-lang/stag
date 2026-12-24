@@ -20,6 +20,7 @@
 #include "stag/Lexer.hpp"
 #include "stag/Parser.hpp"
 #include "stag/Type.hpp"
+#include "stag/Z3MemoryVerifier.hpp"
 #include "../tools/fuzzer/stag_fuzz_synth.hpp"
 
 #include <llvm/IR/LLVMContext.h>
@@ -65,6 +66,7 @@ bool checkArbitraryInputSoundness(const std::string &src, std::string &failureDe
     Driver driver;
     for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = opt;
         opts.verifyOnly = true;
@@ -102,7 +104,7 @@ bool checkFormatIdempotentAndAstEqual(const std::string &src, std::string &outFo
     const FileId fb = smB.addBuffer("<b.stag>", r1.formatted);
     auto toksA = Lexer(fa, smA.getFile(fa)->content, da).tokenize();
     auto toksB = Lexer(fb, smB.getFile(fb)->content, db).tokenize();
-    auto astA = Parser(toksA, da).parseProgram();
+    auto astA = Parser(toksA, da, 0, true).parseProgram();
     auto astB = Parser(toksB, db).parseProgram();
     if (da.hasErrors() || db.hasErrors()) {
         errOut = "AST verification parse failed";
@@ -1167,6 +1169,7 @@ STAG_TEST(fuzz_grammar_directed_valid_programs_and_codegen) {
 
         for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
             CompileOptions opts;
+            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.optLevel = opt;
             opts.debugInfo = ((i % 3) == 0);
@@ -1375,6 +1378,7 @@ STAG_TEST(fuzz_multi_abi_random_c_signatures) {
         }
         for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
             CompileOptions opts;
+            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.optLevel = opt;
             opts.debugInfo = ((i % 3) == 0);
@@ -1508,6 +1512,7 @@ STAG_TEST(fuzz_phase9_drop_for_closures_and_optional_semis) {
             }
         }
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -1643,6 +1648,7 @@ STAG_TEST(fuzz_phase10_assoc_ops_try_coercion_and_intrinsics) {
             }
         }
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -1743,6 +1749,7 @@ STAG_TEST(fuzz_phase11_use_and_embedded_kit) {
             }
         }
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -1832,6 +1839,7 @@ STAG_TEST(fuzz_phase12_fstrings_cli_args_and_full_kit) {
             }
         }
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -1879,6 +1887,7 @@ STAG_TEST(fuzz_phase13_single_syntax_inline_methods_json_rand_and_tests) {
                 src << "func f() -> i64:\n    let x = 1\n    x\nend\n";
             }
             CompileOptions opts;
+            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             llvm::LLVMContext ctx;
             SourceManager sm;
@@ -1977,6 +1986,7 @@ STAG_TEST(fuzz_phase13_single_syntax_inline_methods_json_rand_and_tests) {
         }
 
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.testMode = testMode;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
@@ -2099,6 +2109,7 @@ STAG_TEST(fuzz_phase14_zones_escape_separation_and_mem_analysis) {
         }
 
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.enableEmbeddedKit = false;
@@ -2220,6 +2231,7 @@ STAG_TEST(fuzz_phase15_auto_parallel_codegen_and_soundness) {
 
         const std::string prog = src.str();
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -2394,6 +2406,7 @@ STAG_TEST(fuzz_phase16_adversarial_parallel_and_compiler_qa) {
         }
 
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -2493,6 +2506,7 @@ STAG_TEST(fuzz_phase17_tri_style_tuples_named_args_widening_and_recursion) {
 
         // 2. Compile formatted output to LLVM IR + verifyModule
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -2530,7 +2544,7 @@ STAG_TEST(fuzz_phase17_tri_style_tuples_named_args_widening_and_recursion) {
         const FileId fid = sm.addBuffer("<deep>", deep);
         Lexer lex(fid, sm.getFile(fid)->content, diags);
         auto toks = lex.tokenize();
-        Parser parser(toks, diags);
+        Parser parser(toks, diags, 0, true);
         (void)parser.parseProgram();
         STAG_CHECK(diags.hasErrors());
     }
@@ -2681,6 +2695,7 @@ STAG_TEST(fuzz_phase18_smart_parallelizer_and_soundness_traps) {
 
         const std::string prog = src.str();
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.optLevel = ((iter % 2) == 0) ? OptLevel::O0 : OptLevel::O2;
         opts.debugInfo = ((iter % 3) == 0);
@@ -2731,7 +2746,7 @@ STAG_TEST(fuzz_lowlevel_synthesizer_and_formatter_oracle) {
         const FileId pFid = pSm.addBuffer("<ll_synth_parse.stag>", src);
         auto pToks = Lexer(pFid, pSm.getFile(pFid)->content, pDiags).tokenize();
         if (!pDiags.hasErrors()) {
-            (void)Parser(std::move(pToks), pDiags).parseProgram();
+            (void)Parser(std::move(pToks), pDiags, 0, true).parseProgram();
         }
         if (!pDiags.hasErrors()) {
             ++parseCleanCount;
@@ -2768,6 +2783,7 @@ STAG_TEST(fuzz_lowlevel_synthesizer_and_formatter_oracle) {
         // 2. Full compiler pipeline verification (O0 & O2, allowUnsafeLowLevel=true, zero ICEs)
         for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
             CompileOptions opts;
+            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::LlvmIr;
             opts.optLevel = opt;
             opts.allowUnsafeLowLevel = true;
@@ -2790,6 +2806,383 @@ STAG_TEST(fuzz_lowlevel_synthesizer_and_formatter_oracle) {
                    "parseCleanCount=" + std::to_string(parseCleanCount));
     STAG_CHECK_MSG(lowLevelCleanCount >= iters / 8,
                    "lowLevelCleanCount=" + std::to_string(lowLevelCleanCount));
+}
+
+STAG_TEST(fuzz_z3_formal_memory_verifier_stress) {
+    if (!findZ3Executable().has_value()) {
+        return;
+    }
+    std::mt19937_64 rng(0x57A623F002ULL);
+    Driver driver;
+    const int iters = 24 * fuzzScale();
+
+    for (int iter = 0; iter < iters; ++iter) {
+        const int64_t arrN = 4 + static_cast<int64_t>(rng() % 13);   // 4..16
+        const int64_t maskPow = 1 + static_cast<int64_t>(rng() % 3); // 1..3 -> mask 1, 3, 7
+        const int64_t mask = (1LL << maskPow) - 1;
+        const int64_t stride = (iter % 2 == 0) ? 2 : 1;
+        const int64_t safeIdx = static_cast<int64_t>(rng() % static_cast<uint64_t>(arrN));
+        const int64_t splitPt = 1 + static_cast<int64_t>(rng() % static_cast<uint64_t>(arrN - 2));
+        const int64_t modDiv = 1 + static_cast<int64_t>(rng() % static_cast<uint64_t>(arrN));
+        const bool injectBug = ((iter % 3) == 2);
+        const int bugKind = (iter / 3) % 6;
+
+        std::ostringstream src;
+        src << "func helper_disjoint(a: []mut i64, b: []mut i64) -> i64:\n"
+            << "    var acc: i64 = 0\n"
+            << "    for i in 0..a.len:\n"
+            << "        a[i] += 1\n"
+            << "        acc += a[i]\n"
+            << "    for j in 0..b.len:\n"
+            << "        b[j] += 2\n"
+            << "        acc += b[j]\n"
+            << "    return acc\n\n"
+            << "func work(s: []i64, x: i64, p: *i64) -> i64:\n";
+
+        std::string expectedCode;
+        if (!injectBug) {
+            src << "    var sum: i64 = 0\n"
+                << "    if p != null:\n"
+                << "        sum += *p\n"
+                << "    var tbl: [" << (mask + 1) << "]i64 = [0; " << (mask + 1) << "]\n"
+                << "    sum += tbl[x & " << mask << "]\n"
+                << "    if x >= 0 && s.len >= " << modDiv << ":\n"
+                << "        sum += s[x % " << modDiv << "]\n"
+                << "    var arr: [" << arrN << "]i64 = [0; " << arrN << "]\n"
+                << "    var idx_tbl: [2]i64 = [" << safeIdx << ", 0]\n"
+                << "    sum += arr[idx_tbl[0]]\n"
+                << "    var i: i64 = 0\n"
+                << "    while i < " << arrN << ":\n"
+                << "        sum += arr[i]\n"
+                << "        i += " << stride << "\n"
+                << "    sum += helper_disjoint(arr[0.." << splitPt << "], arr[" << splitPt
+                << ".." << arrN << "])\n"
+                << "    zone z:\n"
+                << "        zb := z.alloc[i64](" << arrN << ")\n"
+                << "        zb[0] = " << safeIdx << "\n"
+                << "        sum += arr[zb[0]]\n"
+                << "    return sum\n";
+        } else if (bugKind == 0) {
+            expectedCode = "E4014"; // Negative dividend in signed `%` without `x >= 0`!
+            src << "    if s.len >= " << modDiv << ":\n"
+                << "        return s[x % " << modDiv << "]\n"
+                << "    return 0\n";
+        } else if (bugKind == 1) {
+            expectedCode = "E4013"; // Unguarded null deref
+            src << "    return *p\n";
+        } else if (bugKind == 2) {
+            expectedCode = "E4014"; // Array-stored out-of-bounds index via Theory of Arrays!
+            src << "    var arr: [" << arrN << "]i64 = [0; " << arrN << "]\n"
+                << "    var bad: [2]i64 = [" << arrN << ", 0]\n"
+                << "    return arr[bad[0]]\n";
+        } else if (bugKind == 3) {
+            expectedCode = "E4015"; // Overlapping mutable sub-slices
+            src << "    var arr: [" << arrN << "]i64 = [0; " << arrN << "]\n"
+                << "    return helper_disjoint(arr[0.." << (splitPt + 1) << "], arr[" << splitPt
+                << ".." << arrN << "])\n";
+        } else if (bugKind == 4) {
+            expectedCode = "E4017"; // Shift amount out of range
+            src << "    return x << " << (64 + (iter % 17)) << "\n";
+        } else {
+            expectedCode = "E4012"; // Zone escape
+            src << "    var leaked: *mut i64 = null\n"
+                << "    zone z:\n"
+                << "        leaked = z.new(x)\n"
+                << "    if leaked != null:\n"
+                << "        return *leaked\n"
+                << "    return 0\n";
+        }
+        src << "func main() -> i32:\n    0i32\n";
+
+        CompileOptions opts;
+        opts.allowLegacyBlocks = true;
+        opts.verifyMemoryZ3 = true;
+        opts.emit = EmitKind::Mem;
+        opts.z3TimeoutMs = 1500U;
+        opts.enableEmbeddedKit = false;
+
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        CompileResult res = driver.compileBuffer("<z3_fuzz.stag>", src.str(), opts, ctx, sm, diags);
+
+        if (hasInternalCompilerError(diags)) {
+            STAG_CHECK(false);
+            std::cerr << "Z3 fuzzer ICE at iter " << iter << "\n"
+                      << diags.renderToString(sm, false) << "\n";
+            return;
+        }
+        for (const auto &d : diags.diagnostics()) {
+            if (d.code == "E4011" || d.code == "E4018") {
+                STAG_CHECK(false);
+                std::cerr << "Z3 fuzzer timeout/unknown (" << d.code << ") at iter " << iter
+                          << ": " << d.message << "\nProgram:\n"
+                          << src.str() << "\n";
+                return;
+            }
+        }
+        if (!injectBug) {
+            if (!res.success || diags.hasErrors()) {
+                STAG_CHECK(false);
+                std::cerr << "Z3 fuzzer false positive on safe program iter " << iter << ":\n"
+                          << diags.renderToString(sm, false) << "\nProgram:\n"
+                          << src.str() << "\n";
+                return;
+            }
+        } else {
+            bool sawExpected = false;
+            for (const auto &d : diags.diagnostics()) {
+                if (d.code == expectedCode) sawExpected = true;
+            }
+            if (!sawExpected) {
+                STAG_CHECK(false);
+                std::cerr << "Z3 fuzzer missed injected bug " << expectedCode << " at iter " << iter
+                          << " (bugKind=" << bugKind << "):\n"
+                          << diags.renderToString(sm, false) << "\nProgram:\n"
+                          << src.str() << "\n";
+                return;
+            }
+        }
+    }
+}
+
+STAG_TEST(fuzz_unsafe_lowlevel_heavy_permutations) {
+    std::mt19937_64 rng(0x57A6075AFEULL);
+    Driver driver;
+    const int iters = 36 * fuzzScale();
+
+    for (int iter = 0; iter < iters; ++iter) {
+        const int lanesChoice = iter % 3;
+        const int lanes = (lanesChoice == 0) ? 2 : ((lanesChoice == 1) ? 4 : 8);
+        const char *elemTy = ((iter % 4) == 0) ? "i32" : (((iter % 4) == 1) ? "i64" : "f32");
+        const bool isFloat = (std::string(elemTy) == "f32");
+        const int64_t c0 = 1 + static_cast<int64_t>(rng() % 9);
+        const int64_t c1 = 1 + static_cast<int64_t>(rng() % 9);
+        const uint64_t rotK = 1ULL + (rng() % 31ULL);
+
+        std::ostringstream src;
+        src << "func tail_step(n: i64, acc: i64) -> i64:\n"
+            << "    if n <= 0:\n"
+            << "        return acc\n"
+            << "    @musttail return tail_step(n - 1, acc + n)\n\n"
+            << "func noalias_add(@noalias dst: *mut i64, @restrict src: *i64):\n"
+            << "    assume(dst != null)\n"
+            << "    assume(src != null)\n"
+            << "    *dst = *dst + *src\n\n"
+            << "func main() -> i32:\n"
+            << "    var buf: [16]" << elemTy << " = [" << (isFloat ? "1.0f32" : (std::string("1") + elemTy))
+            << "; 16]\n"
+            << "    a := simd_splat[vec[" << lanes << "]" << elemTy << "]("
+            << (isFloat ? (std::to_string(c0) + ".0f32") : (std::to_string(c0) + elemTy)) << ")\n"
+            << "    b := simd_load_unaligned[vec[" << lanes << "]" << elemTy << "](&buf[0])\n"
+            << "    c := a + b\n"
+            << "    simd_store_unaligned(&mut buf[0], c)\n"
+            << "    var s_red: i64 = 0\n";
+        if (!isFloat) {
+            src << "    s_red = simd_reduce_add(c) as i64\n";
+        } else {
+            src << "    s_red = simd_reduce_add(c) as i64\n";
+        }
+        src << "    x: u64 := " << (0x10203040ULL + static_cast<uint64_t>(c1)) << "u64\n"
+            << "    y: u64 := bit_rotl(bit_bswap(x), " << rotK << "u32) ^ bit_popcnt(x) as u64\n"
+            << "    var cell: i64 = " << c0 << "\n"
+            << "    var other: i64 = " << c1 << "\n"
+            << "    noalias_add(&mut cell, &other)\n"
+            << "    _ := atomic_fetch_add(&mut cell, 1)\n"
+            << "    _ := atomic_load_acquire(&cell)\n"
+            << "    ptr_write_volatile(&mut other, ct_select(y > 0u64, cell, other))\n"
+            << "    v := ptr_read_volatile(&other)\n"
+            << "    var pc: i64 = 0\n"
+            << "    var acc: i64 = s_red + v + tail_step(4, 0)\n"
+            << "    dispatch pc in [@s0, @s1]:\n"
+            << "        @s0:\n"
+            << "            acc += 1\n"
+            << "            jump 1\n"
+            << "        @s1:\n"
+            << "            break\n"
+            << "    mem_zero_secure(&mut cell as *mut u8, 8)\n"
+            << "    if black_box(acc) != 0:\n"
+            << "        return 0i32\n"
+            << "    0i32\n";
+
+        const std::string prog = src.str();
+
+        // 1. Must compile cleanly under `--unsafe` across O0 and O2 with zero ICEs!
+        for (OptLevel opt : {OptLevel::O0, OptLevel::O2}) {
+            CompileOptions opts;
+            opts.allowLegacyBlocks = true;
+            opts.emit = EmitKind::LlvmIr;
+            opts.optLevel = opt;
+            opts.allowUnsafeLowLevel = true;
+            opts.verifyOnly = true;
+            opts.enableEmbeddedKit = false;
+            llvm::LLVMContext ctx;
+            SourceManager sm;
+            DiagnosticEngine diags;
+            auto res = driver.compileBuffer("<unsafe_fuzz.stag>", prog, opts, ctx, sm, diags);
+            if (!res.success || diags.hasErrors() || hasInternalCompilerError(diags)) {
+                STAG_CHECK(false);
+                std::cerr << "Unsafe fuzzer failed at iter " << iter << ":\n"
+                          << diags.renderToString(sm, false) << "\nProgram:\n"
+                          << prog << "\n";
+                return;
+            }
+        }
+
+        // 2. Periodically verify gate rejection: WITHOUT `--unsafe` -> E7001, WITH Z3 + `--unsafe` -> no ICE/E4011
+        if ((iter % 6) == 0) {
+            CompileOptions noUnsafe;
+            noUnsafe.allowLegacyBlocks = true;
+            noUnsafe.emit = EmitKind::LlvmIr;
+            noUnsafe.allowUnsafeLowLevel = false;
+            noUnsafe.verifyOnly = true;
+            noUnsafe.enableEmbeddedKit = false;
+            llvm::LLVMContext ctx1;
+            SourceManager sm1;
+            DiagnosticEngine d1;
+            (void)driver.compileBuffer("<unsafe_gate.stag>", prog, noUnsafe, ctx1, sm1, d1);
+            bool sawE7001 = false;
+            for (const auto &d : d1.diagnostics()) {
+                if (d.code == "E7001") sawE7001 = true;
+            }
+            STAG_CHECK(sawE7001);
+
+            if (findZ3Executable().has_value()) {
+                CompileOptions both;
+                both.allowLegacyBlocks = true;
+                both.emit = EmitKind::Mem;
+                both.allowUnsafeLowLevel = true;
+                both.verifyMemoryZ3 = true;
+                both.z3FallbackSzsm = ((iter % 12) == 0);
+                both.enableEmbeddedKit = false;
+                llvm::LLVMContext ctx2;
+                SourceManager sm2;
+                DiagnosticEngine d2;
+                (void)driver.compileBuffer("<unsafe_z3_unified.stag>", prog, both, ctx2, sm2, d2);
+                STAG_CHECK(!hasInternalCompilerError(d2));
+                bool sawE4011 = false;
+                for (const auto &d : d2.diagnostics()) {
+                    if (d.code == "E4011") sawE4011 = true;
+                }
+                STAG_CHECK(!sawE4011);
+            }
+        }
+    }
+}
+
+STAG_TEST(fuzz_z3_contracts_trusted_critical_and_shapes) {
+    if (!findZ3Executable().has_value()) {
+        return;
+    }
+    const int kIters = 18 * fuzzScale();
+    std::mt19937_64 rng(0x57A9C0DEC001CAFEULL);
+    Driver driver;
+
+    for (int iter = 0; iter < kIters; ++iter) {
+        const int64_t arrLen = 2 + static_cast<int64_t>(rng() % 5);
+        const int64_t nLim = 1 + static_cast<int64_t>(rng() % 8);
+        const bool useTrustedBlock = (rng() % 2 == 0);
+        const bool useCriticalBlock = (rng() % 2 == 0);
+
+        std::ostringstream src;
+        src << "record Node {\n"
+            << "    v: i64\n"
+            << "    next: *mut Node\n"
+            << "}\n\n"
+            << "@requires(n > 0)\n"
+            << "@ensures(result >= 0 && result < n)\n"
+            << "func bound_idx(x: i64, n: i64) -> i64 {\n"
+            << "    if x < 0 {\n"
+            << "        return 0\n"
+            << "    }\n"
+            << "    if x >= n {\n"
+            << "        return n - 1\n"
+            << "    }\n"
+            << "    return x\n"
+            << "}\n\n"
+            << "@critical\n"
+            << "func crit_sum(s: []i64) -> i64 {\n"
+            << "    var unused_pad: i64 = s.len\n"
+            << "    var i: i64 = 0\n"
+            << "    var acc: i64 = 0\n"
+            << "    @invariant(i >= 0 && i <= s.len)\n"
+            << "    @decreases(s.len - i)\n"
+            << "    while i < s.len {\n"
+            << "        acc = acc + s[i]\n"
+            << "        i = i + 1\n"
+            << "    }\n"
+            << "    return acc\n"
+            << "}\n\n"
+            << "func main() -> i32 {\n"
+            << "    a: [" << arrLen << "]i64 := [";
+        for (int64_t k = 0; k < arrLen; ++k) {
+            if (k > 0) src << ", ";
+            src << (k + 1);
+        }
+        src << "]\n"
+            << "    var flags: [2]bool = [false, true]\n"
+            << "    flags[0] = true\n"
+            << "    idx := bound_idx(" << nLim << ", " << arrLen << ")\n"
+            << "    var out: i64 = crit_sum(a[..]) + a[idx]\n"
+            << "    zone z {\n"
+            << "        n1 := z.new(Node { v: " << nLim << ", next: null })\n"
+            << "        n2 := z.new(Node { v: " << (nLim + 1) << ", next: n1 })\n"
+            << "        var cur: *mut Node = n2\n"
+            << "        while cur != null {\n"
+            << "            out = out + cur.v\n"
+            << "            cur = cur.next\n"
+            << "        }\n"
+            << "    }\n";
+        if (useCriticalBlock) {
+            src << "    @critical {\n"
+                << "        var hold: i64 = out\n"
+                << "        out = hold + 1\n"
+                << "    }\n";
+        }
+        if (useTrustedBlock) {
+            src << "    @trusted {\n"
+                << "        if flags[0] {\n"
+                << "            out = out + a[0]\n"
+                << "        }\n"
+                << "    }\n";
+        }
+        src << "    (out - out) as i32\n"
+            << "}\n";
+
+        const std::string prog = src.str();
+
+        // 1. Formatter idempotency & AST invariance check
+        if ((iter % 3) == 0) {
+            std::string formatted, fmtErr;
+            if (!checkFormatIdempotentAndAstEqual(prog, formatted, fmtErr)) {
+                STAG_CHECK(false);
+                std::cerr << "Z3 v3 fuzz formatter failed at iter " << iter << ": " << fmtErr
+                          << "\n" << prog << "\n";
+                return;
+            }
+        }
+
+        // 2. Z3 formal verification + termination + -O3 IR verification
+        CompileOptions opts;
+        opts.allowLegacyBlocks = true;
+        opts.emit = EmitKind::LlvmIr;
+        opts.optLevel = OptLevel::O3;
+        opts.verifyMemoryZ3 = true;
+        opts.z3ProveTermination = true;
+        opts.warningsAsErrors = true;
+        opts.verifyOnly = true;
+        opts.enableEmbeddedKit = false;
+        llvm::LLVMContext ctx;
+        SourceManager sm;
+        DiagnosticEngine diags;
+        auto res = driver.compileBuffer("<z3_v3_fuzz.stag>", prog, opts, ctx, sm, diags);
+        if (!res.success || diags.hasErrors() || hasInternalCompilerError(diags)) {
+            STAG_CHECK(false);
+            std::cerr << "Z3 v3 fuzz failed at iter " << iter << ":\n"
+                      << diags.renderToString(sm, false) << "\nProgram:\n" << prog << "\n";
+            return;
+        }
+    }
 }
 
 int main() {

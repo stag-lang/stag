@@ -14,19 +14,21 @@
 // limitations under the License.
 
 // Shared in-process multi-oracle compiler verification harness.
-// Invoked identically by all 6 fuzzing engines:
+// Invoked identically by all 7 fuzzing engines:
 //   1) LLVM libFuzzer
 //   2) Google Honggfuzz
 //   3) AFL++ (AFLplusplus)
 //   4) AFL++ MOpt-Adaptive + RedQueen
 //   5) AutoTokens (Token-Level)
 //   6) HexHive Gramatron PDA + AST-Subtree Splicer
+//   7) DiagSoundness (Error-Path & Diagnostic Soundness)
 #pragma once
 
 #include "stag/Ast.hpp"
 #include "stag/Backend.hpp"
 #include "stag/CodeGen.hpp"
 #include "stag/Diagnostics.hpp"
+#include "stag/Driver.hpp"
 #include "stag/Formatter.hpp"
 #include "stag/HintAnalysis.hpp"
 #include "stag/Hir.hpp"
@@ -37,6 +39,7 @@
 #include "stag/Parser.hpp"
 #include "stag/Sema.hpp"
 #include "stag/SourceManager.hpp"
+#include "stag/Z3MemoryVerifier.hpp"
 #include "stag_fuzz_synth.hpp"
 
 #include <llvm/IR/LLVMContext.h>
@@ -164,11 +167,76 @@ inline void exportRegressionFixture(const std::string &category, uint64_t sigHas
     if (std::filesystem::exists(regPath, ec)) return;
     std::ofstream ofs(regPath, std::ios::binary | std::ios::trunc);
     if (!ofs) return;
-    ofs << "# auto-exported fuzzer regression | kind=" << category
+    ofs << "// auto-exported fuzzer regression | kind=" << category
         << " | engine=" << gOracleCfg.engineName
         << " | sig=0x" << hexSig << "\n";
     ofs << sourceCode;
     if (sourceCode.back() != '\n') ofs << "\n";
+}
+
+struct FindingMeta {
+    const char *severity = "MEDIUM";   // CRITICAL, HIGH, MEDIUM, LOW
+    const char *component = "runtime"; // lexer, parser, sema, szsm, z3, hints, unsafe, codegen, opt, formatter, runtime
+};
+
+inline FindingMeta classifyFinding(std::string_view cat) noexcept {
+    if (cat.find("LLVM_IR_VERIFIER") != std::string_view::npos) return {"CRITICAL", "codegen"};
+    if (cat.find("LLVM_POST_OPT_VERIFIER") != std::string_view::npos) return {"CRITICAL", "opt"};
+    if (cat.find("LLVM_OPT_FAILURE") != std::string_view::npos) return {"CRITICAL", "opt"};
+    if (cat.find("CODEGEN_") != std::string_view::npos) return {"CRITICAL", "codegen"};
+    if (cat.find("CRITICAL_OPTNONE_VIOLATION") != std::string_view::npos) return {"HIGH", "codegen"};
+    if (cat.find("LOADER_OR_PARSER_ICE") != std::string_view::npos) return {"CRITICAL", "parser"};
+    if (cat.find("SEMA_OR_CONSTEVAL_ICE") != std::string_view::npos) return {"CRITICAL", "sema"};
+    if (cat.find("MEMORY_ANALYSIS_ICE") != std::string_view::npos) return {"CRITICAL", "szsm"};
+    if (cat.find("HINT_ANALYSIS_ICE") != std::string_view::npos) return {"CRITICAL", "hints"};
+    if (cat.find("Z3_") != std::string_view::npos) return {"HIGH", "z3"};
+    if (cat.find("DIAG_FALSE_POSITIVE_Z3") != std::string_view::npos ||
+        cat.find("DIAG_FALSE_NEGATIVE_Z3") != std::string_view::npos) {
+        return {"HIGH", "z3"};
+    }
+    if (cat.find("DIAG_FALSE_POSITIVE_PARSER") != std::string_view::npos ||
+        cat.find("DIAG_FALSE_NEGATIVE_PARSER") != std::string_view::npos) {
+        return {"HIGH", "parser"};
+    }
+    if (cat.find("DIAG_FALSE_POSITIVE_LEXER") != std::string_view::npos ||
+        cat.find("DIAG_FALSE_NEGATIVE_LEXER") != std::string_view::npos) {
+        return {"HIGH", "lexer"};
+    }
+    if (cat.find("DIAG_FALSE_POSITIVE_SZSM") != std::string_view::npos ||
+        cat.find("DIAG_FALSE_NEGATIVE_SZSM") != std::string_view::npos) {
+        return {"HIGH", "szsm"};
+    }
+    if (cat.find("DIAG_FALSE_NEGATIVE_UNSAFE") != std::string_view::npos ||
+        cat.find("DIAG_FALSE_POSITIVE_UNSAFE") != std::string_view::npos) {
+        return {"HIGH", "unsafe"};
+    }
+    if (cat.find("DIAG_FALSE_NEGATIVE_HINTS") != std::string_view::npos ||
+        cat.find("DIAG_FALSE_POSITIVE_HINTS") != std::string_view::npos) {
+        return {"HIGH", "hints"};
+    }
+    if (cat.find("DIAG_FALSE_NEGATIVE_FORMAT") != std::string_view::npos ||
+        cat.find("DIAG_FALSE_POSITIVE_FORMAT") != std::string_view::npos) {
+        return {"MEDIUM", "formatter"};
+    }
+    if (cat.find("DIAG_FALSE_") != std::string_view::npos) return {"HIGH", "sema"};
+    if (cat.find("DIAG_INVALID_ERROR_QUALITY") != std::string_view::npos) {
+        return {"MEDIUM", "sema"};
+    }
+    if (cat.find("UNSAFE_") != std::string_view::npos) return {"HIGH", "unsafe"};
+    if (cat.find("PAR_") != std::string_view::npos) return {"HIGH", "szsm"};
+    if (cat.find("FORMATTER_BROKE_SEMA") != std::string_view::npos ||
+        cat.find("FORMATTER_ROUNDTRIP_BROKEN") != std::string_view::npos ||
+        cat.find("FORMATTER_FAILURE") != std::string_view::npos) {
+        return {"MEDIUM", "formatter"};
+    }
+    if (cat.find("FORMATTER_") != std::string_view::npos) return {"LOW", "formatter"};
+    if (cat.find("FATAL_CRASH") != std::string_view::npos ||
+        cat.find("UBSAN_") != std::string_view::npos ||
+        cat.find("OUT_OF_MEMORY") != std::string_view::npos) {
+        return {"CRITICAL", "runtime"};
+    }
+    if (cat.find("HANG_TIMEOUT") != std::string_view::npos) return {"HIGH", "runtime"};
+    return {"MEDIUM", "runtime"};
 }
 
 inline void recordHuntedBug(const std::string &category, const std::string &detail,
@@ -179,9 +247,12 @@ inline void recordHuntedBug(const std::string &category, const std::string &deta
         return;
     }
 
+    const FindingMeta meta = classifyFinding(category);
     std::ostringstream oss;
     oss << "================================================================================\n";
     oss << "[HUNTED BUG] " << category << " (engine=" << gOracleCfg.engineName << ")\n";
+    oss << "Severity  : " << meta.severity << "\n";
+    oss << "Component : " << meta.component << "\n";
     oss << "Timestamp : " << utcTimestampNow() << "\n";
     oss << "Signature : 0x" << std::hex << sigHash << std::dec << "\n";
     oss << "Detail    : " << detail << "\n";
@@ -212,8 +283,9 @@ inline void recordHuntedBug(const std::string &category, const std::string &deta
 
     exportRegressionFixture(category, sigHash, sourceCode);
 
-    std::fprintf(stderr, "STAG_HUNTED_BUG:%s:%s:0x%llx\n", gOracleCfg.engineName.c_str(),
-                 category.c_str(), static_cast<unsigned long long>(sigHash));
+    std::fprintf(stderr, "STAG_HUNTED_BUG:%s:%s:%s:%s:0x%llx\n", gOracleCfg.engineName.c_str(),
+                 meta.severity, meta.component, category.c_str(),
+                 static_cast<unsigned long long>(sigHash));
     std::fflush(stderr);
 }
 
@@ -223,6 +295,134 @@ inline std::string findInternalCompilerError(const stag::DiagnosticEngine &diags
             d.code[1] == '9') {
             return d.code + ": " + d.message;
         }
+    }
+    return {};
+}
+
+// Single-pass O(N) source feature scanner replacing ~28 linear `std::string::find` calls per run.
+struct SourceFeatures {
+    bool needsKit = false;
+    bool looksLowLevel = false;
+    bool hasContractsOrTrusted = false;
+    bool hasExternC = false;
+};
+
+inline SourceFeatures scanSourceFeatures(std::string_view src) noexcept {
+    SourceFeatures f;
+    const size_t n = src.size();
+    auto startsAt = [&](size_t i, std::string_view lit) noexcept -> bool {
+        return i + lit.size() <= n && std::memcmp(src.data() + i, lit.data(), lit.size()) == 0;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        const char ch = src[i];
+        switch (ch) {
+        case '@':
+            if (!f.hasContractsOrTrusted &&
+                (startsAt(i, "@requires") || startsAt(i, "@ensures") ||
+                 startsAt(i, "@invariant") || startsAt(i, "@decreases") ||
+                 startsAt(i, "@trusted"))) {
+                f.hasContractsOrTrusted = true;
+            }
+            if (!f.looksLowLevel &&
+                (startsAt(i, "@noalias") || startsAt(i, "@restrict") ||
+                 startsAt(i, "@musttail"))) {
+                f.looksLowLevel = true;
+            }
+            break;
+        case 'u':
+            if (!f.needsKit && startsAt(i, "use")) f.needsKit = true;
+            if (!f.looksLowLevel &&
+                (startsAt(i, "unlikely(") || startsAt(i, "unreachable_unchecked"))) {
+                f.looksLowLevel = true;
+            }
+            break;
+        case 'e':
+            if (!f.hasExternC && startsAt(i, "extern \"C\"")) f.hasExternC = true;
+            break;
+        case 'a':
+            if (!f.looksLowLevel && (startsAt(i, "atomic_") || startsAt(i, "assume"))) {
+                f.looksLowLevel = true;
+            }
+            break;
+        case 'b':
+            if (!f.looksLowLevel && (startsAt(i, "bit_") || startsAt(i, "black_box"))) {
+                f.looksLowLevel = true;
+            }
+            break;
+        case 'c':
+            if (!f.looksLowLevel &&
+                (startsAt(i, "cpu_pause") || startsAt(i, "compiler_fence") ||
+                 startsAt(i, "ct_select"))) {
+                f.looksLowLevel = true;
+            }
+            break;
+        case 'd':
+            if (!f.looksLowLevel && startsAt(i, "dispatch")) f.looksLowLevel = true;
+            break;
+        case 'i':
+            if (!f.looksLowLevel && startsAt(i, "inout(")) f.looksLowLevel = true;
+            break;
+        case 'l':
+            if (!f.looksLowLevel && startsAt(i, "likely(")) f.looksLowLevel = true;
+            break;
+        case 'm':
+            if (!f.looksLowLevel &&
+                (startsAt(i, "mem_zero_secure") || startsAt(i, "memory_fence"))) {
+                f.looksLowLevel = true;
+            }
+            break;
+        case 'p':
+            if (!f.looksLowLevel &&
+                (startsAt(i, "prefetch_") || startsAt(i, "ptr_read_unaligned") ||
+                 startsAt(i, "ptr_write_unaligned") || startsAt(i, "ptr_read_volatile") ||
+                 startsAt(i, "ptr_write_volatile") || startsAt(i, "ptr_read_nontemporal") ||
+                 startsAt(i, "ptr_write_nontemporal"))) {
+                f.looksLowLevel = true;
+            }
+            break;
+        case 's':
+            if (!f.looksLowLevel &&
+                (startsAt(i, "simd_") || startsAt(i, "select_branchless"))) {
+                f.looksLowLevel = true;
+            }
+            break;
+        case 'v':
+            if (!f.looksLowLevel && startsAt(i, "vec[")) f.looksLowLevel = true;
+            break;
+        default:
+            break;
+        }
+    }
+    return f;
+}
+
+// Validate Z3 counterexample note quality (zero duplicate variable keys, zero undecoded raw
+// SMT bitvector `#x` / `#b` literals). Returns error detail or empty string if clean.
+inline std::string validateZ3CounterexampleNote(std::string_view noteMsg) {
+    constexpr std::string_view kPrefix = "counterexample: ";
+    if (noteMsg.rfind(kPrefix, 0) != 0) return {};
+    std::string_view body = noteMsg.substr(kPrefix.size());
+    if (body.empty()) return "empty Z3 counterexample note";
+    if (body.find("#x") != std::string_view::npos || body.find("#b") != std::string_view::npos) {
+        return std::string("undecoded SMT bitvector literal in counterexample: ") +
+               std::string(body);
+    }
+    std::unordered_set<std::string_view> seenVars;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t comma = body.find(", ", pos);
+        std::string_view item =
+            (comma == std::string_view::npos) ? body.substr(pos) : body.substr(pos, comma - pos);
+        size_t eq = item.find(" = ");
+        if (eq != std::string_view::npos) {
+            std::string_view vname = item.substr(0, eq);
+            if (!seenVars.insert(vname).second) {
+                return std::string("duplicate variable '") + std::string(vname) +
+                       "' in counterexample: " + std::string(body);
+            }
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 2;
     }
     return {};
 }
@@ -245,9 +445,9 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
         source.assign(reinterpret_cast<const char *>(data), size);
     }
 
-    // Fast-path: only enable embedded kit when input actually uses `use`!
-    // Eliminates 10x-20x unnecessary kit loading on standalone inputs.
-    const bool needsKit = (source.find("use") != std::string::npos);
+    // Single-pass scan for kit imports, low-level extensions, contracts, and extern "C".
+    const SourceFeatures feat = scanSourceFeatures(source);
+    const bool needsKit = feat.needsKit;
 
     // ------------------------------------------------------------------------
     // Stage 1: Single-Pass Load (Lexer + Parser + ModuleLoader) + Ast Dump
@@ -345,27 +545,8 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
         }
     }
 
-    // Detect opt-in low-level extensions so the fuzzer exercises BOTH gated rejection
-    // (E7001) and full Sema/Formatter/MemoryAnalysis/CodeGen/Optimizer verification!
-    const bool looksLowLevel =
-        (source.find("dispatch") != std::string::npos || source.find("vec[") != std::string::npos ||
-         source.find("simd_") != std::string::npos || source.find("bit_") != std::string::npos ||
-         source.find("atomic_") != std::string::npos || source.find("@noalias") != std::string::npos ||
-         source.find("@restrict") != std::string::npos || source.find("@musttail") != std::string::npos ||
-         source.find("ptr_read_unaligned") != std::string::npos ||
-         source.find("ptr_write_unaligned") != std::string::npos ||
-         source.find("ptr_read_volatile") != std::string::npos ||
-         source.find("ptr_write_volatile") != std::string::npos ||
-         source.find("ptr_read_nontemporal") != std::string::npos ||
-         source.find("ptr_write_nontemporal") != std::string::npos ||
-         source.find("mem_zero_secure") != std::string::npos ||
-         source.find("prefetch_") != std::string::npos ||
-         source.find("assume") != std::string::npos ||
-         source.find("ct_select") != std::string::npos ||
-         source.find("select_branchless") != std::string::npos ||
-         source.find("black_box") != std::string::npos ||
-         source.find("inout(") != std::string::npos);
-    // 7/8 of low-level inputs run with --allow-unsafe-lowlevel; 1/8 test the E7001 gate.
+    // 7/8 of low-level inputs run with --unsafe; 1/8 test the E7001 gate.
+    const bool looksLowLevel = feat.looksLowLevel;
     const bool allowLowLevel = looksLowLevel ? ((nExec & 7) != 0) : ((nExec & 31) == 0);
 
     // ------------------------------------------------------------------------
@@ -421,9 +602,16 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
         return;
     }
 
-    // Differential check: enabling --par=auto or --par=force on a memory-safe program
-    // must NEVER emit new errors!
-    if ((nExec & 3) == 0) {
+    bool hasAnyLoop = false;
+    for (const auto &fs : hirProg.fnMemorySummaries) {
+        if (!fs.loops.empty()) {
+            hasAnyLoop = true;
+            break;
+        }
+    }
+
+    // Differential check: enabling --par=auto on a memory-safe program must NEVER emit new errors!
+    if ((hasAnyLoop && (nExec & 3) == 0) || (!hasAnyLoop && (nExec & 15) == 0)) {
         stag::DiagnosticEngine autoDiags;
         stag::MemoryAnalyzer memAuto(autoDiags);
         memAuto.analyze(hirProg, stag::hir::ParMode::Auto);
@@ -437,16 +625,72 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
         }
     }
 
-    stag::DiagnosticEngine parDiags;
-    stag::MemoryAnalyzer memForce(parDiags);
-    memForce.analyze(hirProg, stag::hir::ParMode::Force);
-    if (parDiags.hasErrors()) {
-        std::string errMsg = parDiags.diagnostics().empty()
-                                 ? "ParMode::Force error"
-                                 : (parDiags.diagnostics()[0].code + ": " +
-                                    parDiags.diagnostics()[0].message);
-        recordHuntedBug("PAR_DIFFERENTIAL_ERROR", errMsg, source);
-        return;
+    // Periodic Z3 Formal Memory Verifier Oracle (leveraging persistent thread-local Z3Session):
+    // Exercises unified Z3 + `--unsafe`, standard AND `--z3-deep` modes, AND `--z3-fallback-szsm`,
+    // verifying zero crashes, zero E4011/ICEs, and valid counterexample formatting.
+    const bool hasContractsOrTrusted = feat.hasContractsOrTrusted;
+    const bool runZ3Sample =
+        hasContractsOrTrusted ? ((nExec & 7) == 0) : ((nExec & 23) == 0);
+    if (runZ3Sample) {
+        static const bool kHasZ3 = stag::findZ3Executable().has_value();
+        if (kHasZ3) {
+            stag::DiagnosticEngine z3Diags;
+            stag::MemoryAnalysisOptions z3Opts;
+            z3Opts.mode = stag::MemoryVerifyMode::Z3;
+            const bool deepSample = ((nExec & 255) == 128);
+            z3Opts.z3.deepMode = deepSample;
+            z3Opts.z3.fallbackSzsm = (allowLowLevel && ((nExec & 1) == 0));
+            z3Opts.z3.vcTimeoutMs = deepSample ? 250U : 150U;
+            z3Opts.z3.vcRlimit = deepSample ? 200000U : 60000U;
+            z3Opts.z3.totalBudgetMs = deepSample ? 1200U : 800U;
+            z3Opts.z3.proveTermination = ((nExec & 64) != 0);
+            z3Opts.z3.checkAllOverflow = ((nExec & 128) != 0);
+            z3Opts.z3.recordSmtTranscript = ((nExec & 255) == 0);
+            stag::MemoryAnalyzer z3Mem(z3Diags);
+            z3Mem.analyze(hirProg, stag::hir::ParMode::Off, z3Opts, &sm);
+            for (const auto &d : z3Diags.diagnostics()) {
+                if (d.code == "E4011" || d.code == "E9001" || d.code == "E9002") {
+                    recordHuntedBug("Z3_VERIFIER_INTERNAL_FAILURE", d.code + ": " + d.message,
+                                    source);
+                    return;
+                }
+                if (d.severity == stag::Severity::Error && d.message.empty()) {
+                    recordHuntedBug("Z3_DIAG_QUALITY_EMPTY", d.code + " emitted empty message",
+                                    source);
+                    return;
+                }
+                for (const auto &nt : d.notes) {
+                    if (auto badCe = validateZ3CounterexampleNote(nt.message); !badCe.empty()) {
+                        recordHuntedBug("Z3_COUNTEREXAMPLE_MALFORMED", badCe, source);
+                        return;
+                    }
+                }
+            }
+            NullCountBuf z3Buf;
+            std::ostream z3Os(&z3Buf);
+            stag::dumpZ3MemoryReport(hirProg, z3Os);
+            if (z3Opts.z3.recordSmtTranscript) {
+                stag::dumpZ3SmtReport(hirProg, z3Os);
+            }
+            // Restore clean SZSM summary for subsequent CodeGen differential stages.
+            stag::DiagnosticEngine restoreDiags;
+            stag::MemoryAnalyzer restoreMem(restoreDiags);
+            restoreMem.analyze(hirProg, stag::hir::ParMode::Off);
+        }
+    }
+
+    if (hasAnyLoop || (nExec & 7) == 0) {
+        stag::DiagnosticEngine parDiags;
+        stag::MemoryAnalyzer memForce(parDiags);
+        memForce.analyze(hirProg, stag::hir::ParMode::Force);
+        if (parDiags.hasErrors()) {
+            std::string errMsg = parDiags.diagnostics().empty()
+                                     ? "ParMode::Force error"
+                                     : (parDiags.diagnostics()[0].code + ": " +
+                                        parDiags.diagnostics()[0].message);
+            recordHuntedBug("PAR_DIFFERENTIAL_ERROR", errMsg, source);
+            return;
+        }
     }
 
     stag::HintAnalyzer hintAnalyzer(diags);
@@ -483,11 +727,19 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
     // ------------------------------------------------------------------------
     // Stage 5: LLVM CodeGen (incl. DWARF DebugInfo + 7-Target CAbi) + Verifier + O2/O3 + Backend
     // ------------------------------------------------------------------------
-    const bool hasExternC = (source.find("extern \"C\"") != std::string::npos);
+    const bool hasExternC = feat.hasExternC;
 
     auto runCodeGenAndVerify = [&](stag::hir::ParMode mode, const char *modeLabel,
                                    const std::string &targetTriple = "") {
-        llvm::LLVMContext llvmCtx;
+        // Pool thread-local LLVMContext (reset every 128 runs to cap memory while eliminating
+        // per-execution context allocation overhead).
+        static thread_local std::unique_ptr<llvm::LLVMContext> pooledCtx;
+        static thread_local uint32_t ctxUses = 0;
+        if (!pooledCtx || ++ctxUses >= 128U) {
+            pooledCtx = std::make_unique<llvm::LLVMContext>();
+            ctxUses = 0;
+        }
+        llvm::LLVMContext &llvmCtx = *pooledCtx;
         stag::DiagnosticEngine cgDiags;
         stag::CodeGen cg(llvmCtx, cgDiags);
         stag::CodeGenOptions cgOpts;
@@ -523,6 +775,23 @@ inline void executeStrictCompilerOracle(const uint8_t *data, size_t size) {
                                 (targetTriple.empty() ? "" : ("_" + targetTriple)),
                             verifyErr, source);
             return;
+        }
+
+        // Strict `@critical` LLVM IR contract oracle: every `@critical` HIR function MUST retain
+        // `optnone`, `noinline`, and `nomerge` attributes!
+        for (const auto &hfn : hirProg.functions) {
+            if (!hfn.hasBody || hfn.isExtern || !hfn.hints.criticalHint) continue;
+            if (llvm::Function *lf = mod->getFunction(hfn.irName)) {
+                if (!lf->hasFnAttribute(llvm::Attribute::OptimizeNone) ||
+                    !lf->hasFnAttribute(llvm::Attribute::NoInline) ||
+                    !lf->hasFnAttribute(llvm::Attribute::NoMerge)) {
+                    recordHuntedBug("CRITICAL_OPTNONE_VIOLATION",
+                                    "Function '" + hfn.name +
+                                        "' marked @critical is missing LLVM optnone/noinline/nomerge",
+                                    source);
+                    return;
+                }
+            }
         }
 
         if (!targetTriple.empty()) {

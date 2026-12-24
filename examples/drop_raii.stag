@@ -12,53 +12,63 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Phase 9 example: Deterministic RAII with built-in `Drop`, move semantics, and `defer`.
 static var LOG: [16]i64 = [0; 16]
 static var LOG_LEN: i64 = 0
 
-func record_event(v: i64):
+func record_event(v: i64) {
     LOG[LOG_LEN] = v
     LOG_LEN += 1
+}
 
-record Resource:
+record Resource {
     id: i64
+}
 
-attach Resource : Drop:
-    func drop(mut self):
+attach Resource : Drop {
+    func drop(mut self) {
         record_event(self.id)
+    }
+}
 
-record Transaction:
+record Transaction {
     primary: Resource
     backup: Resource
+}
 
-attach Transaction : Drop:
-    func drop(mut self):
+attach Transaction : Drop {
+    func drop(mut self) {
         record_event(90)
+    }
+}
 
-func open_resource(id: i64) -> Resource:
+func open_resource(id: i64) -> Resource {
     r := Resource { id: id }
     r
+}
 
 // moved out: not dropped on return
-func consume(r: Resource):
+func consume(r: Resource) {
     record_event(r.id * 10)
+}
 
 // r is dropped here on function exit
-func main() -> i32:
+func main() -> i32 {
     // 1. LIFO interleaving of `Drop` locals and `defer`.
-    do:
+    do {
         a := open_resource(1)
         defer record_event(2)
         b := open_resource(3)
         _ := a.id + b.id
+    }
     // Expected trace: [3, 2, 1]
     // 2. Recursive drop glue: Transaction::drop runs first (90), then fields in reverse (20, 10).
-    do:
+    do {
         _tx := Transaction { primary: open_resource(10), backup: open_resource(20) }
+    }
     // Expected trace appended: [90, 20, 10]
     // 3. Conditional move + overwrite drop + array reverse drop.
-    do:
+    do {
         var h = open_resource(4)
         consume(h)
         // appends 40, then drops 4
@@ -66,11 +76,16 @@ func main() -> i32:
         h = open_resource(6)
         // drops old 5 before storing 6
         _arr := [open_resource(7), open_resource(8)]
+    }
     // Expected trace appended: [40, 4, 5, 8, 7, 6]
     expected := [3, 2, 1, 90, 20, 10, 40, 4, 5, 8, 7, 6]
-    if LOG_LEN != expected.len:
+    if LOG_LEN != expected.len {
         return 1
-    for i in 0..expected.len:
-        if LOG[i] != expected[i]:
+    }
+    for i in 0..expected.len {
+        if LOG[i] != expected[i] {
             return (i + 2) as i32
+        }
+    }
     42
+}

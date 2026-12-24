@@ -156,6 +156,9 @@ private:
     llvm::Value *emitStrEq(llvm::Value *lhs, llvm::Value *rhs, bool negate);
     llvm::Value *emitUnary(const hir::UnaryExpr &u, TypeId resultType);
     llvm::Value *emitFieldAccess(const hir::Expr &expr, const hir::FieldAccessExpr &fa);
+    llvm::Value *emitCFieldPtr(llvm::Value *basePtr, const RecordDef &rec, uint32_t fieldIndex);
+    llvm::Value *emitBitfieldLoad(llvm::Value *basePtr, const RecordFieldInfo &field);
+    void emitBitfieldStore(llvm::Value *basePtr, const RecordFieldInfo &field, llvm::Value *val);
     llvm::Value *emitTupleLit(const hir::TupleLitExpr &lit, TypeId resultType);
     llvm::Value *emitTupleIndex(const hir::Expr &expr, const hir::TupleIndexExpr &ti);
     llvm::Value *emitSliceProp(const hir::SlicePropExpr &sp);
@@ -177,6 +180,8 @@ private:
                                   llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
     llvm::Value *emitBlock(const hir::BlockExpr &b, Span blockSpan = Span{},
                            llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
+    llvm::Value *emitCriticalBlockOutlined(const hir::BlockExpr &b, Span blockSpan,
+                                           llvm::Value *dstPtr, uint64_t dstAlign);
     llvm::Value *emitIf(const hir::IfExpr &ifExpr, TypeId resultType,
                         llvm::Value *dstPtr = nullptr, uint64_t dstAlign = 0);
     llvm::Value *emitWhen(const hir::WhenExpr &whenExpr, TypeId resultType,
@@ -250,7 +255,9 @@ private:
     std::vector<llvm::Value *> localAllocas_;
     std::vector<llvm::AllocaInst *> localDropFlags_;
     bool inParallelWorker_ = false;
+    bool inCriticalCodeGen_ = false;
     uint32_t nextParWorkerId_ = 0;
+    uint32_t nextCriticalBlockId_ = 0;
     llvm::Function *parForFn_ = nullptr;
     std::unordered_map<TypeId, llvm::Function *> dropGlueFns_;
     std::vector<LoopTarget> loopTargets_;

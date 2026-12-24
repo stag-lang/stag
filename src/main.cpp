@@ -27,7 +27,7 @@
 namespace {
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.1.2"
+#define STAG_VERSION_STRING "0.2.0"
 #endif
 
 constexpr const char *kVersionString = "stagc " STAG_VERSION_STRING;
@@ -38,12 +38,20 @@ void printUsage(std::ostream &os) {
        << "\n"
        << "Options:\n"
        << "  -o <path>            Write output to <path> ('-' for stdout on text formats)\n"
-       << "  -I <dir>             Add directory to module search path\n"
+       << "  -I <dir>             Add directory to module and C header search path\n"
+       << "  --c-include <dir>    Add C header search directory for 'use c'\n"
+       << "  -D <NAME[=VAL]>      Define C preprocessor macro for 'use c' headers\n"
+       << "  --c-flag <flag>      Pass extra Clang frontend flag when importing C headers\n"
+       << "  --emit-c-header <p>  Generate a C11/C++11..23 header (.h) alongside normal compilation\n"
+       << "  --c-header-prefix <P>\n"
+       << "                       Custom include-guard prefix for generated C/C++ header\n"
+       << "  --c-header-namespace <ns>\n"
+       << "                       Optional C++ namespace wrapping exported C++ helpers and symbols\n"
        << "  --kit-path <dir>     Override the embedded Standard Kit ('kit.*') directory\n"
        << "  --no-kit             Disable the embedded Standard Kit (freestanding mode)\n"
        << "  -L <dir>             Add directory to linker library search path\n"
        << "  -l <lib>             Link against library <lib>\n"
-       << "  --emit=<kind>        Output kind: exe (default), obj, asm, ir, ast, hir, mem, par, hints, tokens\n"
+       << "  --emit=<kind>        Output kind: exe (default), obj, asm, ir, c-header, ast, hir, mem, smt, par, hints, tokens\n"
        << "  -O<level>            Optimization level: 0 (default), 1, 2, 3, s, z\n"
        << "  --debug              Fast incremental debug build (-O0, FastISel, parallel partitioned codegen)\n"
        << "  --no-cache           Disable incremental object cache\n"
@@ -56,17 +64,33 @@ void printUsage(std::ostream &os) {
        << "  --Werror             Treat all compiler warnings as errors (alias: --warnings-as-errors)\n"
        << "  -g                   Emit DWARF/CodeView debug information\n"
        << "  --unchecked          Disable runtime bounds, division, and overflow trap checks\n"
-       << "  --allow-unsafe-lowlevel\n"
-       << "                       Enable opt-in low-level extensions (computed dispatch, SIMD vectors,\n"
+       << "  --verify-memory=<m>  Memory verifier engine: szsm (default) or z3 (formal SMT proof; supports --unsafe)\n"
+       << "  --z3-verify          Shorthand for --verify-memory=z3\n"
+       << "  --z3-path=<path>     Explicit path to Z3 executable (default: auto-detect via STAG_Z3_PATH / PATH)\n"
+       << "  --z3-timeout=<ms>    Per-obligation Z3 timeout in milliseconds (default: 2000; 15000 in --z3-deep)\n"
+       << "  --z3-strict-overflow With --verify-memory=z3, prove all signed arithmetic overflow-free\n"
+       << "  --z3-prove-termination\n"
+       << "                       With --verify-memory=z3, require formal loop termination proofs\n"
+       << "  --z3-deep            With --verify-memory=z3, enable deep verification (higher solver budget,\n"
+       << "                       2-step k-induction, deeper case-splitting, multi-tactic portfolio)\n"
+       << "  --z3-fallback-szsm   With --verify-memory=z3, fall back per-function to SZSM static analysis\n"
+       << "                       ONLY for functions containing unverifiable low-level constructs\n"
+       << "                       (asm, jump_addr, bit_cast-to-ptr, simd_gather/scatter) outside @trusted\n"
+       << "  --unsafe             Enable opt-in low-level extensions (computed dispatch, SIMD vectors,\n"
        << "                       unaligned/volatile/atomic/hardware intrinsics, @noalias, @musttail,\n"
        << "                       multi-output/inout asm); caller assumes full safety responsibility\n"
+       << "  --allow-legacy-blocks\n"
+       << "                       Permit legacy indentation and 'end' block syntax with warning W1001;\n"
+       << "                       official Stag syntax is brace-delimited '{ ... }' and new compiler\n"
+       << "                       features only support braces\n"
        << "  --target=<triple>    Target triple (default: host target)\n"
        << "  --verify-only        Run frontend and LLVM IR verification without writing output\n"
-       << "  --test               Build and run 'test \"...\":' blocks with crash isolation\n"
+       << "  --test               Build and run 'test \"...\" { ... }' blocks with crash isolation\n"
        << "  --filter <substr>    With --test, run only tests whose name contains <substr>\n"
        << "  --list               With --test, list discovered test names without running them\n"
        << "  --fail-fast          With --test, stop immediately after the first failing test\n"
-       << "  --fmt-experimental   [beta] Format Stag source code into canonical style\n"
+       << "  --fmt-experimental   [beta] Format Stag source code into canonical '{ ... }' brace style\n"
+       << "                       (also converts legacy indentation/'end' files to '{ ... }')\n"
        << "  --fmt                [beta] Requires '--fmt-experimental' to enable formatter\n"
        << "  --format-config <p>  Apply style/policy rules from a format.json file (compile & --fmt-experimental)\n"
        << "  -i, --in-place       With --fmt-experimental, overwrite input file(s) in place\n"
@@ -85,9 +109,14 @@ bool parseEmitKind(std::string_view value, stag::EmitKind &out) noexcept {
     if (value == "ast") { out = stag::EmitKind::Ast; return true; }
     if (value == "hir") { out = stag::EmitKind::Hir; return true; }
     if (value == "mem") { out = stag::EmitKind::Mem; return true; }
+    if (value == "smt") { out = stag::EmitKind::Smt; return true; }
     if (value == "par") { out = stag::EmitKind::Par; return true; }
     if (value == "hints") { out = stag::EmitKind::Hints; return true; }
     if (value == "tokens") { out = stag::EmitKind::Tokens; return true; }
+    if (value == "c-header" || value == "cheader" || value == "h") {
+        out = stag::EmitKind::CHeader;
+        return true;
+    }
     return false;
 }
 
@@ -324,8 +353,28 @@ int main(int argc, char **argv) {
             options.runtimeChecks = false;
             continue;
         }
-        if (arg == "--allow-unsafe-lowlevel") {
+        if (arg == "--unsafe") {
             options.allowUnsafeLowLevel = true;
+            continue;
+        }
+        if (arg == "--allow-legacy-blocks") {
+            options.allowLegacyBlocks = true;
+            continue;
+        }
+        if (arg == "--z3-strict-overflow") {
+            options.z3StrictOverflow = true;
+            continue;
+        }
+        if (arg == "--z3-prove-termination") {
+            options.z3ProveTermination = true;
+            continue;
+        }
+        if (arg == "--z3-deep" || arg == "--z3-effort=deep") {
+            options.z3Deep = true;
+            continue;
+        }
+        if (arg == "--z3-effort=standard") {
+            options.z3Deep = false;
             continue;
         }
         if (arg == "--no-kit") {
@@ -440,6 +489,78 @@ int main(int argc, char **argv) {
             options.importPaths.emplace_back(arg.substr(2));
             continue;
         }
+        if (arg == "--c-include") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing directory after '--c-include'\n";
+                return 2;
+            }
+            options.cIncludeDirs.emplace_back(argv[++i]);
+            continue;
+        }
+        if (arg.starts_with("--c-include=")) {
+            options.cIncludeDirs.emplace_back(arg.substr(12));
+            continue;
+        }
+        if (arg == "--emit-c-header") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing output path after '--emit-c-header'\n";
+                return 2;
+            }
+            options.emitCHeaderPath = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--emit-c-header=")) {
+            options.emitCHeaderPath = arg.substr(16);
+            continue;
+        }
+        if (arg == "--c-header-prefix") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing prefix after '--c-header-prefix'\n";
+                return 2;
+            }
+            options.cHeaderPrefix = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--c-header-prefix=")) {
+            options.cHeaderPrefix = arg.substr(18);
+            continue;
+        }
+        if (arg == "--c-header-namespace") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing namespace after '--c-header-namespace'\n";
+                return 2;
+            }
+            options.cHeaderNamespace = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--c-header-namespace=")) {
+            options.cHeaderNamespace = arg.substr(21);
+            continue;
+        }
+        if (arg == "-D") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing macro definition after '-D'\n";
+                return 2;
+            }
+            options.cDefines.emplace_back(argv[++i]);
+            continue;
+        }
+        if (arg.starts_with("-D") && arg.size() > 2) {
+            options.cDefines.emplace_back(arg.substr(2));
+            continue;
+        }
+        if (arg == "--c-flag") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing flag after '--c-flag'\n";
+                return 2;
+            }
+            options.extraCFlags.emplace_back(argv[++i]);
+            continue;
+        }
+        if (arg.starts_with("--c-flag=")) {
+            options.extraCFlags.emplace_back(arg.substr(9));
+            continue;
+        }
         if (arg == "-L") {
             if (i + 1 >= argc) {
                 std::cerr << "error: missing argument after '-L'\n";
@@ -516,6 +637,100 @@ int main(int argc, char **argv) {
         }
         if (arg == "--Werror" || arg == "-Werror" || arg == "--warnings-as-errors") {
             options.warningsAsErrors = true;
+            continue;
+        }
+        if (arg == "--z3-verify") {
+            options.verifyMemoryZ3 = true;
+            continue;
+        }
+        if (arg.starts_with("--verify-memory=")) {
+            const std::string_view mode = arg.substr(16);
+            if (mode == "z3") {
+                options.verifyMemoryZ3 = true;
+            } else if (mode == "szsm") {
+                options.verifyMemoryZ3 = false;
+            } else {
+                std::cerr << "error: unknown memory verifier mode '" << mode
+                          << "' (expected 'szsm' or 'z3')\n";
+                return 2;
+            }
+            continue;
+        }
+        if (arg == "--verify-memory") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing argument after '--verify-memory'\n";
+                return 2;
+            }
+            const std::string_view mode(argv[++i]);
+            if (mode == "z3") {
+                options.verifyMemoryZ3 = true;
+            } else if (mode == "szsm") {
+                options.verifyMemoryZ3 = false;
+            } else {
+                std::cerr << "error: unknown memory verifier mode '" << mode
+                          << "' (expected 'szsm' or 'z3')\n";
+                return 2;
+            }
+            continue;
+        }
+        if (arg.starts_with("--z3-path=")) {
+            options.z3Path = std::string(arg.substr(10));
+            continue;
+        }
+        if (arg == "--z3-path") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing argument after '--z3-path'\n";
+                return 2;
+            }
+            options.z3Path = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--z3-timeout=")) {
+            const std::string_view val = arg.substr(13);
+            uint64_t acc = 0;
+            bool ok = !val.empty();
+            for (char c : val) {
+                if (c < '0' || c > '9') {
+                    ok = false;
+                    break;
+                }
+                acc = acc * 10 + static_cast<uint64_t>(c - '0');
+                if (acc > 60000ULL) break;
+            }
+            if (!ok || acc < 50ULL || acc > 60000ULL) {
+                std::cerr << "error: '--z3-timeout' must be an integer between 50 and 60000 ms\n";
+                return 2;
+            }
+            options.z3TimeoutMs = static_cast<uint32_t>(acc);
+            options.z3TimeoutExplicit = true;
+            continue;
+        }
+        if (arg == "--z3-timeout") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing argument after '--z3-timeout'\n";
+                return 2;
+            }
+            const std::string_view val(argv[++i]);
+            uint64_t acc = 0;
+            bool ok = !val.empty();
+            for (char c : val) {
+                if (c < '0' || c > '9') {
+                    ok = false;
+                    break;
+                }
+                acc = acc * 10 + static_cast<uint64_t>(c - '0');
+                if (acc > 60000ULL) break;
+            }
+            if (!ok || acc < 50ULL || acc > 60000ULL) {
+                std::cerr << "error: '--z3-timeout' must be an integer between 50 and 60000 ms\n";
+                return 2;
+            }
+            options.z3TimeoutMs = static_cast<uint32_t>(acc);
+            options.z3TimeoutExplicit = true;
+            continue;
+        }
+        if (arg == "--z3-fallback-szsm") {
+            options.z3FallbackSzsm = true;
             continue;
         }
         if (arg.starts_with("-") && arg.size() > 1) {

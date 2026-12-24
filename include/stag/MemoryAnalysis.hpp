@@ -17,11 +17,23 @@
 
 #include "stag/Diagnostics.hpp"
 #include "stag/Hir.hpp"
+#include "stag/SourceManager.hpp"
+#include "stag/Z3MemoryVerifier.hpp"
 
 #include <ostream>
 #include <string>
 
 namespace stag {
+
+enum class MemoryVerifyMode : uint8_t {
+    Standard = 0, // Built-in SZSM static memory and separation analyzer
+    Z3,           // Formal SMT-backed Z3 memory verifier (--verify-memory=z3)
+};
+
+struct MemoryAnalysisOptions {
+    MemoryVerifyMode mode = MemoryVerifyMode::Standard;
+    Z3VerifyOptions z3;
+};
 
 // Stag Sealed Zone & Separation Memory Model (SZSM) + Automatic Parallelizer (v0.1.0).
 //
@@ -37,7 +49,9 @@ class MemoryAnalyzer {
 public:
     explicit MemoryAnalyzer(DiagnosticEngine &diags) noexcept : diags_(diags) {}
 
-    void analyze(hir::Program &program, hir::ParMode parMode = hir::ParMode::Off);
+    void analyze(hir::Program &program, hir::ParMode parMode = hir::ParMode::Off,
+                 const MemoryAnalysisOptions &options = {},
+                 const SourceManager *sources = nullptr);
 
 private:
     DiagnosticEngine &diags_;

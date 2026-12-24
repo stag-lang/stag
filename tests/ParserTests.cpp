@@ -25,6 +25,7 @@
 #include "stag/Parser.hpp"
 #include "stag/Sema.hpp"
 #include "stag/SourceManager.hpp"
+#include "stag/Z3MemoryVerifier.hpp"
 
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Verifier.h>
@@ -38,12 +39,13 @@ using namespace stag;
 
 namespace {
 
-ast::Program parseString(const std::string &src, DiagnosticEngine &diags) {
+ast::Program parseString(const std::string &src, DiagnosticEngine &diags,
+                         bool allowLegacyBlocks = true) {
     SourceManager sm;
     const FileId fid = sm.addBuffer("<test>", src);
     Lexer lexer(fid, sm.getFile(fid)->content, diags);
     auto toks = lexer.tokenize();
-    Parser parser(toks, diags);
+    Parser parser(toks, diags, 0, allowLegacyBlocks);
     return parser.parseProgram();
 }
 
@@ -331,7 +333,7 @@ test "fmt test":
               std::string::npos);
     STAG_CHECK(r1.formatted.find("    var acc = (*p).x + *raw") != std::string::npos);
     STAG_CHECK(r1.formatted.find("    v := *(a as *i64)") != std::string::npos);
-    STAG_CHECK(r1.formatted.find("test \"fmt test\":") != std::string::npos);
+    STAG_CHECK(r1.formatted.find("test \"fmt test\" {") != std::string::npos);
 
     // 1. Strict idempotency: fmt(fmt(x)) == fmt(x)
     DiagnosticEngine d2;
@@ -378,8 +380,8 @@ func compute() -> i64:
     const FormatResult r1 = formatSource(src, "zone_test.stag", dFmt1);
     STAG_REQUIRE(r1.success);
     STAG_CHECK(!dFmt1.hasErrors());
-    STAG_CHECK(r1.formatted.find("zone scratch:") != std::string::npos);
-    STAG_CHECK(r1.formatted.find("zone inner:") != std::string::npos);
+    STAG_CHECK(r1.formatted.find("zone scratch {") != std::string::npos);
+    STAG_CHECK(r1.formatted.find("zone inner {") != std::string::npos);
 
     const FormatResult r2 = formatSource(r1.formatted, "zone_test.stag", dFmt2);
     STAG_REQUIRE(r2.success);
@@ -447,7 +449,8 @@ func main() -> i32:
     STAG_CHECK_EQ(prog.choices.size(), 1U);
     STAG_CHECK_EQ(prog.functions.size(), 3U);
 
-    // 2. Auto-conforming formatter across all 3 block styles and semicolon policies
+    // 2. Formatter always emits official brace-delimited `{ ... }` blocks (even if legacy
+    //    block styles are requested in FormatOptions) and migrates legacy indent/end inputs to braces.
     for (BlockStylePolicy bs :
          {BlockStylePolicy::Indent, BlockStylePolicy::Braces, BlockStylePolicy::End}) {
         FormatOptions fopt;
@@ -462,14 +465,13 @@ func main() -> i32:
         STAG_REQUIRE(r2.success);
         STAG_CHECK(!df2.hasErrors());
         STAG_CHECK_EQ(r1.formatted, r2.formatted);
-        if (bs == BlockStylePolicy::Braces) {
-            STAG_CHECK(r1.formatted.find("func plot(") != std::string::npos);
-            STAG_CHECK(r1.formatted.find("} else {") != std::string::npos);
-        } else if (bs == BlockStylePolicy::End) {
-            STAG_CHECK(r1.formatted.find("\nend\n") != std::string::npos);
-        } else {
-            STAG_CHECK(r1.formatted.find("\nend\n") == std::string::npos);
-        }
+        STAG_CHECK(r1.formatted.find("func plot(") != std::string::npos);
+        STAG_CHECK(r1.formatted.find("} else {") != std::string::npos);
+        STAG_CHECK(r1.formatted.find("\nend\n") == std::string::npos);
+        // Output must parse cleanly in strict brace-only mode (allowLegacyBlocks=false).
+        DiagnosticEngine strictD;
+        (void)parseString(r1.formatted, strictD, /*allowLegacyBlocks=*/false);
+        STAG_CHECK(!strictD.hasErrors());
     }
 
     // 3. Deep recursion stability: 400 nested parens, unary `!`, blocks, and pointer types
@@ -731,6 +733,24 @@ STAG_TEST(FuzzerAutoExportedRegressions) {
         memOff.analyze(hirProg, hir::ParMode::Off);
         if (diags.hasErrors()) continue;
 
+        const std::string fname = fp.filename().string();
+        if (fname.rfind("fuzz_fatal_crash_", 0) == 0 && findZ3Executable().has_value()) {
+            DiagnosticEngine z3Diags;
+            MemoryAnalysisOptions z3Opts;
+            z3Opts.mode = MemoryVerifyMode::Z3;
+            z3Opts.z3.vcTimeoutMs = 150U;
+            z3Opts.z3.vcRlimit = 60000U;
+            z3Opts.z3.totalBudgetMs = 400U;
+            MemoryAnalyzer z3Mem(z3Diags);
+            z3Mem.analyze(hirProg, hir::ParMode::Off, z3Opts, &sm);
+            for (const auto &d : z3Diags.diagnostics()) {
+                STAG_CHECK(d.code != "E4011" && d.code != "E9001" && d.code != "E9002");
+            }
+            DiagnosticEngine restoreDiags;
+            MemoryAnalyzer restoreMem(restoreDiags);
+            restoreMem.analyze(hirProg, hir::ParMode::Off);
+        }
+
         DiagnosticEngine parDiags;
         MemoryAnalyzer memForce(parDiags);
         memForce.analyze(hirProg, hir::ParMode::Force);
@@ -740,20 +760,30 @@ STAG_TEST(FuzzerAutoExportedRegressions) {
         hints.analyze(hirProg);
         STAG_CHECK(!diags.hasErrors());
 
-        llvm::LLVMContext llvmCtx;
-        DiagnosticEngine cgDiags;
-        CodeGen cg(llvmCtx, cgDiags);
-        CodeGenOptions cgOpts;
-        cgOpts.parMode = hir::ParMode::Force;
-        auto mod = cg.emitModule(hirProg, "reg_mod", "", cgOpts, &sm);
-        STAG_REQUIRE(mod != nullptr);
-        STAG_CHECK(!cgDiags.hasErrors());
-        std::string verifyErr;
-        llvm::raw_string_ostream vos(verifyErr);
-        STAG_CHECK(!llvm::verifyModule(*mod, &vos));
-        DiagnosticEngine optDiags;
-        STAG_CHECK(optimizeModule(*mod, OptLevel::O2, optDiags));
-        STAG_CHECK(!optDiags.hasErrors());
+        const auto verifyOptLevel = [&](OptLevel lvl) {
+            llvm::LLVMContext llvmCtx;
+            DiagnosticEngine cgDiags;
+            CodeGen cg(llvmCtx, cgDiags);
+            CodeGenOptions cgOpts;
+            cgOpts.parMode = hir::ParMode::Force;
+            auto mod = cg.emitModule(hirProg, "reg_mod", "", cgOpts, &sm);
+            STAG_REQUIRE(mod != nullptr);
+            STAG_CHECK(!cgDiags.hasErrors());
+            std::string verifyErr;
+            llvm::raw_string_ostream vos(verifyErr);
+            STAG_CHECK(!llvm::verifyModule(*mod, &vos));
+            DiagnosticEngine optDiags;
+            STAG_CHECK(optimizeModule(*mod, lvl, optDiags));
+            STAG_CHECK(!optDiags.hasErrors());
+            std::string postErr;
+            llvm::raw_string_ostream pvos(postErr);
+            STAG_CHECK(!llvm::verifyModule(*mod, &pvos));
+        };
+        verifyOptLevel(OptLevel::O2);
+        if (src.find("@critical") != std::string::npos) {
+            verifyOptLevel(OptLevel::Os);
+            verifyOptLevel(OptLevel::Oz);
+        }
     }
 }
 
@@ -810,6 +840,321 @@ func use_stag(p: *stag, s: []stag) -> i64:
                 const auto r2 = formatSource(r1.formatted, "<hunted51.stag>", d2, opts);
                 STAG_CHECK(r2.success);
                 STAG_CHECK(!d2.hasErrors());
+                STAG_CHECK_EQ(r2.formatted, r1.formatted);
+            }
+        }
+    }
+}
+
+STAG_TEST(parser_non_brace_block_deprecation_warning_w1001) {
+    // 1. Official brace-delimited syntax (including inline `case Pat: expr` arms) passes strict
+    //    default mode (allowLegacyBlocks=false) with zero errors and zero W1001.
+    {
+        const std::string braceSrc = R"STAG(
+record Pair {
+    a: i64
+    b: i64
+}
+choice Tag {
+    Zero
+    One(i64)
+}
+trait Metric {
+    func score(in self) -> i64
+}
+attach Pair : Metric {
+    func score(in self) -> i64 {
+        return self.a + self.b
+    }
+}
+func run(t: Tag, x: i64) -> i64 {
+    var acc: i64 = 0
+    if x > 0 {
+        acc += x
+    } else {
+        acc += 1
+    }
+    for i in 0..4 {
+        acc += i
+    }
+    acc += match t {
+        case Tag.Zero: 0
+        case Tag.One(v): v
+    }
+    return acc
+}
+test "brace_clean" {
+    p := Pair { a: 1, b: 2 }
+    _ := p.score() + run(Tag.One(3), 4)
+}
+)STAG";
+        DiagnosticEngine d;
+        (void)parseString(braceSrc, d, /*allowLegacyBlocks=*/false);
+        STAG_CHECK(!d.hasErrors());
+        size_t w1001Count = 0;
+        for (const auto &diag : d.diagnostics()) {
+            if (diag.code == "W1001") ++w1001Count;
+        }
+        STAG_CHECK_EQ(w1001Count, 0u);
+    }
+
+    // 2. Indentation-based blocks are REJECTED with E1090 by default, and emit W1001 under --allow-legacy-blocks.
+    {
+        const std::string indentSrc = R"STAG(
+record P:
+    x: i64
+func f(a: i64) -> i64:
+    if a > 0:
+        return a
+    return 0
+)STAG";
+        DiagnosticEngine dStrict;
+        (void)parseString(indentSrc, dStrict, /*allowLegacyBlocks=*/false);
+        STAG_CHECK(dStrict.hasErrors());
+        size_t e1090Count = 0;
+        for (const auto &diag : dStrict.diagnostics()) {
+            if (diag.code == "E1090" && diag.severity == Severity::Error) ++e1090Count;
+        }
+        STAG_CHECK_EQ(e1090Count, 1u);
+
+        DiagnosticEngine dLegacy;
+        (void)parseString(indentSrc, dLegacy, /*allowLegacyBlocks=*/true);
+        STAG_CHECK(!dLegacy.hasErrors());
+        size_t w1001Count = 0;
+        for (const auto &diag : dLegacy.diagnostics()) {
+            if (diag.code == "W1001") {
+                ++w1001Count;
+                STAG_CHECK(diag.severity == Severity::Warning);
+            }
+        }
+        STAG_CHECK_EQ(w1001Count, 1u);
+    }
+
+    // 3. `end`-terminated blocks are REJECTED with E1090 by default, and emit W1001 under --allow-legacy-blocks.
+    {
+        const std::string endSrc = R"STAG(
+func g(a: i64) -> i64:
+    return a + 1
+end
+)STAG";
+        DiagnosticEngine dStrict;
+        (void)parseString(endSrc, dStrict, /*allowLegacyBlocks=*/false);
+        STAG_CHECK(dStrict.hasErrors());
+        size_t e1090Count = 0;
+        for (const auto &diag : dStrict.diagnostics()) {
+            if (diag.code == "E1090" && diag.severity == Severity::Error) ++e1090Count;
+        }
+        STAG_CHECK_EQ(e1090Count, 1u);
+
+        DiagnosticEngine dLegacy;
+        (void)parseString(endSrc, dLegacy, /*allowLegacyBlocks=*/true);
+        STAG_CHECK(!dLegacy.hasErrors());
+        size_t w1001Count = 0;
+        for (const auto &diag : dLegacy.diagnostics()) {
+            if (diag.code == "W1001") {
+                ++w1001Count;
+                STAG_CHECK(diag.severity == Severity::Warning);
+            }
+        }
+        STAG_CHECK_EQ(w1001Count, 1u);
+    }
+}
+
+STAG_TEST(hunted_273_root_cause_regressions) {
+    // 1. UBSan regression: malformed `@hint(var ...)` inside function body must not dereference empty exprHints.
+    {
+        const std::string badHintExprs[] = {
+            "func f() -> i64 {\n    @hint(var x)\n    return 0\n}\n",
+            "func f() -> i64 {\n    @hint()\n    return 0\n}\n",
+            "func f() -> i64 {\n    @hint(123)\n    return 0\n}\n",
+        };
+        for (const std::string &src : badHintExprs) {
+            DiagnosticEngine d;
+            (void)parseString(src, d);
+            STAG_CHECK(d.hasErrors());
+            for (const auto &diag : d.diagnostics()) {
+                STAG_CHECK(!(diag.code.size() >= 2 && diag.code[0] == 'E' && diag.code[1] == '9'));
+            }
+        }
+    }
+
+    // 2. Optimizer Os/Oz + CodeGen `@inline` + escaping `@critical` block attribute compatibility regression.
+    {
+        const std::string critSrc = R"STAG(
+@critical
+func crit_scan(a: []i64) -> i64 {
+    var acc: i64 = 0
+    for i in 0..a.len {
+        acc += a[i]
+    }
+    return acc
+}
+
+@inline
+func inline_with_escaping_crit(x: i64) -> i64 {
+    @critical {
+        if x > 0 {
+            return x + 1
+        }
+    }
+    return 0
+}
+
+func main() -> i32 {
+    arr: [4]i64 := [1, 2, 3, 4]
+    var r: i64 = crit_scan(arr[..]) + inline_with_escaping_crit(5)
+    @critical {
+        r = r + 2
+    }
+    return r as i32
+}
+)STAG";
+        const OptLevel levels[6] = {
+            OptLevel::O0, OptLevel::O1, OptLevel::O2,
+            OptLevel::O3, OptLevel::Os, OptLevel::Oz,
+        };
+        for (OptLevel lvl : levels) {
+            SourceManager sm;
+            DiagnosticEngine diags;
+            ModuleLoader loader(sm, diags, {}, {}, "", false);
+            ModuleGraph g = loader.loadFromRootBuffer("<crit_opt_reg.stag>", critSrc);
+            STAG_REQUIRE(!diags.hasErrors());
+            SemanticAnalyzer sema(diags);
+            hir::Program hirProg = sema.analyze(g);
+            STAG_REQUIRE(!diags.hasErrors());
+            MemoryAnalyzer mem(diags);
+            mem.analyze(hirProg, hir::ParMode::Off);
+            STAG_REQUIRE(!diags.hasErrors());
+            HintAnalyzer ha(diags);
+            ha.analyze(hirProg);
+            STAG_REQUIRE(!diags.hasErrors());
+
+            llvm::LLVMContext ctx;
+            DiagnosticEngine cgDiags;
+            CodeGen cg(ctx, cgDiags);
+            auto mod = cg.emitModule(hirProg, "crit_opt_reg", "", CodeGenOptions{}, &sm);
+            STAG_REQUIRE(mod != nullptr);
+            STAG_CHECK(!cgDiags.hasErrors());
+            std::string preErr;
+            llvm::raw_string_ostream preOs(preErr);
+            STAG_CHECK(!llvm::verifyModule(*mod, &preOs));
+
+            DiagnosticEngine optDiags;
+            STAG_CHECK(optimizeModule(*mod, lvl, optDiags));
+            STAG_CHECK(!optDiags.hasErrors());
+            std::string postErr;
+            llvm::raw_string_ostream postOs(postErr);
+            STAG_CHECK(!llvm::verifyModule(*mod, &postOs));
+        }
+    }
+
+    // 3. Z3 checkTermArithOverflow arena reallocation UAF regression.
+    if (findZ3Executable().has_value()) {
+        const std::string z3DeepIdx = R"STAG(
+func deep_idx(a: []i64, i: i64, j: i64, k: i64) -> i64 {
+    if a.len < 64 {
+        return 0
+    }
+    if i < 0 || i > 4 || j < 0 || j > 4 || k < 0 || k > 4 {
+        return 0
+    }
+    t0 := i + j
+    t1 := t0 + k
+    t2 := t1 + i + j
+    t3 := t2 + k - i
+    t4 := t3 + j + 1
+    t5 := t4 - 1 + i
+    if t5 >= 0 && t5 < a.len {
+        return a[t5] + a[(t0 + t1) % 8] + a[(i * 2 + j * 2 + k) % 16]
+    }
+    return 0
+}
+func main() -> i32 {
+    arr: [64]i64 := [1; 64]
+    return deep_idx(arr[..], 1, 2, 3) as i32
+}
+)STAG";
+        SourceManager sm;
+        DiagnosticEngine diags;
+        ModuleLoader loader(sm, diags, {}, {}, "", false);
+        ModuleGraph g = loader.loadFromRootBuffer("<z3_reassoc_reg.stag>", z3DeepIdx);
+        STAG_REQUIRE(!diags.hasErrors());
+        SemanticAnalyzer sema(diags);
+        hir::Program hirProg = sema.analyze(g);
+        STAG_REQUIRE(!diags.hasErrors());
+        MemoryAnalysisOptions mOpts;
+        mOpts.mode = MemoryVerifyMode::Z3;
+        mOpts.z3.vcTimeoutMs = 500U;
+        mOpts.z3.vcRlimit = 150000U;
+        mOpts.z3.totalBudgetMs = 2000U;
+        MemoryAnalyzer mem(diags);
+        mem.analyze(hirProg, hir::ParMode::Off, mOpts, &sm);
+        STAG_CHECK(!diags.hasErrors());
+    }
+
+    // 4. Brace-block disambiguation regressions:
+    //    (a) `while Tag.A != Tag.B { x: bool := ... } \n (expr)`
+    //    (b) `case return Tag.B {}` / `if return (if true then Tag.A else Tag.B) { ... }`
+    {
+        const std::string braceDisambig = R"STAG(
+choice TagChoice {
+    A
+    B
+}
+func helper_0() -> f32 {
+    @lw0: while TagChoice.A != TagChoice.B {
+        v_1: bool := true
+        break @lw0
+    }
+    (8472u32 - 1288u32) as f32
+}
+func helper_1() -> TagChoice {
+    if return (if true then TagChoice.B else TagChoice.A) {
+        match {
+            case return TagChoice.B {}
+        }
+    }
+    TagChoice.A
+}
+)STAG";
+        DiagnosticEngine d;
+        (void)parseString(braceDisambig, d);
+        STAG_CHECK(!d.hasErrors());
+        DiagnosticEngine fd;
+        const auto fr = formatSource(braceDisambig, "<brace_disambig.stag>", fd);
+        STAG_CHECK(fr.success);
+        STAG_CHECK(!fd.hasErrors());
+    }
+
+    // 5. Inline DispatchExpr formatter idempotence regression (hunted by MOpt+RedQueen):
+    //    `dispatch` arms formatted inline must not wrap body in nested `do { do { ... } }`.
+    {
+        const std::string inlineDisp = R"STAG(
+func vm(start: i64) -> i64 {
+    var acc: i64 = 0 /= (return dispatch start in [@a, @b, @done] { @a { acc += 3; jump 1 } @b { tgt := dispatch_addr(@done); acc += 7; jump_addr(tgt) } @done { break acc } })
+    return acc
+}
+)STAG";
+        const BlockStylePolicy styles[3] = {
+            BlockStylePolicy::Indent,
+            BlockStylePolicy::Braces,
+            BlockStylePolicy::End,
+        };
+        const SemicolonPolicy semis[3] = {
+            SemicolonPolicy::Optional,
+            SemicolonPolicy::Required,
+            SemicolonPolicy::Forbidden,
+        };
+        for (BlockStylePolicy bs : styles) {
+            for (SemicolonPolicy sp : semis) {
+                FormatOptions opts;
+                opts.blockStyle = bs;
+                opts.semicolons = sp;
+                DiagnosticEngine d1, d2;
+                const auto r1 = formatSource(inlineDisp, "<disp_idem.stag>", d1, opts);
+                STAG_REQUIRE(r1.success && !d1.hasErrors());
+                const auto r2 = formatSource(r1.formatted, "<disp_idem.stag>", d2, opts);
+                STAG_REQUIRE(r2.success && !d2.hasErrors());
                 STAG_CHECK_EQ(r2.formatted, r1.formatted);
             }
         }

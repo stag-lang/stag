@@ -39,6 +39,7 @@ const std::vector<std::string> &allKnownHintNames() {
         "inline", "noinline", "hot", "cold", "pure",
         "likely", "unlikely",
         "vectorize", "novectorize", "unroll", "nounroll", "parallel", "noparallel",
+        "trusted", "critical", "requires", "ensures", "invariant", "decreases",
     };
     return kHints;
 }
@@ -99,15 +100,47 @@ hir::FnHints lowerFnHints(const std::vector<ast::HintAttr> &attrs, DiagnosticEng
             out.pureHint = true;
             out.pureSource = hir::HintSource::Manual;
             out.pureSpan = h.span;
+        } else if (h.name == "trusted") {
+            if (h.intArg.has_value()) {
+                diags.error("E6003", "attribute '@trusted' does not take an integer argument", h.span);
+                continue;
+            }
+            out.trustedHint = true;
+            out.trustedSpan = h.span;
+        } else if (h.name == "critical") {
+            if (h.intArg.has_value()) {
+                diags.error("E6003", "attribute '@critical' does not take an integer argument", h.span);
+                continue;
+            }
+            out.criticalHint = true;
+            out.criticalSpan = h.span;
+        } else if (h.name == "requires" || h.name == "ensures") {
+            // Lowered in checkFnContracts once parameter locals and function symbols are in scope.
         } else if (h.name == "likely" || h.name == "unlikely" || h.name == "vectorize" ||
                    h.name == "novectorize" || h.name == "unroll" || h.name == "nounroll" ||
-                   h.name == "parallel" || h.name == "noparallel") {
+                   h.name == "parallel" || h.name == "noparallel" || h.name == "invariant" ||
+                   h.name == "decreases") {
             diags.error("E6002",
-                        "optimization hint '@" + h.name + "' is not valid on a function",
+                        "attribute '@" + h.name + "' is not valid on a function",
                         h.span);
         } else {
             reportUnknownHint(diags, h);
         }
+    }
+    if (out.criticalHint) {
+        if (out.inlineSource == hir::HintSource::Manual ||
+            out.tempSource == hir::HintSource::Manual ||
+            out.pureSource == hir::HintSource::Manual) {
+            diags.warning("W6008",
+                          "'@critical' disables optimization hints on this function",
+                          out.criticalSpan);
+        }
+        out.inlineHint = hir::InlineHintKind::NoInline;
+        out.inlineSource = hir::HintSource::Manual;
+        out.tempHint = hir::TempHintKind::None;
+        out.tempSource = hir::HintSource::None;
+        out.pureHint = false;
+        out.pureSource = hir::HintSource::None;
     }
     return out;
 }
@@ -210,10 +243,13 @@ hir::LoopHints lowerLoopHints(const std::vector<ast::HintAttr> &attrs, Diagnosti
             out.parHint = k;
             out.parSource = hir::HintSource::Manual;
             out.parSpan = h.span;
+        } else if (h.name == "invariant" || h.name == "decreases") {
+            // Lowered in checkLoopContracts with active local scope.
         } else if (h.name == "inline" || h.name == "noinline" || h.name == "hot" ||
                    h.name == "cold" || h.name == "pure" || h.name == "likely" ||
-                   h.name == "unlikely") {
-            diags.error("E6002", "optimization hint '@" + h.name + "' is not valid on a loop",
+                   h.name == "unlikely" || h.name == "requires" || h.name == "ensures" ||
+                   h.name == "trusted" || h.name == "critical") {
+            diags.error("E6002", "attribute '@" + h.name + "' is not valid on a loop",
                         h.span);
         } else {
             reportUnknownHint(diags, h);
@@ -383,9 +419,9 @@ bool SemanticAnalyzer::requireLowLevel(Span span, const char *featureName) {
     if (allowUnsafeLowLevel_) return true;
     diags_.error("E7001",
                  std::string("low-level feature '") + featureName +
-                     "' requires explicit opt-in flag '--allow-unsafe-lowlevel'",
+                     "' requires explicit opt-in flag '--unsafe'",
                  span, {},
-                 {"pass '--allow-unsafe-lowlevel' to acknowledge responsibility for low-level "
+                 {"pass '--unsafe' to acknowledge responsibility for low-level "
                   "memory and execution invariants"});
     return false;
 }
@@ -396,12 +432,14 @@ SemanticAnalyzer::SavedSemaState SemanticAnalyzer::saveSemaState() {
     s.currentFnId = currentFnId_;
     s.syntheticFn = syntheticFn_;
     s.localUsage = std::move(localUsage_);
+    s.localInCritical = std::move(localInCritical_);
     s.localMovedAt = std::move(localMovedAt_);
     s.scopes = std::move(scopes_);
     s.loopStack = std::move(loopStack_);
     s.dispatchStack = std::move(dispatchStack_);
     s.deferDepth = deferDepth_;
     s.activeCleanupDepth = activeCleanupDepth_;
+    s.inCriticalDepth = inCriticalDepth_;
     s.currentTaskInstDepth = currentTaskInstDepth_;
     s.typeParamBindings = std::move(typeParamBindings_);
     s.inPlaceContext = inPlaceContext_;
@@ -409,12 +447,14 @@ SemanticAnalyzer::SavedSemaState SemanticAnalyzer::saveSemaState() {
     currentFnId_ = hir::kInvalidFnId;
     syntheticFn_ = nullptr;
     localUsage_.clear();
+    localInCritical_.clear();
     localMovedAt_.clear();
     scopes_.clear();
     loopStack_.clear();
     dispatchStack_.clear();
     deferDepth_ = 0;
     activeCleanupDepth_ = 0;
+    inCriticalDepth_ = 0;
     typeParamBindings_.clear();
     inPlaceContext_ = false;
     activeClosureCaptures_.clear();
@@ -426,12 +466,14 @@ void SemanticAnalyzer::restoreSemaState(SavedSemaState &&saved) {
     currentFnId_ = saved.currentFnId;
     syntheticFn_ = saved.syntheticFn;
     localUsage_ = std::move(saved.localUsage);
+    localInCritical_ = std::move(saved.localInCritical);
     localMovedAt_ = std::move(saved.localMovedAt);
     scopes_ = std::move(saved.scopes);
     loopStack_ = std::move(saved.loopStack);
     dispatchStack_ = std::move(saved.dispatchStack);
     deferDepth_ = saved.deferDepth;
     activeCleanupDepth_ = saved.activeCleanupDepth;
+    inCriticalDepth_ = saved.inCriticalDepth;
     currentTaskInstDepth_ = saved.currentTaskInstDepth;
     typeParamBindings_ = std::move(saved.typeParamBindings);
     inPlaceContext_ = saved.inPlaceContext;
@@ -663,6 +705,8 @@ hir::Program SemanticAnalyzer::analyze(const ast::Program &astProgram,
     activeClosureCaptures_.clear();
     externFnSymbols_.clear();
     externGlobalSymbols_.clear();
+    canonicalCRecords_.clear();
+    cStaticInlineSpecs_.clear();
     instantiationDepth_ = 0;
     currentTaskInstDepth_ = 0;
     totalInstantiations_ = 0;
@@ -703,6 +747,8 @@ hir::Program SemanticAnalyzer::analyze(const ast::Program &astProgram,
     registerAllFunctionAndMethodSignatures(/*onlyConstFns=*/false);
     evaluateAllStatics();
     drainBodyWorklist();
+    collectReferencedCInlineUnits();
+    collectRootExports();
 
     return std::move(program_);
 }
@@ -732,6 +778,8 @@ hir::Program SemanticAnalyzer::analyze(const ModuleGraph &graph, const std::stri
     activeClosureCaptures_.clear();
     externFnSymbols_.clear();
     externGlobalSymbols_.clear();
+    canonicalCRecords_.clear();
+    cStaticInlineSpecs_.clear();
     instantiationDepth_ = 0;
     currentTaskInstDepth_ = 0;
     totalInstantiations_ = 0;
@@ -752,6 +800,7 @@ hir::Program SemanticAnalyzer::analyze(const ModuleGraph &graph, const std::stri
         sc.name = m.name;
         sc.manglePrefix = m.manglePrefix;
         sc.ast = &m.ast;
+        sc.cModule = m.cModule;
         modules_.push_back(std::move(sc));
     }
 
@@ -778,14 +827,496 @@ hir::Program SemanticAnalyzer::analyze(const ModuleGraph &graph, const std::stri
     registerAllFunctionAndMethodSignatures(/*onlyConstFns=*/false);
     evaluateAllStatics();
     drainBodyWorklist();
+    collectReferencedCInlineUnits();
+    collectRootExports();
 
     return std::move(program_);
+}
+
+void SemanticAnalyzer::registerCModuleDeclarations(ModuleId mid, const CImportedModule &cMod) {
+    ModuleScope &mod = modules_[mid];
+    const Span emptySpan{};
+
+    // Pass 1: register or deduplicate all C records across headers so shared types (e.g. `FILE`,
+    // `struct stat`, common header structs) share identical RecordIds across `use c` modules.
+    std::vector<RecordId> cRecToStagRec(cMod.records.size(), kInvalidRecordId);
+    std::vector<bool> needsFieldPopulate(cMod.records.size(), false);
+    for (size_t i = 0; i < cMod.records.size(); ++i) {
+        const CRecordDecl &crec = cMod.records[i];
+        RecordId rid = kInvalidRecordId;
+        if (!crec.canonicalKey.empty()) {
+            if (auto it = canonicalCRecords_.find(crec.canonicalKey);
+                it != canonicalCRecords_.end()) {
+                rid = it->second;
+                RecordDef &existing = program_.types.getRecordMut(rid);
+                // Upgrade previously opaque forward declaration when a complete definition arrives.
+                if (existing.isOpaque && !crec.isOpaque) {
+                    existing.isOpaque = false;
+                    existing.isUnion = crec.isUnion;
+                    existing.isPacked = crec.isPacked;
+                    existing.hasExplicitCLayout = crec.hasExplicitLayout;
+                    existing.cSizeBytes = crec.sizeBytes;
+                    existing.cAlignBytes = std::max<uint64_t>(1ULL, crec.alignBytes);
+                    needsFieldPopulate[i] = true;
+                }
+            }
+        }
+        if (rid == kInvalidRecordId) {
+            const std::string irName = mod.manglePrefix + "$" + crec.name;
+            rid = program_.types.registerRecord(crec.name, emptySpan, irName,
+                                                /*isExtern=*/true, crec.isOpaque, crec.isUnion,
+                                                crec.isPacked);
+            RecordDef &rdef = program_.types.getRecordMut(rid);
+            rdef.hasExplicitCLayout = crec.hasExplicitLayout;
+            rdef.cSizeBytes = crec.sizeBytes;
+            rdef.cAlignBytes = std::max<uint64_t>(1ULL, crec.alignBytes);
+            rdef.bodyResolved = true;
+            needsFieldPopulate[i] = !crec.isOpaque;
+            if (!crec.canonicalKey.empty()) {
+                canonicalCRecords_.emplace(crec.canonicalKey, rid);
+            }
+        }
+        cRecToStagRec[i] = rid;
+        if (!crec.name.empty() && crec.name.rfind("__c_anon_", 0) != 0 &&
+            mod.records.find(crec.name) == mod.records.end()) {
+            mod.records.emplace(crec.name, rid);
+            mod.recordIsPub.emplace(crec.name, true);
+        }
+    }
+
+    auto lowerCType = [&](const CTypeRef &ct, auto &&self) -> TypeId {
+        switch (ct.kind) {
+        case CTypeRef::Kind::Void: return TypeRegistry::kUnit;
+        case CTypeRef::Kind::Bool: return TypeRegistry::kBool;
+        case CTypeRef::Kind::I8: return TypeRegistry::kI8;
+        case CTypeRef::Kind::I16: return TypeRegistry::kI16;
+        case CTypeRef::Kind::I32: return TypeRegistry::kI32;
+        case CTypeRef::Kind::I64: return TypeRegistry::kI64;
+        case CTypeRef::Kind::U8: return TypeRegistry::kU8;
+        case CTypeRef::Kind::U16: return TypeRegistry::kU16;
+        case CTypeRef::Kind::U32: return TypeRegistry::kU32;
+        case CTypeRef::Kind::U64: return TypeRegistry::kU64;
+        case CTypeRef::Kind::F32: return TypeRegistry::kF32;
+        case CTypeRef::Kind::F64: return TypeRegistry::kF64;
+        case CTypeRef::Kind::Pointer: {
+            const TypeId inner =
+                ct.inner ? self(*ct.inner, self) : TypeRegistry::kU8;
+            return program_.types.getPointer(
+                program_.types.isUnit(inner) ? TypeRegistry::kU8 : inner, ct.isMutable);
+        }
+        case CTypeRef::Kind::Array: {
+            const TypeId elem = ct.inner ? self(*ct.inner, self) : TypeRegistry::kU8;
+            return program_.types.getArray(elem, ct.arrayLength);
+        }
+        case CTypeRef::Kind::Vector: {
+            const TypeId elem = ct.inner ? self(*ct.inner, self) : TypeRegistry::kI32;
+            return program_.types.getVector(elem, static_cast<uint32_t>(ct.arrayLength));
+        }
+        case CTypeRef::Kind::Record: {
+            if (ct.recordIndex < cRecToStagRec.size() &&
+                cRecToStagRec[ct.recordIndex] != kInvalidRecordId) {
+                return program_.types.getRecord(cRecToStagRec[ct.recordIndex]).typeId;
+            }
+            return TypeRegistry::kError;
+        }
+        case CTypeRef::Kind::FnPtr: {
+            std::vector<TypeId> pts;
+            pts.reserve(ct.params.size());
+            for (const auto &p : ct.params) {
+                pts.push_back(self(p, self));
+            }
+            const TypeId rt = ct.inner ? self(*ct.inner, self) : TypeRegistry::kUnit;
+            return program_.types.getFnPtr(std::move(pts), rt, /*isExtern=*/true, ct.isVariadic,
+                                           ct.callingConv);
+        }
+        }
+        return TypeRegistry::kError;
+    };
+
+    // Pass 2: populate C record fields with exact Clang byte/bit offsets & bitfield widths.
+    for (size_t i = 0; i < cMod.records.size(); ++i) {
+        const CRecordDecl &crec = cMod.records[i];
+        if (!needsFieldPopulate[i] || crec.isOpaque) {
+            continue;
+        }
+        std::vector<RecordFieldInfo> fields;
+        fields.reserve(crec.fields.size());
+        for (const auto &cf : crec.fields) {
+            RecordFieldInfo fi;
+            fi.name = cf.name;
+            fi.type = lowerCType(cf.type, lowerCType);
+            fi.span = emptySpan;
+            fi.cByteOffset = cf.byteOffset;
+            fi.cTotalBitOffset = cf.totalBitOffset;
+            fi.bitWidth = cf.bitWidth;
+            fi.isBitfield = cf.isBitfield;
+            fi.isConst = cf.isConst;
+            fields.push_back(std::move(fi));
+        }
+        program_.types.setRecordFields(cRecToStagRec[i], std::move(fields));
+    }
+
+    // Register C typedef aliases.
+    for (const auto &ta : cMod.typeAliases) {
+        const TypeId tid = lowerCType(ta.target, lowerCType);
+        if (!program_.types.isError(tid) && mod.records.find(ta.name) == mod.records.end() &&
+            mod.cTypeAliases.find(ta.name) == mod.cTypeAliases.end()) {
+            mod.cTypeAliases.emplace(ta.name, tid);
+        }
+    }
+
+    // Register C enum constants as pre-evaluated public constants.
+    for (const auto &ec : cMod.enumConsts) {
+        if (mod.consts.find(ec.name) != mod.consts.end()) {
+            continue;
+        }
+        const TypeId ty = lowerCType(ec.underlyingType, lowerCType);
+        const TypeId finalTy =
+            program_.types.isConcreteInt(ty) ? ty : (ec.isUnsigned ? TypeRegistry::kU32 : TypeRegistry::kI32);
+        const uint64_t bits =
+            ec.isUnsigned ? ec.unsignedValue : static_cast<uint64_t>(ec.signedValue);
+        ConstValue cv = ConstValue::makeInt(finalTy, bits);
+        mod.consts.emplace(ec.name, ConstEntry{nullptr, 2, true, std::move(cv)});
+    }
+
+    // Register evaluated C #define macro constants as pre-evaluated public constants.
+    for (const auto &mc : cMod.macroConsts) {
+        if (mod.consts.find(mc.name) != mod.consts.end()) {
+            continue;
+        }
+        ConstValue cv;
+        switch (mc.kind) {
+        case CMacroConstDecl::ValueKind::SignedInt: {
+            const TypeId ty =
+                (mc.signedVal >= INT32_MIN && mc.signedVal <= INT32_MAX) ? TypeRegistry::kI32
+                                                                         : TypeRegistry::kI64;
+            cv = ConstValue::makeInt(ty, static_cast<uint64_t>(mc.signedVal));
+            break;
+        }
+        case CMacroConstDecl::ValueKind::UnsignedInt: {
+            const TypeId ty =
+                (mc.unsignedVal <= UINT32_MAX) ? TypeRegistry::kU32 : TypeRegistry::kU64;
+            cv = ConstValue::makeInt(ty, mc.unsignedVal);
+            break;
+        }
+        case CMacroConstDecl::ValueKind::Float64:
+            cv = ConstValue::makeFloat(TypeRegistry::kF64, mc.floatVal);
+            break;
+        case CMacroConstDecl::ValueKind::String:
+            cv = ConstValue::makeStr(mc.strVal);
+            break;
+        }
+        mod.consts.emplace(mc.name, ConstEntry{nullptr, 2, true, std::move(cv)});
+    }
+
+    // Register C extern global variables.
+    for (const auto &g : cMod.globals) {
+        if (mod.globals.find(g.name) != mod.globals.end()) {
+            continue;
+        }
+        const TypeId gTy = lowerCType(g.type, lowerCType);
+        if (program_.types.isError(gTy) || program_.types.isUnit(gTy)) {
+            continue;
+        }
+        const hir::GlobalId gid = static_cast<hir::GlobalId>(program_.externGlobals.size());
+        program_.externGlobals.push_back(hir::ExternGlobal{
+            gid, /*isExtern=*/true, /*isInternal=*/false, g.name, g.name, gTy, g.isMutable,
+            std::nullopt, emptySpan});
+        mod.globals.emplace(g.name, gid);
+        mod.globalIsPub.emplace(g.name, true);
+    }
+
+    // Register C functions (extern and static inline) with full GNU attribute metadata.
+    for (size_t fi = 0; fi < cMod.functions.size(); ++fi) {
+        const CFunctionDecl &cfn = cMod.functions[fi];
+        if (mod.functions.find(cfn.name) != mod.functions.end()) {
+            continue;
+        }
+        std::vector<TypeId> pTypes;
+        pTypes.reserve(cfn.paramTypes.size());
+        bool ok = true;
+        for (const auto &pt : cfn.paramTypes) {
+            const TypeId tid = lowerCType(pt, lowerCType);
+            if (program_.types.isError(tid)) {
+                ok = false;
+                break;
+            }
+            pTypes.push_back(tid);
+        }
+        const TypeId rTy = lowerCType(cfn.returnType, lowerCType);
+        if (!ok || program_.types.isError(rTy)) {
+            continue;
+        }
+
+        const hir::FnId id = static_cast<hir::FnId>(program_.functions.size());
+        hir::Function hfn;
+        hfn.id = id;
+        hfn.name = cfn.name;
+        hfn.irName = cfn.linkSymbol;
+        hfn.isExtern = true;
+        hfn.isCImport = true;
+        hfn.isCStaticInline = cfn.isStaticInline;
+        hfn.cAttrConst = cfn.attrConst;
+        hfn.cAttrPure = cfn.attrPure;
+        hfn.cAttrNoReturn = cfn.attrNoReturn;
+        hfn.cParamNonNull = cfn.paramNonNull;
+        hfn.cParamIsVoidPtr = cfn.paramIsVoidPtr;
+        hfn.cParamNames = cfn.paramNames;
+        hfn.cHeaderPath = cMod.headerPath;
+        hfn.isVariadic = cfn.isVariadic;
+        hfn.callingConv = cfn.callingConv;
+        hfn.hasBody = false;
+        hfn.paramTypes = std::move(pTypes);
+        hfn.paramNoAlias = cfn.paramNoAlias;
+        hfn.returnType = cfn.attrNoReturn ? TypeRegistry::kNever : rTy;
+        hfn.span = emptySpan;
+
+        program_.functions.push_back(std::move(hfn));
+        if (fnBodyState_.size() <= id) {
+            fnBodyState_.resize(id + 1, 2);
+        }
+        mod.functions.emplace(cfn.name, id);
+        mod.fnIsPub.emplace(cfn.name, true);
+        if (cfn.isStaticInline) {
+            cStaticInlineSpecs_.emplace(id, std::make_pair(mid, fi));
+        }
+    }
+}
+
+void SemanticAnalyzer::collectRootExports() {
+    if (modules_.empty()) return;
+    const ModuleScope &root = modules_[kRootModuleId];
+    if (!root.ast) return;
+
+    // 1. Exported root-module C-ABI functions with bodies (`extern "C" func ... { ... }`).
+    for (const auto &astFn : root.ast->functions) {
+        if (!astFn.isExtern || astFn.body == nullptr || !astFn.typeParams.empty()) {
+            continue;
+        }
+        if (auto it = root.functions.find(astFn.name); it != root.functions.end()) {
+            program_.rootExportedFns.push_back(it->second);
+        }
+    }
+
+    // 2. Exported root-module `pub static` / `pub static var` globals.
+    for (const std::string &sName : root.staticOrder) {
+        auto it = root.statics.find(sName);
+        if (it == root.statics.end() || !it->second.decl || !it->second.decl->isPub) {
+            continue;
+        }
+        if (it->second.globalId != hir::kInvalidGlobalId) {
+            program_.rootExportedStatics.push_back(it->second.globalId);
+        }
+    }
+
+    // 3. Exported root-module `pub const` compile-time constants.
+    for (const std::string &cName : root.constOrder) {
+        auto it = root.consts.find(cName);
+        if (it == root.consts.end() || !it->second.decl || !it->second.decl->isPub ||
+            it->second.state != 2 || !it->second.valid) {
+            continue;
+        }
+        const ConstValue &cv = it->second.value;
+        if (cv.kind == ConstKind::Int || cv.kind == ConstKind::Float ||
+            cv.kind == ConstKind::Bool || cv.kind == ConstKind::Str) {
+            program_.exportedConsts.push_back(
+                hir::ExportedConst{cName, cv.type, cv, it->second.decl->span});
+        }
+    }
+
+    // 4. Exported root-module `pub record` / `pub extern record` / `pub packed record` / `pub union`.
+    for (const auto &astRec : root.ast->records) {
+        if (!astRec.isPub || !astRec.typeParams.empty()) continue;
+        if (auto it = root.records.find(astRec.name); it != root.records.end()) {
+            program_.rootExportedRecords.push_back(it->second);
+        }
+    }
+
+    // 5. Exported root-module `pub choice`.
+    for (const auto &astCh : root.ast->choices) {
+        if (!astCh.isPub || !astCh.typeParams.empty()) continue;
+        if (auto it = root.choices.find(astCh.name); it != root.choices.end()) {
+            program_.rootExportedChoices.push_back(it->second);
+        }
+    }
+}
+
+void SemanticAnalyzer::collectReferencedCInlineUnits() {
+    if (cStaticInlineSpecs_.empty()) {
+        return;
+    }
+
+    std::unordered_set<hir::FnId> referenced;
+    auto scanExpr = [&](const hir::Expr &e, auto &&self) -> void {
+        std::visit(
+            [&](const auto &n) {
+                using T = std::decay_t<decltype(n)>;
+                if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                    if (cStaticInlineSpecs_.count(n.callee) > 0) {
+                        referenced.insert(n.callee);
+                    }
+                    for (const auto &a : n.args) {
+                        if (a) self(*a, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::FnRef>) {
+                    if (cStaticInlineSpecs_.count(n.fn) > 0) {
+                        referenced.insert(n.fn);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::IndirectCallExpr>) {
+                    if (n.callee) self(*n.callee, self);
+                    for (const auto &a : n.args) {
+                        if (a) self(*a, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::UnaryExpr> ||
+                                     std::is_same_v<T, hir::AddrOfExpr> ||
+                                     std::is_same_v<T, hir::DerefExpr>) {
+                    if (n.operand) self(*n.operand, self);
+                } else if constexpr (std::is_same_v<T, hir::FieldAccessExpr> ||
+                                     std::is_same_v<T, hir::TupleIndexExpr> ||
+                                     std::is_same_v<T, hir::SlicePropExpr>) {
+                    if (n.base) self(*n.base, self);
+                } else if constexpr (std::is_same_v<T, hir::IndexExpr>) {
+                    if (n.base) self(*n.base, self);
+                    if (n.index) self(*n.index, self);
+                } else if constexpr (std::is_same_v<T, hir::SliceExpr>) {
+                    if (n.base) self(*n.base, self);
+                    if (n.start) self(*n.start, self);
+                    if (n.end) self(*n.end, self);
+                } else if constexpr (std::is_same_v<T, hir::RecordLitExpr>) {
+                    for (const auto &[_, v] : n.fieldInits) {
+                        if (v) self(*v, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::ChoiceLitExpr>) {
+                    if (n.tuplePayload) self(*n.tuplePayload, self);
+                    for (const auto &[_, v] : n.fieldInits) {
+                        if (v) self(*v, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::ArrayLitExpr> ||
+                                     std::is_same_v<T, hir::TupleLitExpr>) {
+                    for (const auto &el : n.elements) {
+                        if (el) self(*el, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::ArrayRepeatExpr>) {
+                    if (n.value) self(*n.value, self);
+                } else if constexpr (std::is_same_v<T, hir::BinaryExpr>) {
+                    if (n.lhs) self(*n.lhs, self);
+                    if (n.rhs) self(*n.rhs, self);
+                } else if constexpr (std::is_same_v<T, hir::AssignExpr>) {
+                    if (n.target) self(*n.target, self);
+                    if (n.value) self(*n.value, self);
+                } else if constexpr (std::is_same_v<T, hir::CastExpr>) {
+                    if (n.expr) self(*n.expr, self);
+                } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                    for (const auto &st : n.stmts) {
+                        if (const auto *b = std::get_if<hir::BindingStmt>(&st.node)) {
+                            if (b->init) self(*b->init, self);
+                        } else if (const auto *es = std::get_if<hir::ExprStmt>(&st.node)) {
+                            if (es->expr) self(*es->expr, self);
+                        } else if (const auto *df = std::get_if<hir::DeferStmt>(&st.node)) {
+                            if (df->action) self(*df->action, self);
+                        }
+                    }
+                    if (n.tail) self(*n.tail, self);
+                } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                    if (n.condition) self(*n.condition, self);
+                    if (n.thenBranch) self(*n.thenBranch, self);
+                    if (n.elseBranch) self(*n.elseBranch, self);
+                } else if constexpr (std::is_same_v<T, hir::WhenExpr>) {
+                    for (const auto &arm : n.arms) {
+                        if (arm.condition) self(*arm.condition, self);
+                        if (arm.body) self(*arm.body, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::WhenMatchExpr>) {
+                    if (n.subject) self(*n.subject, self);
+                    for (const auto &arm : n.arms) {
+                        if (arm.body) self(*arm.body, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::LoopExpr>) {
+                    if (n.condition) self(*n.condition, self);
+                    if (n.body) self(*n.body, self);
+                } else if constexpr (std::is_same_v<T, hir::DispatchExpr>) {
+                    if (n.indexExpr) self(*n.indexExpr, self);
+                    for (const auto &arm : n.arms) {
+                        if (arm.body) self(*arm.body, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::ReturnExpr> ||
+                                     std::is_same_v<T, hir::BreakExpr>) {
+                    if (n.value) self(*n.value, self);
+                } else if constexpr (std::is_same_v<T, hir::PtrOffsetExpr>) {
+                    if (n.base) self(*n.base, self);
+                    if (n.offset) self(*n.offset, self);
+                } else if constexpr (std::is_same_v<T, hir::ZoneOpExpr>) {
+                    if (n.arg0) self(*n.arg0, self);
+                    if (n.arg1) self(*n.arg1, self);
+                } else if constexpr (std::is_same_v<T, hir::ZoneExpr>) {
+                    if (n.body) self(*n.body, self);
+                } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                    for (const auto &a : n.args) {
+                        if (a) self(*a, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::AsmExpr>) {
+                    for (const auto &inOp : n.inputs) {
+                        if (inOp) self(*inOp, self);
+                    }
+                }
+            },
+            e.node);
+    };
+
+    for (const auto &fn : program_.functions) {
+        if (fn.hasBody && fn.body) {
+            scanExpr(*fn.body, scanExpr);
+        }
+    }
+    if (referenced.empty()) {
+        return;
+    }
+
+    std::unordered_map<ModuleId, size_t> modToUnitIdx;
+    std::vector<hir::FnId> sortedRefs(referenced.begin(), referenced.end());
+    std::sort(sortedRefs.begin(), sortedRefs.end());
+
+    for (hir::FnId fid : sortedRefs) {
+        const auto &[mid, fnIdx] = cStaticInlineSpecs_.at(fid);
+        const auto &cMod = modules_[mid].cModule;
+        if (!cMod || fnIdx >= cMod->functions.size()) {
+            continue;
+        }
+        auto it = modToUnitIdx.find(mid);
+        if (it == modToUnitIdx.end()) {
+            hir::CInlineUnit unit;
+            unit.headerPath = cMod->headerPath;
+            unit.isSystemHeader = cMod->isSystemHeader;
+            unit.resolvedDiskPath = cMod->resolvedDiskPath;
+            unit.headerContent = cMod->virtualContent;
+            unit.virtualSiblings = cMod->virtualSiblings;
+            unit.clangArgs = cMod->clangArgs;
+            unit.unitHash = cMod->unitHash;
+            const size_t idx = program_.cInlineUnits.size();
+            program_.cInlineUnits.push_back(std::move(unit));
+            it = modToUnitIdx.emplace(mid, idx).first;
+        }
+        const CFunctionDecl &cfn = cMod->functions[fnIdx];
+        hir::CInlineFnSpec spec;
+        spec.cName = cfn.name;
+        spec.linkSymbol = cfn.linkSymbol;
+        spec.cReturnSpelling = cfn.cReturnSpelling;
+        spec.cParamSpellings = cfn.cParamSpellings;
+        spec.customBody = cfn.customInlineBody;
+        spec.cReturnIsVoid = cfn.cReturnIsVoid;
+        spec.attrAlwaysInline = cfn.attrAlwaysInline;
+        program_.cInlineUnits[it->second].functions.push_back(std::move(spec));
+    }
 }
 
 void SemanticAnalyzer::registerModuleDeclarations(const ModuleGraph &graph) {
     for (ModuleId mid = 0; mid < modules_.size(); ++mid) {
         currentModId_ = mid;
         ModuleScope &mod = modules_[mid];
+        if (mod.cModule != nullptr) {
+            registerCModuleDeclarations(mid, *mod.cModule);
+            continue;
+        }
         const ast::Program &astProg = *mod.ast;
 
         // Register namespace import aliases (`use a.b [as alias]`) AND full dotted paths (`a.b`).
@@ -1055,12 +1586,16 @@ void SemanticAnalyzer::resolveSelectiveImports(const ModuleGraph &graph) {
                 Span declSpan;
                 if (auto cit = target.consts.find(item.name); cit != target.consts.end()) {
                     exists = true;
-                    isPub = cit->second.decl->isPub;
-                    declSpan = cit->second.decl->span;
+                    isPub = cit->second.decl ? cit->second.decl->isPub : true;
+                    declSpan = cit->second.decl ? cit->second.decl->span : Span{};
                 } else if (auto rit = target.records.find(item.name); rit != target.records.end()) {
                     exists = true;
                     isPub = target.recordIsPub.at(item.name);
                     declSpan = program_.types.getRecord(rit->second).span;
+                } else if (auto tait = target.cTypeAliases.find(item.name);
+                           tait != target.cTypeAliases.end()) {
+                    exists = true;
+                    isPub = true;
                 } else if (auto grit = target.genericRecords.find(item.name);
                            grit != target.genericRecords.end()) {
                     exists = true;
@@ -1156,7 +1691,7 @@ std::optional<ConstValue> SemanticAnalyzer::evaluateConstInModule(ModuleId modId
         return std::nullopt;
     }
     ConstEntry &entry = it->second;
-    if (checkVisibility && modId != currentModId_ && !entry.decl->isPub) {
+    if (checkVisibility && modId != currentModId_ && entry.decl != nullptr && !entry.decl->isPub) {
         diags_.error("E2093",
                      "constant '" + name + "' in module '" + modules_[modId].name + "' is private",
                      useSpan, {DiagnosticNote{"constant declared here", entry.decl->span}},
@@ -1643,8 +2178,9 @@ void SemanticAnalyzer::registerAllStatics() {
             }
             const hir::GlobalId gid = static_cast<hir::GlobalId>(program_.externGlobals.size());
             const std::string irName =
-                mod.manglePrefix.empty() ? ("__stag_static$" + st.name)
-                                         : (mod.manglePrefix + "$static$" + st.name);
+                mod.manglePrefix.empty()
+                    ? (st.isPub ? st.name : ("__stag_static$" + st.name))
+                    : (mod.manglePrefix + "$static$" + st.name);
             program_.externGlobals.push_back(hir::ExternGlobal{
                 gid, /*isExtern=*/false, /*isInternal=*/!st.isPub, st.name, irName, gTy,
                 st.isMutable, std::nullopt, st.span});
@@ -3549,20 +4085,27 @@ std::optional<RecordId> SemanticAnalyzer::lookupVisibleRecord(
         auto mid = lookupModuleAlias(*modAlias);
         if (!mid.has_value()) return std::nullopt;
         const ModuleScope &target = modules_[*mid];
-        auto it = target.records.find(name);
-        if (it == target.records.end()) return std::nullopt;
-        if (*mid != currentModId_ && !target.recordIsPub.at(name)) {
-            if (emitVisibilityError) {
-                diags_.error("E2093",
-                             "record '" + name + "' in module '" + target.name + "' is private",
-                             useSpan,
-                             {DiagnosticNote{"record declared here",
-                                             program_.types.getRecord(it->second).span}},
-                             {"mark '" + name + "' with 'pub record' to export it"});
+        if (auto it = target.records.find(name); it != target.records.end()) {
+            if (*mid != currentModId_ && !target.recordIsPub.at(name)) {
+                if (emitVisibilityError) {
+                    diags_.error("E2093",
+                                 "record '" + name + "' in module '" + target.name + "' is private",
+                                 useSpan,
+                                 {DiagnosticNote{"record declared here",
+                                                 program_.types.getRecord(it->second).span}},
+                                 {"mark '" + name + "' with 'pub record' to export it"});
+                }
+                return std::nullopt;
             }
-            return std::nullopt;
+            return it->second;
         }
-        return it->second;
+        if (auto tait = target.cTypeAliases.find(name); tait != target.cTypeAliases.end()) {
+            const TypeEntry &te = program_.types.get(tait->second);
+            if (te.kind == TypeKind::Record) {
+                return te.recordId;
+            }
+        }
+        return std::nullopt;
     }
     if (auto it = curMod().records.find(name); it != curMod().records.end()) {
         return it->second;
@@ -3570,6 +4113,37 @@ std::optional<RecordId> SemanticAnalyzer::lookupVisibleRecord(
     if (auto sit = curMod().selectiveImports.find(name); sit != curMod().selectiveImports.end()) {
         const auto &[mid, orig] = sit->second;
         if (auto it = modules_[mid].records.find(orig); it != modules_[mid].records.end()) {
+            return it->second;
+        }
+        if (auto tait = modules_[mid].cTypeAliases.find(orig);
+            tait != modules_[mid].cTypeAliases.end()) {
+            const TypeEntry &te = program_.types.get(tait->second);
+            if (te.kind == TypeKind::Record) {
+                return te.recordId;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<TypeId> SemanticAnalyzer::lookupVisibleCTypeAlias(
+    const std::optional<std::string> &modAlias, const std::string &name) {
+    if (modAlias.has_value()) {
+        auto mid = lookupModuleAlias(*modAlias);
+        if (!mid.has_value()) return std::nullopt;
+        const ModuleScope &target = modules_[*mid];
+        if (auto it = target.cTypeAliases.find(name); it != target.cTypeAliases.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    }
+    if (auto it = curMod().cTypeAliases.find(name); it != curMod().cTypeAliases.end()) {
+        return it->second;
+    }
+    if (auto sit = curMod().selectiveImports.find(name); sit != curMod().selectiveImports.end()) {
+        const auto &[mid, orig] = sit->second;
+        if (auto it = modules_[mid].cTypeAliases.find(orig);
+            it != modules_[mid].cTypeAliases.end()) {
             return it->second;
         }
     }
@@ -3810,6 +4384,16 @@ TypeId SemanticAnalyzer::resolveType(const ast::TypeExpr &tyExpr) {
                         return TypeRegistry::kError;
                     }
                     return program_.types.getRecord(*rec).typeId;
+                }
+                if (auto cAlias = lookupVisibleCTypeAlias(node.moduleAlias, node.name)) {
+                    if (!node.typeArgs.empty()) {
+                        diags_.error("E2101",
+                                     "C typedef '" + node.name +
+                                         "' is not generic and takes no type arguments",
+                                     tyExpr.span);
+                        return TypeRegistry::kError;
+                    }
+                    return *cAlias;
                 }
                 if (diags_.errorCount() > errsBefore) {
                     return TypeRegistry::kError;
@@ -4526,6 +5110,10 @@ void SemanticAnalyzer::checkTestBody(const ast::TestDecl &astTest, hir::FnId fnI
         }
     }
     popScope();
+    if (curFn().hints.criticalHint && inCriticalDepth_ > 0) {
+        --inCriticalDepth_;
+    }
+
     if (diags_.errorCount() == errorsBefore) {
         emitLocalUsageWarnings(curFn());
     }
@@ -4542,10 +5130,18 @@ void SemanticAnalyzer::checkFunctionBody(const ast::FnDecl &astFn, hir::FnId fnI
     loopStack_.clear();
     dispatchStack_.clear();
     nextLoopId_ = 0;
+    localUsage_.clear();
+    localInCritical_.clear();
+    localMovedAt_.clear();
+    scopes_.clear();
+    loopStack_.clear();
+    dispatchStack_.clear();
+    nextLoopId_ = 0;
     nextZoneId_ = 0;
     nextDispatchId_ = 0;
     deferDepth_ = 0;
     activeCleanupDepth_ = 0;
+    inCriticalDepth_ = 0;
     inPlaceContext_ = false;
     activeClosureCaptures_.clear();
 
@@ -4553,6 +5149,9 @@ void SemanticAnalyzer::checkFunctionBody(const ast::FnDecl &astFn, hir::FnId fnI
 
     if (!astFn.hints.empty()) {
         curFn().hints = lowerFnHints(astFn.hints, diags_);
+    }
+    if (curFn().hints.criticalHint) {
+        ++inCriticalDepth_;
     }
 
     pushScope();
@@ -4589,6 +5188,10 @@ void SemanticAnalyzer::checkFunctionBody(const ast::FnDecl &astFn, hir::FnId fnI
             localUsage_[loc].read = true;
         }
         ++paramIdx;
+    }
+
+    if (!astFn.hints.empty()) {
+        checkFnContracts(astFn, curFn());
     }
 
     if (astFn.body) {
@@ -4650,6 +5253,10 @@ void SemanticAnalyzer::checkFunctionBody(const ast::FnDecl &astFn, hir::FnId fnI
         }
     }
 
+    if (curFn().hints.criticalHint && inCriticalDepth_ > 0) {
+        --inCriticalDepth_;
+    }
+
     if (diags_.errorCount() == errorsBefore) {
         emitLocalUsageWarnings(curFn());
     }
@@ -4659,7 +5266,13 @@ void SemanticAnalyzer::checkFunctionBody(const ast::FnDecl &astFn, hir::FnId fnI
 }
 
 void SemanticAnalyzer::emitLocalUsageWarnings(const hir::Function &hirFn) {
+    if (hirFn.hints.criticalHint) {
+        return;
+    }
     for (size_t i = 0; i < hirFn.locals.size() && i < localUsage_.size(); ++i) {
+        if (i < localInCritical_.size() && localInCritical_[i]) {
+            continue;
+        }
         const hir::LocalDecl &loc = hirFn.locals[i];
         const LocalUsage &usage = localUsage_[i];
         if (loc.name.empty() || loc.name[0] == '_') {
@@ -4700,6 +5313,7 @@ hir::LocalId SemanticAnalyzer::declareLocal(const std::string &name, TypeId type
         span,
     });
     localUsage_.push_back(LocalUsage{false, false});
+    localInCritical_.push_back(inCriticalDepth_ > 0);
     localMovedAt_.push_back(std::nullopt);
     if (!scopes_.empty()) {
         scopes_.back()[name] = id;
@@ -4875,6 +5489,10 @@ bool SemanticAnalyzer::isMutablePlace(const hir::Expr &e) const noexcept {
                program_.types.get(dr->operand->type).ptrInfo.isMutable;
     }
     if (const auto *fa = std::get_if<hir::FieldAccessExpr>(&e.node)) {
+        const RecordDef &rd = program_.types.getRecord(fa->recordId);
+        if (fa->fieldIndex < rd.fields.size() && rd.fields[fa->fieldIndex].isConst) {
+            return false;
+        }
         if (fa->autoDeref) {
             return fa->base && program_.types.isPointer(fa->base->type) &&
                    program_.types.get(fa->base->type).ptrInfo.isMutable;
@@ -4965,6 +5583,17 @@ void SemanticAnalyzer::diagnoseImmutablePlace(const hir::Expr &place, Span span,
             return;
         }
         if (const auto *fa = std::get_if<hir::FieldAccessExpr>(&cur->node)) {
+            const RecordDef &rd = program_.types.getRecord(fa->recordId);
+            if (fa->fieldIndex < rd.fields.size() && rd.fields[fa->fieldIndex].isConst) {
+                diags_.error("E2022",
+                             std::string("cannot ") + action + " const field '" +
+                                 rd.fields[fa->fieldIndex].name + "' of record '" + rd.name + "'",
+                             span, {},
+                             {"field '" + rd.fields[fa->fieldIndex].name +
+                              "' is declared 'const' in its C record definition and cannot be "
+                              "mutated"});
+                return;
+            }
             if (fa->autoDeref) {
                 diags_.error("E2022",
                              std::string("cannot ") + action + " through read-only pointer '" +
@@ -6064,6 +6693,179 @@ hir::ExprPtr SemanticAnalyzer::checkExpr(const ast::Expr &expr, std::optional<Ty
             } else if constexpr (std::is_same_v<T, ast::CastExpr>) {
                 return checkCast(node, expr.span);
             } else if constexpr (std::is_same_v<T, ast::CallExpr>) {
+                // Pure built-in formal contract predicates inside @requires/@ensures/@invariant/@assert
+                if (contractExprDepth_ > 0 && node.path.size() == 1 &&
+                    (node.pathTypeArgs.empty() || node.pathTypeArgs[0].empty())) {
+                    const std::string &cname = node.path[0];
+                    auto isPtrOrSlice = [&](TypeId t) {
+                        return program_.types.isPointer(t) || program_.types.isSlice(t) ||
+                               program_.types.isStr(t);
+                    };
+                    if (cname == "old") {
+                        if (!inEnsuresContract_) {
+                            diags_.error("E6009",
+                                         "'old(...)' is only valid inside '@ensures(...)'",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        if (node.args.size() != 1) {
+                            diags_.error("E6009", "'old(...)' expects exactly 1 argument",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        auto a0 = checkExpr(*node.args[0], expected);
+                        const TypeId resTy = a0->type;
+                        std::vector<hir::ExprPtr> hargs;
+                        hargs.push_back(std::move(a0));
+                        return std::make_unique<hir::Expr>(hir::Expr{
+                            hir::ContractPredExpr{hir::ContractPredKind::Old, std::move(hargs)},
+                            resTy, expr.span});
+                    }
+                    if (cname == "valid_ptr") {
+                        if (node.args.size() != 1) {
+                            diags_.error("E6009", "'valid_ptr(p)' expects exactly 1 argument",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        auto a0 = checkExpr(*node.args[0], std::nullopt);
+                        if (!program_.types.isError(a0->type) && !isPtrOrSlice(a0->type)) {
+                            diags_.error("E6009",
+                                         "'valid_ptr(p)' requires a pointer or slice argument",
+                                         a0->span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        std::vector<hir::ExprPtr> hargs;
+                        hargs.push_back(std::move(a0));
+                        return std::make_unique<hir::Expr>(hir::Expr{
+                            hir::ContractPredExpr{hir::ContractPredKind::ValidPtr,
+                                                  std::move(hargs)},
+                            TypeRegistry::kBool, expr.span});
+                    }
+                    if (cname == "valid_range") {
+                        if (node.args.size() != 2) {
+                            diags_.error("E6009", "'valid_range(p, n)' expects exactly 2 arguments",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        auto a0 = checkExpr(*node.args[0], std::nullopt);
+                        auto a1 = checkExpr(*node.args[1], TypeRegistry::kI64);
+                        if (!program_.types.isError(a0->type) && !isPtrOrSlice(a0->type)) {
+                            diags_.error("E6009",
+                                         "'valid_range(p, n)' first argument must be a pointer or "
+                                         "slice",
+                                         a0->span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        if (!program_.types.isError(a1->type) &&
+                            !program_.types.isConcreteInt(a1->type)) {
+                            diags_.error("E6009",
+                                         "'valid_range(p, n)' second argument must be an integer",
+                                         a1->span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        std::vector<hir::ExprPtr> hargs;
+                        hargs.push_back(std::move(a0));
+                        hargs.push_back(std::move(a1));
+                        return std::make_unique<hir::Expr>(hir::Expr{
+                            hir::ContractPredExpr{hir::ContractPredKind::ValidRange,
+                                                  std::move(hargs)},
+                            TypeRegistry::kBool, expr.span});
+                    }
+                    if (cname == "disjoint") {
+                        if (node.args.size() != 4) {
+                            diags_.error("E6009",
+                                         "'disjoint(p1, n1, p2, n2)' expects exactly 4 arguments",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        auto a0 = checkExpr(*node.args[0], std::nullopt);
+                        auto a1 = checkExpr(*node.args[1], TypeRegistry::kI64);
+                        auto a2 = checkExpr(*node.args[2], std::nullopt);
+                        auto a3 = checkExpr(*node.args[3], TypeRegistry::kI64);
+                        if ((!program_.types.isError(a0->type) && !isPtrOrSlice(a0->type)) ||
+                            (!program_.types.isError(a2->type) && !isPtrOrSlice(a2->type))) {
+                            diags_.error("E6009",
+                                         "'disjoint(p1, n1, p2, n2)' pointer arguments must be "
+                                         "pointers or slices",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        if ((!program_.types.isError(a1->type) &&
+                             !program_.types.isConcreteInt(a1->type)) ||
+                            (!program_.types.isError(a3->type) &&
+                             !program_.types.isConcreteInt(a3->type))) {
+                            diags_.error("E6009",
+                                         "'disjoint(p1, n1, p2, n2)' length arguments must be "
+                                         "integers",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        std::vector<hir::ExprPtr> hargs;
+                        hargs.push_back(std::move(a0));
+                        hargs.push_back(std::move(a1));
+                        hargs.push_back(std::move(a2));
+                        hargs.push_back(std::move(a3));
+                        return std::make_unique<hir::Expr>(hir::Expr{
+                            hir::ContractPredExpr{hir::ContractPredKind::Disjoint,
+                                                  std::move(hargs)},
+                            TypeRegistry::kBool, expr.span});
+                    }
+                    if (cname == "same_alloc") {
+                        if (node.args.size() != 2) {
+                            diags_.error("E6009",
+                                         "'same_alloc(p1, p2)' expects exactly 2 arguments",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        auto a0 = checkExpr(*node.args[0], std::nullopt);
+                        auto a1 = checkExpr(*node.args[1], std::nullopt);
+                        if ((!program_.types.isError(a0->type) && !isPtrOrSlice(a0->type)) ||
+                            (!program_.types.isError(a1->type) && !isPtrOrSlice(a1->type))) {
+                            diags_.error("E6009",
+                                         "'same_alloc(p1, p2)' requires pointer or slice arguments",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        std::vector<hir::ExprPtr> hargs;
+                        hargs.push_back(std::move(a0));
+                        hargs.push_back(std::move(a1));
+                        return std::make_unique<hir::Expr>(hir::Expr{
+                            hir::ContractPredExpr{hir::ContractPredKind::SameAlloc,
+                                                  std::move(hargs)},
+                            TypeRegistry::kBool, expr.span});
+                    }
+                    if (cname == "in_bounds") {
+                        if (node.args.size() != 2) {
+                            diags_.error("E6009", "'in_bounds(p, idx)' expects exactly 2 arguments",
+                                         expr.span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        auto a0 = checkExpr(*node.args[0], std::nullopt);
+                        auto a1 = checkExpr(*node.args[1], TypeRegistry::kI64);
+                        if (!program_.types.isError(a0->type) && !isPtrOrSlice(a0->type) &&
+                            !program_.types.isArray(a0->type)) {
+                            diags_.error("E6009",
+                                         "'in_bounds(p, idx)' first argument must be a pointer, "
+                                         "slice, or array",
+                                         a0->span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        if (!program_.types.isError(a1->type) &&
+                            !program_.types.isConcreteInt(a1->type)) {
+                            diags_.error("E6009",
+                                         "'in_bounds(p, idx)' second argument must be an integer",
+                                         a1->span);
+                            return makeErrorExpr(expr.span);
+                        }
+                        std::vector<hir::ExprPtr> hargs;
+                        hargs.push_back(std::move(a0));
+                        hargs.push_back(std::move(a1));
+                        return std::make_unique<hir::Expr>(hir::Expr{
+                            hir::ContractPredExpr{hir::ContractPredKind::InBounds,
+                                                  std::move(hargs)},
+                            TypeRegistry::kBool, expr.span});
+                    }
+                }
                 std::vector<const ast::Expr *> argPtrs;
                 argPtrs.reserve(node.args.size());
                 for (const auto &a : node.args) argPtrs.push_back(a.get());
@@ -6243,6 +7045,67 @@ hir::ExprPtr SemanticAnalyzer::checkExpr(const ast::Expr &expr, std::optional<Ty
                 return checkDispatchAddr(node, expr.span);
             } else if constexpr (std::is_same_v<T, ast::AsmExpr>) {
                 return checkAsm(node, expr.span);
+            } else if constexpr (std::is_same_v<T, ast::ProofAssertExpr>) {
+                const auto savedUsage = localUsage_;
+                const auto savedMoved = localMovedAt_;
+                ++contractExprDepth_;
+                auto cond = checkExpr(*node.condition, TypeRegistry::kBool);
+                --contractExprDepth_;
+                for (size_t i = 0; i < savedUsage.size() && i < localUsage_.size(); ++i) {
+                    localUsage_[i] = savedUsage[i];
+                }
+                for (size_t i = 0; i < savedMoved.size() && i < localMovedAt_.size(); ++i) {
+                    localMovedAt_[i] = savedMoved[i];
+                }
+                if (!program_.types.isError(cond->type) && !program_.types.isBool(cond->type)) {
+                    diags_.error("E6009",
+                                 "'@assert(...)' condition must have type 'bool', found '" +
+                                     program_.types.format(cond->type) + "'",
+                                 cond->span);
+                    return makeErrorExpr(expr.span);
+                }
+                if (checkContractExprPure(*cond, "assert")) {
+                    return std::make_unique<hir::Expr>(
+                        hir::Expr{hir::ProofAssertExpr{std::move(cond)}, TypeRegistry::kUnit,
+                                  expr.span});
+                }
+                return makeErrorExpr(expr.span);
+            } else if constexpr (std::is_same_v<T, ast::ForallExpr>) {
+                if (contractExprDepth_ == 0) {
+                    diags_.error("E6009",
+                                 "'forall(...)' quantifier is only valid inside formal contracts "
+                                 "('@requires', '@ensures', '@invariant', '@assert')",
+                                 expr.span);
+                    return makeErrorExpr(expr.span);
+                }
+                auto st = checkExpr(*node.start, TypeRegistry::kI64);
+                auto en = checkExpr(*node.end, TypeRegistry::kI64);
+                if (!program_.types.isError(st->type) && !program_.types.isConcreteInt(st->type)) {
+                    diags_.error("E6009", "'forall' range start must have an integer type",
+                                 st->span);
+                    return makeErrorExpr(expr.span);
+                }
+                if (!program_.types.isError(en->type) && !program_.types.isConcreteInt(en->type)) {
+                    diags_.error("E6009", "'forall' range end must have an integer type", en->span);
+                    return makeErrorExpr(expr.span);
+                }
+                pushScope();
+                const hir::LocalId qVar =
+                    declareLocal(node.varName, TypeRegistry::kI64, false, false, 0, node.varSpan);
+                if (qVar < localUsage_.size()) localUsage_[qVar].read = true;
+                auto body = checkExpr(*node.body, TypeRegistry::kBool);
+                popScope();
+                if (!program_.types.isError(body->type) && !program_.types.isBool(body->type)) {
+                    diags_.error("E6009",
+                                 "'forall' predicate body must have type 'bool', found '" +
+                                     program_.types.format(body->type) + "'",
+                                 body->span);
+                    return makeErrorExpr(expr.span);
+                }
+                return std::make_unique<hir::Expr>(hir::Expr{
+                    hir::ForallExpr{qVar, std::move(st), std::move(en), node.inclusive,
+                                    std::move(body)},
+                    TypeRegistry::kBool, expr.span});
             }
         },
         expr.node);
@@ -6396,6 +7259,17 @@ hir::ExprPtr SemanticAnalyzer::checkAddrOf(const ast::AddrOfExpr &a, Span span) 
                              program_.types.format(ix->containerType) + "'",
                          a.operand->span, {},
                          {"extract the lane into a local variable or convert with 'simd_to_array'"});
+            return makeErrorExpr(span);
+        }
+    }
+    if (const auto *fa = std::get_if<hir::FieldAccessExpr>(&operand->node)) {
+        const RecordDef &rec = program_.types.getRecord(fa->recordId);
+        if (fa->fieldIndex < rec.fields.size() && rec.fields[fa->fieldIndex].isBitfield) {
+            diags_.error("E2097",
+                         "cannot take address of C bitfield '" + rec.name + "." +
+                             rec.fields[fa->fieldIndex].name + "'",
+                         a.operand->span, {},
+                         {"copy the bitfield value into a local variable first"});
             return makeErrorExpr(span);
         }
     }
@@ -7529,7 +8403,7 @@ hir::ExprPtr SemanticAnalyzer::checkRecordLitById(RecordId rid,
                          span);
             hadError = true;
         }
-    } else {
+    } else if (!recCopy.hasExplicitCLayout) {
         for (size_t i = 0; i < recCopy.fields.size(); ++i) {
             if (!initialized[i]) {
                 diags_.error("E2066",
@@ -9119,7 +9993,7 @@ hir::ExprPtr SemanticAnalyzer::checkCast(const ast::CastExpr &c, Span span) {
     }
 
     if (inner->type == target && !tr.isNever(inner->type) && !isUnsuffixedNumericTree(*c.expr) &&
-        !std::holds_alternative<ast::NullLitExpr>(c.expr->node)) {
+        !std::holds_alternative<ast::NullLitExpr>(c.expr->node) && typeParamBindings_.empty()) {
         diags_.warning("W2006",
                        "redundant cast from '" + tr.format(target) + "' to '" + tr.format(target) +
                            "'",
@@ -9207,8 +10081,22 @@ hir::ExprPtr SemanticAnalyzer::checkDirectFnCall(
             anyArgDiverges = true;
         } else if (expectedParam.has_value()) {
             if (!program_.types.isError(*expectedParam) && checkedArg->type != *expectedParam) {
+                const auto &calleeFn = program_.functions[fnId];
+                const bool isCVoidPtrParam =
+                    calleeFn.isCImport && i < calleeFn.cParamIsVoidPtr.size() &&
+                    calleeFn.cParamIsVoidPtr[i] && program_.types.isPointer(*expectedParam) &&
+                    program_.types.isPointer(checkedArg->type);
+                const bool canCVoidPtrCoerce =
+                    isCVoidPtrParam &&
+                    (!program_.types.get(*expectedParam).ptrInfo.isMutable ||
+                     program_.types.get(checkedArg->type).ptrInfo.isMutable);
                 if (canImplicitlyCoerce(checkedArg->type, *expectedParam)) {
                     checkedArg = coerceExpr(std::move(checkedArg), *expectedParam);
+                } else if (canCVoidPtrCoerce) {
+                    const Span argSp = checkedArg->span;
+                    checkedArg = std::make_unique<hir::Expr>(
+                        hir::Expr{hir::CastExpr{std::move(checkedArg), *expectedParam},
+                                  *expectedParam, argSp});
                 } else {
                     diags_.error("E2026",
                                  "argument " + std::to_string(i + 1) + " of '" + calleeName +
@@ -10594,14 +11482,19 @@ hir::ExprPtr SemanticAnalyzer::checkBlock(const ast::BlockExpr &block,
                                           std::optional<TypeId> expected) {
     pushScope();
     const uint32_t savedCleanupDepth = activeCleanupDepth_;
+    if (block.isCritical) {
+        ++inCriticalDepth_;
+    }
 
     hir::BlockExpr hirBlock;
+    hirBlock.isTrusted = block.isTrusted;
+    hirBlock.isCritical = block.isCritical;
     std::optional<Span> divergeSpan;
     bool warnedUnreachable = false;
 
     for (const auto &stmt : block.stmts) {
         if (!stmt) continue;
-        if (divergeSpan.has_value() && !warnedUnreachable) {
+        if (divergeSpan.has_value() && !warnedUnreachable && inCriticalDepth_ == 0) {
             warnedUnreachable = true;
             diags_.warning("W2004", "unreachable statement", stmt->span,
                            {DiagnosticNote{"any code following this diverging expression is unreachable",
@@ -10738,7 +11631,7 @@ hir::ExprPtr SemanticAnalyzer::checkBlock(const ast::BlockExpr &block,
 
     TypeId blockType = TypeRegistry::kUnit;
     if (block.tail) {
-        if (divergeSpan.has_value() && !warnedUnreachable) {
+        if (divergeSpan.has_value() && !warnedUnreachable && inCriticalDepth_ == 0) {
             warnedUnreachable = true;
             diags_.warning("W2004", "unreachable expression", block.tail->span,
                            {DiagnosticNote{"any code following this diverging expression is unreachable",
@@ -10756,9 +11649,225 @@ hir::ExprPtr SemanticAnalyzer::checkBlock(const ast::BlockExpr &block,
         blockType = TypeRegistry::kNever;
     }
 
+    if (block.isCritical && inCriticalDepth_ > 0) {
+        --inCriticalDepth_;
+    }
     activeCleanupDepth_ = savedCleanupDepth;
     popScope();
     return std::make_unique<hir::Expr>(hir::Expr{std::move(hirBlock), blockType, block.span});
+}
+
+bool SemanticAnalyzer::checkContractExprPure(const hir::Expr &expr, const char *attrName) {
+    bool ok = true;
+    auto walk = [&](const hir::Expr &cur, auto &&self) -> void {
+        std::visit(
+            [&](const auto &n) {
+                using T = std::decay_t<decltype(n)>;
+                if constexpr (std::is_same_v<T, hir::AssignExpr> ||
+                              std::is_same_v<T, hir::LoopExpr> ||
+                              std::is_same_v<T, hir::BreakExpr> ||
+                              std::is_same_v<T, hir::ContinueExpr> ||
+                              std::is_same_v<T, hir::ReturnExpr> ||
+                              std::is_same_v<T, hir::ZoneExpr> ||
+                              std::is_same_v<T, hir::ZoneOpExpr> ||
+                              std::is_same_v<T, hir::AsmExpr> ||
+                              std::is_same_v<T, hir::DispatchExpr> ||
+                              std::is_same_v<T, hir::JumpExpr> ||
+                              std::is_same_v<T, hir::IndirectCallExpr>) {
+                    diags_.error("E6009",
+                                 std::string("contract '@") + attrName +
+                                     "' expression must be pure and side-effect-free",
+                                 cur.span);
+                    ok = false;
+                } else if constexpr (std::is_same_v<T, hir::CallExpr>) {
+                    diags_.error("E6009",
+                                 std::string("contract '@") + attrName +
+                                     "' cannot call functions; use pure arithmetic, logical, "
+                                     "field, slice, or index expressions",
+                                 cur.span);
+                    ok = false;
+                } else if constexpr (std::is_same_v<T, hir::IntrinsicExpr>) {
+                    if (n.kind == hir::IntrinsicKind::PtrWrite ||
+                        n.kind == hir::IntrinsicKind::MemCopy ||
+                        n.kind == hir::IntrinsicKind::MemMove ||
+                        n.kind == hir::IntrinsicKind::MemSet ||
+                        n.kind == hir::IntrinsicKind::DropInPlace ||
+                        n.kind == hir::IntrinsicKind::Forget ||
+                        n.kind == hir::IntrinsicKind::Trap) {
+                        diags_.error("E6009",
+                                     std::string("contract '@") + attrName +
+                                         "' cannot invoke side-effecting intrinsic",
+                                     cur.span);
+                        ok = false;
+                    }
+                    for (const auto &a : n.args) {
+                        if (a) self(*a, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::UnaryExpr> ||
+                                     std::is_same_v<T, hir::AddrOfExpr> ||
+                                     std::is_same_v<T, hir::DerefExpr>) {
+                    if (n.operand) self(*n.operand, self);
+                } else if constexpr (std::is_same_v<T, hir::BinaryExpr>) {
+                    if (n.lhs) self(*n.lhs, self);
+                    if (n.rhs) self(*n.rhs, self);
+                } else if constexpr (std::is_same_v<T, hir::FieldAccessExpr> ||
+                                     std::is_same_v<T, hir::TupleIndexExpr> ||
+                                     std::is_same_v<T, hir::SlicePropExpr>) {
+                    if (n.base) self(*n.base, self);
+                } else if constexpr (std::is_same_v<T, hir::IndexExpr>) {
+                    if (n.base) self(*n.base, self);
+                    if (n.index) self(*n.index, self);
+                } else if constexpr (std::is_same_v<T, hir::SliceExpr>) {
+                    if (n.base) self(*n.base, self);
+                    if (n.start) self(*n.start, self);
+                    if (n.end) self(*n.end, self);
+                } else if constexpr (std::is_same_v<T, hir::CastExpr>) {
+                    if (n.expr) self(*n.expr, self);
+                } else if constexpr (std::is_same_v<T, hir::IfExpr>) {
+                    if (n.condition) self(*n.condition, self);
+                    if (n.thenBranch) self(*n.thenBranch, self);
+                    if (n.elseBranch) self(*n.elseBranch, self);
+                } else if constexpr (std::is_same_v<T, hir::ContractPredExpr>) {
+                    for (const auto &a : n.args) {
+                        if (a) self(*a, self);
+                    }
+                } else if constexpr (std::is_same_v<T, hir::ForallExpr>) {
+                    if (n.start) self(*n.start, self);
+                    if (n.end) self(*n.end, self);
+                    if (n.body) self(*n.body, self);
+                } else if constexpr (std::is_same_v<T, hir::ProofAssertExpr>) {
+                    if (n.condition) self(*n.condition, self);
+                } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                    for (const auto &st : n.stmts) {
+                        if (const auto *bs = std::get_if<hir::BindingStmt>(&st.node)) {
+                            if (bs->init) self(*bs->init, self);
+                        } else if (const auto *es = std::get_if<hir::ExprStmt>(&st.node)) {
+                            if (es->expr) self(*es->expr, self);
+                        } else {
+                            diags_.error("E6009",
+                                         std::string("contract '@") + attrName +
+                                             "' cannot contain 'defer'",
+                                         st.span);
+                            ok = false;
+                        }
+                    }
+                    if (n.tail) self(*n.tail, self);
+                }
+            },
+            cur.node);
+    };
+    walk(expr, walk);
+    return ok;
+}
+
+void SemanticAnalyzer::checkFnContracts(const ast::FnDecl &astFn, hir::Function &hirFn) {
+    const auto savedUsage = localUsage_;
+    const auto savedMoved = localMovedAt_;
+
+    for (const auto &h : astFn.hints) {
+        if (h.name == "requires") {
+            if (!h.exprArg) continue;
+            ++contractExprDepth_;
+            auto e = checkExpr(*h.exprArg, TypeRegistry::kBool);
+            --contractExprDepth_;
+            if (!program_.types.isError(e->type) && !program_.types.isBool(e->type)) {
+                diags_.error("E6009",
+                             "'@requires(...)' condition must have type 'bool', found '" +
+                                 program_.types.format(e->type) + "'",
+                             e->span);
+                continue;
+            }
+            if (checkContractExprPure(*e, "requires")) {
+                hirFn.requiresContracts.push_back(std::move(e));
+            }
+        } else if (h.name == "ensures") {
+            if (!h.exprArg) continue;
+            pushScope();
+            if (hirFn.ensuresResultLocal == hir::kInvalidLocalId) {
+                hirFn.ensuresResultLocal =
+                    declareLocal("result", hirFn.returnType, false, false, 0, h.span);
+                localUsage_[hirFn.ensuresResultLocal].read = true;
+            } else {
+                scopes_.back()["result"] = hirFn.ensuresResultLocal;
+            }
+            ++contractExprDepth_;
+            const bool prevEns = inEnsuresContract_;
+            inEnsuresContract_ = true;
+            auto e = checkExpr(*h.exprArg, TypeRegistry::kBool);
+            inEnsuresContract_ = prevEns;
+            --contractExprDepth_;
+            popScope();
+            if (!program_.types.isError(e->type) && !program_.types.isBool(e->type)) {
+                diags_.error("E6009",
+                             "'@ensures(...)' condition must have type 'bool', found '" +
+                                 program_.types.format(e->type) + "'",
+                             e->span);
+                continue;
+            }
+            if (checkContractExprPure(*e, "ensures")) {
+                hirFn.ensuresContracts.push_back(std::move(e));
+            }
+        }
+    }
+
+    // Restore usage/move state for original parameter locals so contracts don't alter move/unused
+    // tracking on the function body.
+    for (size_t i = 0; i < savedUsage.size() && i < localUsage_.size(); ++i) {
+        localUsage_[i] = savedUsage[i];
+    }
+    for (size_t i = 0; i < savedMoved.size() && i < localMovedAt_.size(); ++i) {
+        localMovedAt_[i] = savedMoved[i];
+    }
+    if (hirFn.ensuresResultLocal != hir::kInvalidLocalId &&
+        hirFn.ensuresResultLocal < localUsage_.size()) {
+        localUsage_[hirFn.ensuresResultLocal].read = true;
+    }
+}
+
+void SemanticAnalyzer::checkLoopContracts(const std::vector<ast::HintAttr> &attrs,
+                                          hir::LoopExpr &hirLoop) {
+    if (attrs.empty()) return;
+    const auto savedUsage = localUsage_;
+    const auto savedMoved = localMovedAt_;
+    for (const auto &h : attrs) {
+        if (h.name == "invariant") {
+            if (!h.exprArg) continue;
+            ++contractExprDepth_;
+            auto e = checkExpr(*h.exprArg, TypeRegistry::kBool);
+            --contractExprDepth_;
+            if (!program_.types.isError(e->type) && !program_.types.isBool(e->type)) {
+                diags_.error("E6009",
+                             "'@invariant(...)' condition must have type 'bool', found '" +
+                                 program_.types.format(e->type) + "'",
+                             e->span);
+                continue;
+            }
+            if (checkContractExprPure(*e, "invariant")) {
+                hirLoop.invariants.push_back(std::move(e));
+            }
+        } else if (h.name == "decreases") {
+            if (!h.exprArg) continue;
+            ++contractExprDepth_;
+            auto e = checkExpr(*h.exprArg, TypeRegistry::kI64);
+            --contractExprDepth_;
+            if (!program_.types.isError(e->type) && !program_.types.isConcreteInt(e->type)) {
+                diags_.error("E6009",
+                             "'@decreases(...)' measure must have an integer type, found '" +
+                                 program_.types.format(e->type) + "'",
+                             e->span);
+                continue;
+            }
+            if (checkContractExprPure(*e, "decreases")) {
+                hirLoop.decreases.push_back(std::move(e));
+            }
+        }
+    }
+    for (size_t i = 0; i < savedUsage.size() && i < localUsage_.size(); ++i) {
+        localUsage_[i] = savedUsage[i];
+    }
+    for (size_t i = 0; i < savedMoved.size() && i < localMovedAt_.size(); ++i) {
+        localMovedAt_[i] = savedMoved[i];
+    }
 }
 
 hir::ExprPtr SemanticAnalyzer::checkIf(const ast::IfExpr &ifExpr, Span span,
@@ -11647,9 +12756,13 @@ hir::ExprPtr SemanticAnalyzer::checkLoop(const ast::LoopExpr &loopExpr, Span spa
 
     hir::LoopHints lHints =
         loopExpr.hints.empty() ? hir::LoopHints{} : lowerLoopHints(loopExpr.hints, diags_);
+    hir::LoopExpr hirLoop{loopId, std::move(hirCond), std::move(hirBody),
+                          hir::ParallelKind::Unknown, std::nullopt, std::move(lHints), {}, {}};
+    if (!loopExpr.hints.empty()) {
+        checkLoopContracts(loopExpr.hints, hirLoop);
+    }
     return std::make_unique<hir::Expr>(hir::Expr{
-        hir::LoopExpr{loopId, std::move(hirCond), std::move(hirBody),
-                      hir::ParallelKind::Unknown, std::nullopt, std::move(lHints)},
+        std::move(hirLoop),
         resultTy,
         span,
     });
@@ -12260,7 +13373,7 @@ hir::ExprPtr SemanticAnalyzer::checkAsm(const ast::AsmExpr &asmExpr, Span span) 
         diags_.error("E2051", "'asm' block supports at most one 'out(...)' operand",
                      asmExpr.outputs[1].span,
                      {DiagnosticNote{"first output operand declared here", asmExpr.outputs[0].span}},
-                     {"pass '--allow-unsafe-lowlevel' to enable multi-output 'asm' blocks"});
+                     {"pass '--unsafe' to enable multi-output 'asm' blocks"});
         hadError = true;
     }
 
@@ -12892,9 +14005,13 @@ hir::ExprPtr SemanticAnalyzer::checkForExpr(const ast::ForExpr &fe, Span span) {
                                             std::move(stepStmts));
         hir::LoopHints lHints =
             fe.hints.empty() ? hir::LoopHints{} : lowerLoopHints(fe.hints, diags_);
+        hir::LoopExpr hirLoop{loopId, std::move(condExpr), std::move(bodyExpr),
+                              hir::ParallelKind::Unknown, std::nullopt, std::move(lHints), {}, {}};
+        if (!fe.hints.empty()) {
+            checkLoopContracts(fe.hints, hirLoop);
+        }
         auto loopNode = std::make_unique<hir::Expr>(hir::Expr{
-            hir::LoopExpr{loopId, std::move(condExpr), std::move(bodyExpr),
-                          hir::ParallelKind::Unknown, std::nullopt, std::move(lHints)},
+            std::move(hirLoop),
             TypeRegistry::kUnit,
             span,
         });
@@ -13040,9 +14157,13 @@ hir::ExprPtr SemanticAnalyzer::checkForExpr(const ast::ForExpr &fe, Span span) {
                                                 std::move(stepStmts));
             hir::LoopHints lHints =
                 fe.hints.empty() ? hir::LoopHints{} : lowerLoopHints(fe.hints, diags_);
+            hir::LoopExpr hirLoop{loopId, std::move(condExpr), std::move(bodyExpr),
+                                  hir::ParallelKind::Unknown, std::nullopt, std::move(lHints), {}, {}};
+            if (!fe.hints.empty()) {
+                checkLoopContracts(fe.hints, hirLoop);
+            }
             auto loopNode = std::make_unique<hir::Expr>(hir::Expr{
-                hir::LoopExpr{loopId, std::move(condExpr), std::move(bodyExpr),
-                              hir::ParallelKind::Unknown, std::nullopt, std::move(lHints)},
+                std::move(hirLoop),
                 TypeRegistry::kUnit,
                 span,
             });
@@ -13164,9 +14285,13 @@ hir::ExprPtr SemanticAnalyzer::checkForExpr(const ast::ForExpr &fe, Span span) {
         auto bodyExpr = checkForBodyWithVar(loopId, varTy, std::move(varInit), std::move(stepStmts));
         hir::LoopHints lHints =
             fe.hints.empty() ? hir::LoopHints{} : lowerLoopHints(fe.hints, diags_);
+        hir::LoopExpr hirLoop{loopId, std::move(condExpr), std::move(bodyExpr),
+                              hir::ParallelKind::Unknown, std::nullopt, std::move(lHints), {}, {}};
+        if (!fe.hints.empty()) {
+            checkLoopContracts(fe.hints, hirLoop);
+        }
         auto loopNode = std::make_unique<hir::Expr>(hir::Expr{
-            hir::LoopExpr{loopId, std::move(condExpr), std::move(bodyExpr),
-                          hir::ParallelKind::Unknown, std::nullopt, std::move(lHints)},
+            std::move(hirLoop),
             TypeRegistry::kUnit,
             span,
         });
@@ -13316,9 +14441,13 @@ hir::ExprPtr SemanticAnalyzer::checkForExpr(const ast::ForExpr &fe, Span span) {
                     hir::Expr{std::move(wm), TypeRegistry::kUnit, span});
                 hir::LoopHints lHints =
                     fe.hints.empty() ? hir::LoopHints{} : lowerLoopHints(fe.hints, diags_);
+                hir::LoopExpr hirLoop{loopId, nullptr, std::move(matchExpr),
+                                      hir::ParallelKind::Unknown, std::nullopt, std::move(lHints), {}, {}};
+                if (!fe.hints.empty()) {
+                    checkLoopContracts(fe.hints, hirLoop);
+                }
                 auto loopNode = std::make_unique<hir::Expr>(hir::Expr{
-                    hir::LoopExpr{loopId, nullptr, std::move(matchExpr),
-                                  hir::ParallelKind::Unknown, std::nullopt, std::move(lHints)},
+                    std::move(hirLoop),
                     TypeRegistry::kUnit,
                     span,
                 });
@@ -13852,6 +14981,14 @@ hir::ExprPtr SemanticAnalyzer::checkClosureExpr(const ast::ClosureExpr &cl, Span
                     for (const auto &io : n.inouts) {
                         if (io.value) self(*io.value, bound, self);
                     }
+                } else if constexpr (std::is_same_v<N, ast::ProofAssertExpr>) {
+                    if (n.condition) self(*n.condition, bound, self);
+                } else if constexpr (std::is_same_v<N, ast::ForallExpr>) {
+                    if (n.start) self(*n.start, bound, self);
+                    if (n.end) self(*n.end, bound, self);
+                    auto inner = bound;
+                    inner.insert(n.varName);
+                    if (n.body) self(*n.body, inner, self);
                 }
             },
             e.node);
@@ -15120,7 +16257,7 @@ std::optional<hir::ExprPtr> SemanticAnalyzer::tryCheckBuiltinIntrinsic(
     if (name == "__stag_pow_f64") return checkFloatMath(hir::IntrinsicKind::MathPow, TypeRegistry::kF64, 2);
 
     // =========================================================================
-    // Low-level opt-in hardware & systems intrinsics (--allow-unsafe-lowlevel)
+    // Low-level opt-in hardware & systems intrinsics (--unsafe)
     // =========================================================================
 
     // 1. Raw unaligned / volatile / non-temporal memory access

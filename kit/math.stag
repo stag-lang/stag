@@ -12,12 +12,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Stag Standard Kit: integer and floating-point math utilities backed by native
 // hardware LLVM math intrinsics and pure IEEE-754 operations.
-pub const PI: f64 = 3.1415926535897931
-pub const TAU: f64 = 6.2831853071795862
-pub const E: f64 = 2.7182818284590451
+pub const PI: f64 = 3.141592653589793
+pub const TAU: f64 = 6.283185307179586
+pub const E: f64 = 2.718281828459045
 pub const SQRT2: f64 = 1.4142135623730951
 
 extern func tan(x: f64) -> f64
@@ -34,53 +33,70 @@ pub const func min_i64(a: i64, b: i64) -> i64 = if a < b then a else b
 
 pub const func max_i64(a: i64, b: i64) -> i64 = if a > b then a else b
 
-pub const func clamp_i64(x: i64, lo: i64, hi: i64) -> i64:
-    if x < lo:
+pub const func clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
         lo
-    elif x > hi:
+    } elif x > hi {
         hi
-    else:
+    } else {
         x
+    }
+}
 
-pub const func gcd_i64(a: i64, b: i64) -> i64:
+pub const func gcd_i64(a: i64, b: i64) -> i64 {
     var x = abs_i64(a)
     var y = abs_i64(b)
-    while y != 0:
+    while y != 0 {
         r := x % y
         x = y
         y = r
+    }
     x
+}
 
-pub const func lcm_i64(a: i64, b: i64) -> i64:
-    if a == 0 || b == 0:
+pub const func lcm_i64(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 {
         return 0
-    abs_i64(a / gcd_i64(a, b) * b)
+    }
+    g := gcd_i64(a, b)
+    if g <= 0 {
+        return 0
+    }
+    abs_i64(a / g * b)
+}
 
-pub const func pow_i64(base: i64, exp_val: i64) -> i64:
-    if exp_val < 0:
+pub const func pow_i64(base: i64, exp_val: i64) -> i64 {
+    if exp_val < 0 {
         return 0
+    }
     var result: i64 = 1
     var b = base
     var e = exp_val
-    while e > 0:
-        if e & 1 != 0:
+    while e > 0 {
+        if e & 1 != 0 {
             result *= b
+        }
         e >>= 1
-        if e > 0:
+        if e > 0 {
             b *= b
+        }
+    }
     result
+}
 
 pub const func min_f64(a: f64, b: f64) -> f64 = if a < b then a else b
 
 pub const func max_f64(a: f64, b: f64) -> f64 = if a > b then a else b
 
-pub const func clamp_f64(x: f64, lo: f64, hi: f64) -> f64:
-    if x < lo:
+pub const func clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
         lo
-    elif x > hi:
+    } elif x > hi {
         hi
-    else:
+    } else {
         x
+    }
+}
 
 pub const func lerp_f64(a: f64, b: f64, t: f64) -> f64 = a + (b - a) * t
 

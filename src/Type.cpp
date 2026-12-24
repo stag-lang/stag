@@ -226,7 +226,7 @@ void TypeRegistry::setChoiceVariants(ChoiceId id, std::vector<ChoiceVariantInfo>
 
 void TypeRegistry::computeAggregateLayoutFlags() {
     for (auto &rec : records_) {
-        rec.isZeroSized = !rec.isOpaque;
+        rec.isZeroSized = !rec.isOpaque && !(rec.hasExplicitCLayout && rec.cSizeBytes > 0);
     }
     bool changed = true;
     while (changed) {

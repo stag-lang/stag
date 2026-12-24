@@ -1,0 +1,8 @@
+{
+  "semicolons": "optional",
+  "indent_width": 4,
+  "indent_style": "spaces",
+  "no_trailing_whitespace": true,
+  "require_final_newline": true,
+  "enforce": true
+}

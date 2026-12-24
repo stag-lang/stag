@@ -15,6 +15,7 @@
 
 #include "TestFramework.hpp"
 #include "stag/BuildCache.hpp"
+#include "stag/Z3MemoryVerifier.hpp"
 
 #include <llvm/Support/Program.h>
 
@@ -106,7 +107,7 @@ bool compileAndRun(const std::string &name, const std::string &source, const std
 
     const RunOutput comp = runProcess(
         STAGC_EXECUTABLE_PATH,
-        {srcPath.string(), optFlag, "--no-color", "-o", exePath.string()},
+        {srcPath.string(), "--allow-legacy-blocks", optFlag, "--no-color", "-o", exePath.string()},
         compileLog);
     if (comp.exitCode != 0) {
         std::cerr << "Compilation failed for " << name << " (" << optFlag << "):\n"
@@ -645,7 +646,7 @@ func main() -> i32:
 
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {(tmpDir / "app" / "main.stag").string(), "-I", (tmpDir / "lib").string(), optFlag,
+            {"--allow-legacy-blocks", (tmpDir / "app" / "main.stag").string(), "-I", (tmpDir / "lib").string(), optFlag,
              "--no-color", "-o", exePath.string()},
             compLog);
         STAG_CHECK_EQ(comp.exitCode, 0);
@@ -679,13 +680,13 @@ func add(a: i64, b: i64) -> i64 = a + b
 )STAG";
     }
 
-    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {srcPath.string(), "--verify-only"}, logPath).exitCode, 0);
-    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {srcPath.string(), "--emit=tokens"}, logPath).exitCode, 0);
-    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {srcPath.string(), "--emit=ast"}, logPath).exitCode, 0);
-    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {srcPath.string(), "--emit=hir"}, logPath).exitCode, 0);
-    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {srcPath.string(), "--emit=ir", "-O2", "-o", outIr.string()}, logPath).exitCode, 0);
-    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {srcPath.string(), "--emit=asm", "-O2", "-o", outAsm.string()}, logPath).exitCode, 0);
-    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {srcPath.string(), "--emit=obj", "-O2", "-o", outObj.string()}, logPath).exitCode, 0);
+    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", srcPath.string(), "--verify-only"}, logPath).exitCode, 0);
+    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", srcPath.string(), "--emit=tokens"}, logPath).exitCode, 0);
+    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", srcPath.string(), "--emit=ast"}, logPath).exitCode, 0);
+    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", srcPath.string(), "--emit=hir"}, logPath).exitCode, 0);
+    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", srcPath.string(), "--emit=ir", "-O2", "-o", outIr.string()}, logPath).exitCode, 0);
+    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", srcPath.string(), "--emit=asm", "-O2", "-o", outAsm.string()}, logPath).exitCode, 0);
+    STAG_CHECK_EQ(runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", srcPath.string(), "--emit=obj", "-O2", "-o", outObj.string()}, logPath).exitCode, 0);
 
     STAG_CHECK(fs::exists(outIr) && fs::file_size(outIr) > 0);
     STAG_CHECK(fs::exists(outAsm) && fs::file_size(outAsm) > 0);
@@ -1057,7 +1058,7 @@ func main() -> i32:
 
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {stagSrcPath.string(), cObjPath.string(), optFlag, "--no-color", "-o", exePath.string()},
+            {"--allow-legacy-blocks", stagSrcPath.string(), cObjPath.string(), optFlag, "--no-color", "-o", exePath.string()},
             compLog);
         STAG_CHECK_EQ(comp.exitCode, 0);
         if (comp.exitCode != 0) {
@@ -1407,7 +1408,7 @@ func main() -> i32:
 
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {stagSrcPath.string(), cObjPath.string(), optFlag, "--no-color", "-o", exePath.string()},
+            {"--allow-legacy-blocks", stagSrcPath.string(), cObjPath.string(), optFlag, "--no-color", "-o", exePath.string()},
             compLog);
         STAG_CHECK_EQ(comp.exitCode, 0);
         if (comp.exitCode != 0) {
@@ -1735,7 +1736,7 @@ func main() -> i32:
         const fs::path runLog = tmpDir / ("run_" + optFlag + ".log");
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {mainPath.string(), "-I", tmpDir.string(), optFlag, "--no-color", "-o", exePath.string()},
+            {"--allow-legacy-blocks", mainPath.string(), "-I", tmpDir.string(), optFlag, "--no-color", "-o", exePath.string()},
             compLog);
         STAG_CHECK_EQ(comp.exitCode, 0);
         if (comp.exitCode != 0) {
@@ -1936,7 +1937,7 @@ func main() -> i32:
         const fs::path runLog = tmpDir / ("run_" + optFlag + ".log");
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {mainPath.string(), "-I", tmpDir.string(), optFlag, "-g", "--no-color", "-o",
+            {"--allow-legacy-blocks", mainPath.string(), "-I", tmpDir.string(), optFlag, "-g", "--no-color", "-o",
              exePath.string()},
             compLog);
         STAG_CHECK_EQ(comp.exitCode, 0);
@@ -1973,7 +1974,7 @@ STAG_TEST(e2e_phase8_debug_info_and_runtime_safety_traps) {
             std::ofstream ofs(srcPath, std::ios::binary);
             ofs << src;
         }
-        std::vector<std::string> args = {srcPath.string(), "--no-color", "-o", exePath.string()};
+        std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "--no-color", "-o", exePath.string()};
         for (const auto &f : extraFlags) args.push_back(f);
         const RunOutput comp = runProcess(STAGC_EXECUTABLE_PATH, args, compLog);
         if (comp.exitCode != 0) {
@@ -2912,13 +2913,14 @@ use kit.list (List)
 use kit.text (Text)
 use kit.table (Table)
 
-func main() -> i32:
+func main() -> i32 {
     var tbl = Table[Text, i64].new()
     _ := tbl.set(Text.from_str("answer"), 42)
     var xs = List[i64].new()
     k := Text.from_str("answer")
     xs.push(*tbl.get(&k).unwrap())
     xs[0] as i32
+}
 )STAG";
     }
 
@@ -3166,7 +3168,7 @@ func main(argv: []str) -> i32:
 
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {srcPath.string(), opt, "--no-color", "-o", exePath.string()},
+            {"--allow-legacy-blocks", srcPath.string(), opt, "--no-color", "-o", exePath.string()},
             compLog);
         if (comp.exitCode != 0) {
             std::cerr << "CLI args compile failed (" << opt << "):\n" << comp.stdoutText << "\n";
@@ -3401,7 +3403,7 @@ test "pass_early_return_drop":
 
     // 2a. Full isolated run: 3 passed, 4 failed (ALL 7 tests execute despite 3 hardware traps!)
     const RunOutput fullRun =
-        runProcess(STAGC_EXECUTABLE_PATH, {"--test", "--no-color", tortureFile.string()},
+        runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--test", "--no-color", tortureFile.string()},
                    tmpDir / "full.log");
     STAG_CHECK_EQ(fullRun.exitCode, 1);
     STAG_CHECK(fullRun.stdoutText.find("[PASS] pass_1_mutates_static") != std::string::npos);
@@ -3416,7 +3418,7 @@ test "pass_early_return_drop":
 
     // 2b. `--filter pass_` runs only the 3 passing tests and exits 0!
     const RunOutput filterRun = runProcess(
-        STAGC_EXECUTABLE_PATH, {"--test", "--filter", "pass_", "--no-color", tortureFile.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--test", "--filter", "pass_", "--no-color", tortureFile.string()},
         tmpDir / "filter.log");
     STAG_CHECK_EQ(filterRun.exitCode, 0);
     STAG_CHECK(filterRun.stdoutText.find("Summary: 3 passed, 0 failed, 4 filtered (total 7)") !=
@@ -3424,7 +3426,7 @@ test "pass_early_return_drop":
 
     // 2c. `--list` lists all 7 tests without running!
     const RunOutput listRun = runProcess(
-        STAGC_EXECUTABLE_PATH, {"--test", "--list", "--no-color", tortureFile.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--test", "--list", "--no-color", tortureFile.string()},
         tmpDir / "list.log");
     STAG_CHECK_EQ(listRun.exitCode, 0);
     STAG_CHECK(listRun.stdoutText.find("pass_1_mutates_static") != std::string::npos);
@@ -3433,7 +3435,7 @@ test "pass_early_return_drop":
 
     // 2d. `--fail-fast` stops right after `trap_explicit` (1 passed, 1 failed)!
     const RunOutput fastRun = runProcess(
-        STAGC_EXECUTABLE_PATH, {"--test", "--fail-fast", "--no-color", tortureFile.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--test", "--fail-fast", "--no-color", tortureFile.string()},
         tmpDir / "failfast.log");
     STAG_CHECK_EQ(fastRun.exitCode, 1);
     STAG_CHECK(fastRun.stdoutText.find("Summary: 1 passed, 1 failed (total 7)") != std::string::npos);
@@ -3453,7 +3455,7 @@ test "legacy file supports unified test blocks":
 )";
     }
     const RunOutput legacyTestRun =
-        runProcess(STAGC_EXECUTABLE_PATH, {"--test", "--no-color", legacyTestFile.string()},
+        runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--test", "--no-color", legacyTestFile.string()},
                    tmpDir / "legacy_test.log");
     STAG_CHECK_EQ(legacyTestRun.exitCode, 0);
     STAG_CHECK(legacyTestRun.stdoutText.find("[PASS] legacy file supports unified test blocks") !=
@@ -3506,7 +3508,7 @@ STAG_TEST(e2e_phase13_single_syntax_inline_methods_pointers_and_fmt_cli) {
 
     // Compile & run BEFORE formatting
     const RunOutput preComp = runProcess(
-        STAGC_EXECUTABLE_PATH, {messyPath.string(), "-O2", "--no-color", "-o", beforeExe.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", messyPath.string(), "-O2", "--no-color", "-o", beforeExe.string()},
         tmpDir / "pre_comp.log");
     STAG_CHECK_EQ(preComp.exitCode, 0);
     const RunOutput preRun = runProcess(beforeExe.string(), {}, tmpDir / "pre_run.log");
@@ -3540,7 +3542,7 @@ STAG_TEST(e2e_phase13_single_syntax_inline_methods_pointers_and_fmt_cli) {
 
     // Compile & run AFTER formatting -> identical exit code 42!
     const RunOutput postComp = runProcess(
-        STAGC_EXECUTABLE_PATH, {messyPath.string(), "-O2", "--no-color", "-o", afterExe.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", messyPath.string(), "-O2", "--no-color", "-o", afterExe.string()},
         tmpDir / "post_comp.log");
     STAG_CHECK_EQ(postComp.exitCode, 0);
     const RunOutput postRun = runProcess(afterExe.string(), {}, tmpDir / "post_run.log");
@@ -3553,7 +3555,7 @@ STAG_TEST(e2e_phase13_single_syntax_inline_methods_pointers_and_fmt_cli) {
         ofs << "fn main() -> i32 { 0 }\n";
     }
     const RunOutput badComp = runProcess(
-        STAGC_EXECUTABLE_PATH, {"--verify-only", "--no-color", badPath.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--verify-only", "--no-color", badPath.string()},
         tmpDir / "bad_comp.log");
     STAG_CHECK(badComp.exitCode != 0);
     STAG_CHECK(badComp.stdoutText.find("E1101") != std::string::npos);
@@ -3683,7 +3685,7 @@ func main() -> i32:
         ofs << src;
     }
     const RunOutput memOut =
-        runProcess(STAGC_EXECUTABLE_PATH, {"--emit=mem", "-o", "-", srcPath.string()},
+        runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--emit=mem", "-o", "-", srcPath.string()},
                    tmpDir / "mem.log");
     STAG_CHECK_EQ(memOut.exitCode, 0);
     STAG_CHECK(memOut.stdoutText.find("noalias writeonly nocapture") != std::string::npos);
@@ -3799,7 +3801,7 @@ func main() -> i32:
 #else
         const fs::path exePath = tmpDir / ("par_" + tag);
 #endif
-        std::vector<std::string> args = {srcPath.string(), "--no-color", "-o", exePath.string()};
+        std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "--no-color", "-o", exePath.string()};
         args.insert(args.end(), extraFlags.begin(), extraFlags.end());
         const RunOutput comp = runProcess(STAGC_EXECUTABLE_PATH, args, tmpDir / (tag + ".c.log"));
         if (comp.exitCode != 0) {
@@ -3830,7 +3832,7 @@ func main() -> i32:
     // Verify `stagc --par=auto --emit=par` CLI report end-to-end
     const RunOutput parRep = runProcess(
         STAGC_EXECUTABLE_PATH,
-        {"--par=auto", "--emit=par", "-o", "-", srcPath.string()},
+        {"--allow-legacy-blocks", "--par=auto", "--emit=par", "-o", "-", srcPath.string()},
         tmpDir / "emit_par.log");
     STAG_CHECK_EQ(parRep.exitCode, 0);
     STAG_CHECK(parRep.stdoutText.find(std::string("Stag Auto-Parallelization Report (v") +
@@ -4022,7 +4024,7 @@ func main() -> i32:
 #else
         const fs::path exePath = tmpDir / ("p16_" + tag);
 #endif
-        std::vector<std::string> args = {srcPath.string(), "--no-color", "-o", exePath.string()};
+        std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "--no-color", "-o", exePath.string()};
         args.insert(args.end(), extraFlags.begin(), extraFlags.end());
         const RunOutput comp = runProcess(STAGC_EXECUTABLE_PATH, args, tmpDir / (tag + ".c.log"));
         if (comp.exitCode != 0) {
@@ -4112,7 +4114,7 @@ STAG_TEST(e2e_phase16_differential_fuzz_seq_vs_par) {
 #else
             const fs::path exePath = tmpDir / ("df_" + std::to_string(idx) + "_" + tag);
 #endif
-            std::vector<std::string> args = {srcPath.string(), "-O2", "--no-color", "-o",
+            std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "-O2", "--no-color", "-o",
                                              exePath.string()};
             args.insert(args.end(), flags.begin(), flags.end());
             const RunOutput c =
@@ -4247,7 +4249,7 @@ STAG_TEST(e2e_phase17_format_json_enforcement_and_fmt_autoconvert) {
     fs::remove_all(tmpDir, ec);
     fs::create_directories(tmpDir, ec);
 
-    const std::string baseProgram = R"STAG(use kit.io (Console)
+    const std::string legacyIndentProg = R"STAG(use kit.io (Console)
 
 record Pair:
     a: i64
@@ -4265,98 +4267,141 @@ func main() -> i32:
     0i32
 )STAG";
 
-    const fs::path indentPath = tmpDir / "prog_indent.stag";
-    const fs::path bracesPath = tmpDir / "prog_braces.stag";
-    const fs::path endPath = tmpDir / "prog_end.stag";
-    const fs::path roundtripPath = tmpDir / "prog_roundtrip.stag";
+    const std::string legacyEndProg = R"STAG(use kit.io (Console)
 
-    const fs::path cfgIndent = tmpDir / "cfg_indent.json";
-    const fs::path cfgBraces = tmpDir / "cfg_braces.json";
-    const fs::path cfgEnd = tmpDir / "cfg_end.json";
+func compute(x: i64, y: i64 = 10) -> i64:
+    if x > 0:
+        return x + y
+    else:
+        return y
+    end
+end
+
+func main() -> i32:
+    val := compute(y=20, x=22)
+    Console.println(f"val={val}".as_str())
+    0i32
+end
+)STAG";
+
+    const fs::path indentPath = tmpDir / "prog_indent.stag";
+    const fs::path endPath = tmpDir / "prog_end.stag";
+    const fs::path migratedIndentPath = tmpDir / "prog_from_indent.stag";
+    const fs::path migratedEndPath = tmpDir / "prog_from_end.stag";
+
+    const fs::path cfgBadIndent = tmpDir / "cfg_bad_indent.json";
+    const fs::path cfgBadEnd = tmpDir / "cfg_bad_end.json";
+    const fs::path cfgClean = tmpDir / "cfg_clean.json";
 
     auto writeText = [](const fs::path &p, const std::string &s) {
         std::ofstream ofs(p, std::ios::binary);
         ofs << s;
     };
 
-    writeText(indentPath, baseProgram);
-    writeText(cfgIndent, R"JSON({
+    writeText(indentPath, legacyIndentProg);
+    writeText(endPath, legacyEndProg);
+    writeText(cfgBadIndent, R"JSON({
         "block_style": "indent",
-        "semicolons": "forbidden",
+        "enforce": true
+    })JSON");
+    writeText(cfgBadEnd, R"JSON({
+        "block_style": "end",
+        "enforce": true
+    })JSON");
+    writeText(cfgClean, R"JSON({
+        "semicolons": "required",
         "indent_width": 4,
         "naming_functions": "snake_case",
         "naming_types": "PascalCase",
         "require_return_type": true,
         "enforce": true
     })JSON");
-    writeText(cfgBraces, R"JSON({
-        "block_style": "braces",
-        "semicolons": "required",
-        "indent_width": 4,
-        "enforce": true
-    })JSON");
-    writeText(cfgEnd, R"JSON({
-        "block_style": "end",
-        "semicolons": "forbidden",
-        "indent_width": 4,
-        "enforce": true
-    })JSON");
 
-    // 1. Compiling indent program against cfgBraces MUST fail with E5001/E5002
+    // 1. Default compilation of legacy indent & end files MUST fail with E1090!
     {
-        const RunOutput bad = runProcess(
-            STAGC_EXECUTABLE_PATH,
-            {indentPath.string(), "--format-config", cfgBraces.string(), "--no-color",
-             "--emit=ir"},
-            tmpDir / "bad_braces.log");
-        STAG_CHECK(bad.exitCode != 0);
-        STAG_CHECK(bad.stdoutText.find("E5001") != std::string::npos);
+        const RunOutput bad1 = runProcess(
+            STAGC_EXECUTABLE_PATH, {indentPath.string(), "--no-color", "--emit=ir"},
+            tmpDir / "reject_indent.log");
+        STAG_CHECK(bad1.exitCode != 0);
+        STAG_CHECK(bad1.stdoutText.find("E1090") != std::string::npos);
+
+        const RunOutput bad2 = runProcess(
+            STAGC_EXECUTABLE_PATH, {endPath.string(), "--no-color", "--emit=ir"},
+            tmpDir / "reject_end.log");
+        STAG_CHECK(bad2.exitCode != 0);
+        STAG_CHECK(bad2.stdoutText.find("E1090") != std::string::npos);
     }
 
-    // 2. Auto-convert indent -> braces + required semicolons via `stagc --fmt-experimental --format-config`
+    // 2. Opt-in `--allow-legacy-blocks` compiles legacy files with warning W1001 and executes cleanly.
     {
-        const RunOutput fmtB = runProcess(
+#ifdef _WIN32
+        const fs::path legExe = tmpDir / "run_legacy.exe";
+#else
+        const fs::path legExe = tmpDir / "run_legacy";
+#endif
+        const RunOutput okLeg = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {"--fmt-experimental", "--format-config", cfgBraces.string(), "-o", bracesPath.string(),
-             indentPath.string()},
-            tmpDir / "fmt_braces.log");
-        STAG_CHECK_EQ(fmtB.exitCode, 0);
-        std::ifstream ifs(bracesPath, std::ios::binary);
+            {indentPath.string(), "--allow-legacy-blocks", "-O2", "--no-color", "-o",
+             legExe.string()},
+            tmpDir / "legacy_ok.log");
+        STAG_CHECK_EQ(okLeg.exitCode, 0);
+        STAG_CHECK(okLeg.stdoutText.find("W1001") != std::string::npos);
+        const RunOutput r = runProcess(legExe.string(), {}, tmpDir / "legacy_run.log");
+        STAG_CHECK_EQ(r.exitCode, 0);
+        STAG_CHECK_EQ(r.stdoutText, std::string("val=42\n"));
+    }
+
+    // 3. `format.json` MUST reject legacy `"block_style": "indent"` / `"end"` with E5000!
+    {
+        const RunOutput r1 = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--fmt-experimental", "--format-config", cfgBadIndent.string(), indentPath.string()},
+            tmpDir / "bad_cfg_indent.log");
+        STAG_CHECK(r1.exitCode != 0);
+        STAG_CHECK(r1.stdoutText.find("E5000") != std::string::npos);
+
+        const RunOutput r2 = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--fmt-experimental", "--format-config", cfgBadEnd.string(), endPath.string()},
+            tmpDir / "bad_cfg_end.log");
+        STAG_CHECK(r2.exitCode != 0);
+        STAG_CHECK(r2.stdoutText.find("E5000") != std::string::npos);
+    }
+
+    // 4. `--fmt-experimental` automatically converts BOTH legacy indent and legacy end files into
+    //    official `{ ... }` brace syntax (and respects cleanliness rules like `semicolons: required`).
+    {
+        const RunOutput fmt1 = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--fmt-experimental", "--format-config", cfgClean.string(), "-o",
+             migratedIndentPath.string(), indentPath.string()},
+            tmpDir / "fmt_from_indent.log");
+        STAG_CHECK_EQ(fmt1.exitCode, 0);
+        std::ifstream ifs(migratedIndentPath, std::ios::binary);
         std::ostringstream ss;
         ss << ifs.rdbuf();
-        const std::string bText = ss.str();
-        STAG_CHECK(bText.find("func compute(") != std::string::npos);
-        STAG_CHECK(bText.find("} else {") != std::string::npos);
-    }
+        const std::string text1 = ss.str();
+        STAG_CHECK(text1.find("func compute(") != std::string::npos);
+        STAG_CHECK(text1.find("} else {") != std::string::npos);
+        STAG_CHECK(text1.find("\nend\n") == std::string::npos);
 
-    // 3. Auto-convert braces -> end + forbidden semicolons
-    {
-        const RunOutput fmtE = runProcess(
+        const RunOutput fmt2 = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {"--fmt-experimental", "--format-config", cfgEnd.string(), "-o", endPath.string(),
-             bracesPath.string()},
-            tmpDir / "fmt_end.log");
-        STAG_CHECK_EQ(fmtE.exitCode, 0);
-        std::ifstream ifs(endPath, std::ios::binary);
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        const std::string eText = ss.str();
-        STAG_CHECK(eText.find("\nend\n") != std::string::npos);
+            {"--fmt-experimental", "--format-config", cfgClean.string(), "-o",
+             migratedEndPath.string(), endPath.string()},
+            tmpDir / "fmt_from_end.log");
+        STAG_CHECK_EQ(fmt2.exitCode, 0);
+        std::ifstream ifs2(migratedEndPath, std::ios::binary);
+        std::ostringstream ss2;
+        ss2 << ifs2.rdbuf();
+        const std::string text2 = ss2.str();
+        STAG_CHECK(text2.find("} else {") != std::string::npos);
+        STAG_CHECK(text2.find("\nend\n") == std::string::npos);
     }
 
-    // 4. Auto-convert end -> indent
-    {
-        const RunOutput fmtI = runProcess(
-            STAGC_EXECUTABLE_PATH,
-            {"--fmt-experimental", "--format-config", cfgIndent.string(), "-o",
-             roundtripPath.string(), endPath.string()},
-            tmpDir / "fmt_indent.log");
-        STAG_CHECK_EQ(fmtI.exitCode, 0);
-    }
-
-    // 5. Compile & run ALL 3 converted variants against their respective format.json configs!
-    auto compileAndRunCfg = [&](const fs::path &srcP, const fs::path &cfgP,
-                                const std::string &tag) -> std::string {
+    // 5. Compile & run BOTH migrated files in STRICT default brace-only mode (NO `--allow-legacy-blocks`)!
+    auto compileAndRunStrict = [&](const fs::path &srcP, const fs::path &cfgP,
+                                   const std::string &tag) -> std::string {
 #ifdef _WIN32
         const fs::path exeP = tmpDir / (tag + ".exe");
 #else
@@ -4364,29 +4409,29 @@ func main() -> i32:
 #endif
         const RunOutput c = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {srcP.string(), "--format-config", cfgP.string(), "-O2", "--no-color", "-o",
-             exeP.string()},
+            {srcP.string(), "--format-config", cfgP.string(), "-O2", "--Werror", "--no-color",
+             "-o", exeP.string()},
             tmpDir / (tag + ".c.log"));
         STAG_CHECK_EQ(c.exitCode, 0);
         const RunOutput r = runProcess(exeP.string(), {}, tmpDir / (tag + ".r.log"));
         STAG_CHECK_EQ(r.exitCode, 0);
         return r.stdoutText;
     };
-    STAG_CHECK_EQ(compileAndRunCfg(bracesPath, cfgBraces, "run_braces"), std::string("val=42\n"));
-    STAG_CHECK_EQ(compileAndRunCfg(endPath, cfgEnd, "run_end"), std::string("val=42\n"));
-    STAG_CHECK_EQ(compileAndRunCfg(roundtripPath, cfgIndent, "run_indent"), std::string("val=42\n"));
+    STAG_CHECK_EQ(compileAndRunStrict(migratedIndentPath, cfgClean, "run_migrated_indent"),
+                  std::string("val=42\n"));
+    STAG_CHECK_EQ(compileAndRunStrict(migratedEndPath, cfgClean, "run_migrated_end"),
+                  std::string("val=42\n"));
 
-    // 6. Auto-discovery of sibling `format.json` when `"enforce": true` (no `--format-config` flag!)
+    // 6. Auto-discovery of sibling cleanliness `format.json` (no `block_style` key needed!)
     {
         const fs::path autoDir = tmpDir / "auto_discover";
         fs::create_directories(autoDir, ec);
         writeText(autoDir / "format.json", R"JSON({
-            "block_style": "indent",
             "naming_functions": "snake_case",
             "enforce": true
         })JSON");
         const fs::path badAuto = autoDir / "bad.stag";
-        writeText(badAuto, "func BadName() -> i32:\n    0i32\nfunc main() -> i32 = BadName()\n");
+        writeText(badAuto, "func BadName() -> i32 {\n    0i32\n}\nfunc main() -> i32 = BadName()\n");
         const RunOutput r = runProcess(
             STAGC_EXECUTABLE_PATH, {badAuto.string(), "--no-color", "--emit=ir"},
             tmpDir / "auto_bad.log");
@@ -4593,7 +4638,7 @@ func main() -> i32:
 #else
         const fs::path exePath = tmpDir / tag;
 #endif
-        std::vector<std::string> args = {srcPath.string(), "--no-color", "-o", exePath.string()};
+        std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "--no-color", "-o", exePath.string()};
         args.insert(args.end(), flags.begin(), flags.end());
         const RunOutput comp = runProcess(STAGC_EXECUTABLE_PATH, args, tmpDir / (tag + ".c.log"));
         if (comp.exitCode != 0) {
@@ -4695,7 +4740,7 @@ STAG_TEST(e2e_phase18_heavy_differential_stress_suite) {
 #else
             const fs::path exePath = tmpDir / ("df18_" + std::to_string(idx) + "_" + tag);
 #endif
-            std::vector<std::string> args = {srcPath.string(), "-O2", "--no-color", "-o",
+            std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "-O2", "--no-color", "-o",
                                              exePath.string()};
             args.insert(args.end(), flags.begin(), flags.end());
             const RunOutput c =
@@ -4767,7 +4812,7 @@ STAG_TEST(e2e_standard_kit_stag_test_suites) {
             if (idx >= jobs.size()) break;
             const KitJob &j = jobs[idx];
             const RunOutput out = runProcess(
-                STAGC_EXECUTABLE_PATH, {"--test", j.opt, "--no-color", j.path.string()},
+                STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--test", j.opt, "--no-color", j.path.string()},
                 tmpDir / (j.name + "_" + std::string(j.opt + 1) + ".log"));
             if (out.exitCode != 0) {
                 std::lock_guard<std::mutex> lock(kitErrMutex);
@@ -4912,7 +4957,7 @@ func main() -> i32:
 #else
         const fs::path exePath = tmpDir / ("reg_" + tag);
 #endif
-        std::vector<std::string> args = {srcPath.string(), "--no-color", "-o", exePath.string()};
+        std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "--no-color", "-o", exePath.string()};
         args.insert(args.end(), flags.begin(), flags.end());
         const RunOutput c = runProcess(STAGC_EXECUTABLE_PATH, args, tmpDir / (tag + ".c.log"));
         STAG_CHECK_EQ(c.exitCode, 0);
@@ -4936,7 +4981,7 @@ func main() -> i32:
             << "    (f)(b = 1, a = 2) as i32\n";
     }
     const RunOutput badRes =
-        runProcess(STAGC_EXECUTABLE_PATH, {"--verify-only", "--no-color", badIndirect.string()},
+        runProcess(STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--verify-only", "--no-color", badIndirect.string()},
                    tmpDir / "bad_indirect.log");
     STAG_CHECK(badRes.exitCode != 0);
     STAG_CHECK(badRes.stdoutText.find("E2151") != std::string::npos);
@@ -5103,7 +5148,7 @@ func main() -> i32:
 #else
         const fs::path exePath = tmpDir / ("v2_" + tag);
 #endif
-        std::vector<std::string> args = {srcPath.string(), "--no-color", "-o", exePath.string()};
+        std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "--no-color", "-o", exePath.string()};
         args.insert(args.end(), flags.begin(), flags.end());
         const RunOutput c = runProcess(STAGC_EXECUTABLE_PATH, args, tmpDir / (tag + ".c.log"));
         STAG_CHECK_EQ(c.exitCode, 0);
@@ -5121,19 +5166,22 @@ func main() -> i32:
     {
         std::ofstream ofs(warnFile, std::ios::binary);
         ofs << "@inline\n"
-            << "func rec(n: i64) -> i64:\n"
-            << "    if n <= 0: return 0\n"
+            << "func rec(n: i64) -> i64 {\n"
+            << "    if n <= 0 {\n"
+            << "        return 0\n"
+            << "    }\n"
             << "    rec(n - 1)\n"
+            << "}\n"
             << "func main() -> i32 = rec(3) as i32\n";
     }
     const RunOutput okWarn = runProcess(
-        STAGC_EXECUTABLE_PATH, {"--verify-only", "--no-color", warnFile.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--verify-only", "--no-color", warnFile.string()},
         tmpDir / "warn_ok.log");
     STAG_CHECK_EQ(okWarn.exitCode, 0);
     STAG_CHECK(okWarn.stdoutText.find("WARN W6001") != std::string::npos);
 
     const RunOutput errWarn = runProcess(
-        STAGC_EXECUTABLE_PATH, {"--verify-only", "--no-color", "--Werror", warnFile.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--verify-only", "--no-color", "--Werror", warnFile.string()},
         tmpDir / "warn_err.log");
     STAG_CHECK(errWarn.exitCode != 0);
     STAG_CHECK(errWarn.stdoutText.find("ERROR W6001") != std::string::npos);
@@ -5141,7 +5189,7 @@ func main() -> i32:
     // Run native Stag `kit/tests/math_tests.stag` suite!
     const fs::path mathTestFile = fs::path(STAG_SOURCE_DIR) / "kit" / "tests" / "math_tests.stag";
     const RunOutput mathRes = runProcess(
-        STAGC_EXECUTABLE_PATH, {"--test", "--no-color", "-O2", "--cpu=native", mathTestFile.string()},
+        STAGC_EXECUTABLE_PATH, {"--allow-legacy-blocks", "--test", "--no-color", "-O2", "--cpu=native", mathTestFile.string()},
         tmpDir / "kit_math_tests.log");
     STAG_CHECK_EQ(mathRes.exitCode, 0);
     STAG_CHECK(mathRes.stdoutText.find("0 failed") != std::string::npos);
@@ -5311,7 +5359,7 @@ func main() -> i32:
 #else
         const fs::path exePath = tmpDir / ("t3_" + tag);
 #endif
-        std::vector<std::string> args = {srcPath.string(), "--no-color", "-o", exePath.string()};
+        std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), "--no-color", "-o", exePath.string()};
         args.insert(args.end(), flags.begin(), flags.end());
         const RunOutput c = runProcess(STAGC_EXECUTABLE_PATH, args, tmpDir / (tag + ".c.log"));
         STAG_CHECK_EQ(c.exitCode, 0);
@@ -5465,7 +5513,7 @@ STAG_TEST(e2e_incremental_cache_and_debug_split) {
     // 1. Cold -O2 build
     const RunOutput c1 = runProcess(
         STAGC_EXECUTABLE_PATH,
-        {"-O2", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+        {"--allow-legacy-blocks", "-O2", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
          "-I", tmpDir.string(), mainPath.string(), "-o", o2ColdExe.string()},
         tmpDir / "c1.log");
     STAG_CHECK_EQ(c1.exitCode, 0);
@@ -5475,7 +5523,7 @@ STAG_TEST(e2e_incremental_cache_and_debug_split) {
     // 2. Warm -O2 build (cache hit + deterministic output)
     const RunOutput c2 = runProcess(
         STAGC_EXECUTABLE_PATH,
-        {"-O2", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+        {"--allow-legacy-blocks", "-O2", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
          "-I", tmpDir.string(), mainPath.string(), "-o", o2WarmExe.string()},
         tmpDir / "c2.log");
     STAG_CHECK_EQ(c2.exitCode, 0);
@@ -5488,7 +5536,7 @@ STAG_TEST(e2e_incremental_cache_and_debug_split) {
     // 3. Cold --debug split-module build
     const RunOutput d1 = runProcess(
         STAGC_EXECUTABLE_PATH,
-        {"--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+        {"--allow-legacy-blocks", "--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
          "-I", tmpDir.string(), mainPath.string(), "-o", dbgColdExe.string()},
         tmpDir / "d1.log");
     STAG_CHECK_EQ(d1.exitCode, 0);
@@ -5499,7 +5547,7 @@ STAG_TEST(e2e_incremental_cache_and_debug_split) {
     // 4. Warm --debug build (full cache hit + deterministic output)
     const RunOutput d2 = runProcess(
         STAGC_EXECUTABLE_PATH,
-        {"--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+        {"--allow-legacy-blocks", "--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
          "-I", tmpDir.string(), mainPath.string(), "-o", dbgWarmExe.string()},
         tmpDir / "d2.log");
     STAG_CHECK_EQ(d2.exitCode, 0);
@@ -5513,7 +5561,7 @@ STAG_TEST(e2e_incremental_cache_and_debug_split) {
     writeHelper(40);
     const RunOutput d3 = runProcess(
         STAGC_EXECUTABLE_PATH,
-        {"--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
+        {"--allow-legacy-blocks", "--debug", "--time-passes", "--no-color", "--cache-dir=" + cacheDir.string(),
          "-I", tmpDir.string(), mainPath.string(), "-o", dbgWarmExe.string()},
         tmpDir / "d3.log");
     STAG_CHECK_EQ(d3.exitCode, 0);
@@ -5637,11 +5685,11 @@ func main() -> i32:
         ofs << src;
     }
 
-    // Verify CLI gate rejects without --allow-unsafe-lowlevel.
+    // Verify CLI gate rejects without --unsafe.
     {
         const RunOutput gate = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {srcPath.string(), "-O0", "--no-color", "-o", (tmpDir / "gate.exe").string()},
+            {"--allow-legacy-blocks", srcPath.string(), "-O0", "--no-color", "-o", (tmpDir / "gate.exe").string()},
             tmpDir / "gate.log");
         STAG_CHECK(gate.exitCode != 0);
         STAG_CHECK(gate.stdoutText.find("E7001") != std::string::npos);
@@ -5655,7 +5703,7 @@ func main() -> i32:
 #endif
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {srcPath.string(), mode, "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+            {"--allow-legacy-blocks", srcPath.string(), mode, "--unsafe", "--no-color", "-o", exePath.string()},
             tmpDir / ("c_" + mode + ".log"));
         if (comp.exitCode != 0) {
             std::cerr << "VM compile failed (" << mode << "):\n" << comp.stdoutText << "\n";
@@ -5803,7 +5851,7 @@ func main() -> i32:
 #endif
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {srcPath.string(), mode, "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+            {"--allow-legacy-blocks", srcPath.string(), mode, "--unsafe", "--no-color", "-o", exePath.string()},
             tmpDir / ("c_" + mode + ".log"));
         if (comp.exitCode != 0) {
             std::cerr << "SIMD compile failed (" << mode << "):\n" << comp.stdoutText << "\n";
@@ -5961,7 +6009,7 @@ func main() -> i32:
 #endif
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {srcPath.string(), mode, "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+            {"--allow-legacy-blocks", srcPath.string(), mode, "--unsafe", "--no-color", "-o", exePath.string()},
             tmpDir / ("c_" + mode + ".log"));
         if (comp.exitCode != 0) {
             std::cerr << "Sys compile failed (" << mode << "):\n" << comp.stdoutText << "\n";
@@ -6166,7 +6214,7 @@ func main() -> i32:
 #endif
         const RunOutput comp = runProcess(
             STAGC_EXECUTABLE_PATH,
-            {srcPath.string(), mode, "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+            {"--allow-legacy-blocks", srcPath.string(), mode, "--unsafe", "--no-color", "-o", exePath.string()},
             tmpDir / ("c_" + mode + ".log"));
         if (comp.exitCode != 0) {
             std::cerr << "Heavy LL compile failed (" << mode << "):\n" << comp.stdoutText << "\n";
@@ -6204,12 +6252,1512 @@ func main() -> i32:
 #endif
     const RunOutput comp = runProcess(
         STAGC_EXECUTABLE_PATH,
-        {srcPath.string(), "-O2", "--allow-unsafe-lowlevel", "--no-color", "-o", exePath.string()},
+        {"--allow-legacy-blocks", srcPath.string(), "-O2", "--unsafe", "--no-color", "-o", exePath.string()},
         tmpDir / "compile.log");
     STAG_REQUIRE(comp.exitCode == 0);
     const RunOutput run = runProcess(exePath.string(), {}, tmpDir / "run.log");
     // Out-of-bounds dispatch index must trap (non-zero exit code) when runtime checks are enabled.
     STAG_CHECK(run.exitCode != 0);
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_z3_memory_verification_cli_and_execution) {
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_z3_mem";
+    std::error_code ec;
+    fs::create_directories(tmpDir, ec);
+
+    const std::string safeSrc = R"STAG(
+use kit.io (Console)
+
+func binary_search(a: []i64, target: i64) -> i64:
+    var lo: i64 = 0
+    var hi: i64 = a.len
+    while lo < hi:
+        mid := lo + (hi - lo) / 2
+        v := a[mid]
+        if v == target:
+            return mid
+        if v < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    return -1
+
+func main() -> i32:
+    zone work:
+        buf := work.alloc[i64](8)
+        for i in 0..8:
+            buf[i] = i * 10
+        idx := binary_search(buf, 50)
+        if idx != 5:
+            return 1i32
+    Console.println("Z3_OK")
+    0i32
+)STAG";
+
+    const fs::path safePath = tmpDir / "safe_z3.stag";
+    {
+        std::ofstream ofs(safePath, std::ios::binary);
+        ofs << safeSrc;
+    }
+
+    if (stag::findZ3Executable().has_value()) {
+        // 1. CLI unified `--verify-memory=z3 --unsafe` check (succeeds on Tier 1 verifiable code)
+        {
+            const RunOutput unified = runProcess(
+                STAGC_EXECUTABLE_PATH,
+                {"--allow-legacy-blocks", safePath.string(), "--verify-memory=z3", "--unsafe", "--emit=mem", "--no-color"},
+                tmpDir / "unified.log");
+            STAG_CHECK_EQ(unified.exitCode, 0);
+            STAG_CHECK(unified.stdoutText.find("Status:       VERIFIED") != std::string::npos);
+        }
+
+        // 2. Compile & execute formally verified binary
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / "safe_z3.exe";
+#else
+        const fs::path exePath = tmpDir / "safe_z3";
+#endif
+        const RunOutput comp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", safePath.string(), "--verify-memory=z3", "-O2", "--no-color", "-o", exePath.string()},
+            tmpDir / "comp.log");
+        if (comp.exitCode != 0) {
+            std::cerr << "Z3 E2E compile failed:\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / "run.log");
+        STAG_CHECK_EQ(run.exitCode, 0);
+        STAG_CHECK(run.stdoutText.find("Z3_OK") != std::string::npos);
+
+        // 3. Emit formal verification certificate (`--emit=mem`)
+        const RunOutput memOut = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", safePath.string(), "--verify-memory=z3", "--emit=mem", "--no-color"},
+            tmpDir / "mem.log");
+        STAG_CHECK_EQ(memOut.exitCode, 0);
+        STAG_CHECK(memOut.stdoutText.find("Status:       VERIFIED") != std::string::npos);
+
+        // 4. Emit SMT-LIB2 transcript (`--emit=smt`)
+        const RunOutput smtOut = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", safePath.string(), "--verify-memory=z3", "--emit=smt", "--no-color"},
+            tmpDir / "smt.log");
+        STAG_CHECK_EQ(smtOut.exitCode, 0);
+        STAG_CHECK(smtOut.stdoutText.find("(check-sat)") != std::string::npos);
+
+        // 5. Reject subtly buggy off-by-one program with E4014 + counterexample
+        const fs::path badPath = tmpDir / "bad_z3.stag";
+        {
+            std::ofstream ofs(badPath, std::ios::binary);
+            ofs << R"STAG(
+func buggy(a: []i64, i: i64) -> i64:
+    if i >= 0 && i <= a.len:
+        return a[i]
+    return 0
+func main() -> i32:
+    0i32
+)STAG";
+        }
+        const RunOutput badOut = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", badPath.string(), "--verify-memory=z3", "--verify-only", "--no-color"},
+            tmpDir / "bad.log");
+        STAG_CHECK(badOut.exitCode != 0);
+        STAG_CHECK(badOut.stdoutText.find("E4014") != std::string::npos);
+        STAG_CHECK(badOut.stdoutText.find("counterexample:") != std::string::npos);
+
+        // 6. Standard Kit + Advanced Theories + Termination + Recursive Contract E2E!
+        const fs::path kitZ3Path = tmpDir / "kit_z3.stag";
+        {
+            std::ofstream ofs(kitZ3Path, std::ios::binary);
+            ofs << R"STAG(
+use kit.io (Console)
+use kit.math
+use kit.text (Text)
+use kit.list (List)
+
+func bsearch_rec(a: []i64, lo: i64, hi: i64, target: i64) -> i64:
+    if lo < 0 || hi > a.len || lo >= hi:
+        return -1
+    mid := lo + (hi - lo) / 2
+    v := a[mid]
+    if v == target:
+        return mid
+    if v < target:
+        return bsearch_rec(a, mid + 1, hi, target)
+    return bsearch_rec(a, lo, mid, target)
+
+func reverse_buf(a: []mut i64):
+    if a.len <= 1:
+        return
+    var l: i64 = 0
+    var r: i64 = a.len - 1
+    while l < r:
+        t := a[l]
+        a[l] = a[r]
+        a[r] = t
+        l += 1
+        r -= 1
+
+func main() -> i32:
+    var xs = List[i64].new()
+    xs.push(math.gcd_i64(48, 18))
+    xs.push(math.clamp_i64(99, 0, 42))
+    tag := Text.from_str("STAG_Z3_KIT")
+    zone z:
+        buf := z.alloc[i64](6)
+        for i in 0..6:
+            buf[i] = i * 5
+        idx := bsearch_rec(buf, 0, buf.len, 15)
+        if idx < 0 || buf[idx] != 15:
+            return 1i32
+        reverse_buf(buf)
+        if buf[0] != 25 || buf[5] != 0:
+            return 2i32
+    if xs.len() != 2 || xs[0] != 6 || xs[1] != 42:
+        return 3i32
+    Console.println(tag.as_str())
+    0i32
+)STAG";
+        }
+#ifdef _WIN32
+        const fs::path kitExePath = tmpDir / "kit_z3.exe";
+#else
+        const fs::path kitExePath = tmpDir / "kit_z3";
+#endif
+        const RunOutput kitComp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", kitZ3Path.string(), "--verify-memory=z3", "--z3-prove-termination", "-O2",
+             "--no-color", "-o", kitExePath.string()},
+            tmpDir / "kit_comp.log");
+        if (kitComp.exitCode != 0) {
+            std::cerr << "Z3 Kit E2E compile failed:\n" << kitComp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(kitComp.exitCode == 0);
+        const RunOutput kitRun = runProcess(kitExePath.string(), {}, tmpDir / "kit_run.log");
+        STAG_CHECK_EQ(kitRun.exitCode, 0);
+        STAG_CHECK(kitRun.stdoutText.find("STAG_Z3_KIT") != std::string::npos);
+
+        // 7. CLI `--z3-strict-overflow` catches unchecked signed addition overflow
+        const fs::path ovfPath = tmpDir / "ovf_z3.stag";
+        {
+            std::ofstream ofs(ovfPath, std::ios::binary);
+            ofs << R"STAG(
+func add_two(a: i64, b: i64) -> i64:
+    return a + b
+func main() -> i32:
+    0i32
+)STAG";
+        }
+        const RunOutput ovfOut = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", ovfPath.string(), "--verify-memory=z3", "--z3-strict-overflow", "--verify-only",
+             "--no-color"},
+            tmpDir / "ovf.log");
+        STAG_CHECK(ovfOut.exitCode != 0);
+        STAG_CHECK(ovfOut.stdoutText.find("E4017") != std::string::npos);
+
+        // 8. Direct Z3 formal verification of pure/safe Standard Kit modules!
+        const fs::path kitDir = fs::path(STAGC_EXECUTABLE_PATH).parent_path().parent_path() / "kit";
+        if (fs::is_directory(kitDir, ec)) {
+            for (const char *mod :
+                 {"alloc.stag", "check.stag", "math.stag", "path.stag", "rand.stag", "sys.stag",
+                  "time.stag"}) {
+                const fs::path modPath = kitDir / mod;
+                if (!fs::is_regular_file(modPath, ec)) continue;
+                const RunOutput kOut = runProcess(
+                    STAGC_EXECUTABLE_PATH,
+                    {"--allow-legacy-blocks", modPath.string(), "--verify-memory=z3", "--emit=mem", "--no-color"},
+                    tmpDir / (std::string("kit_") + mod + ".log"));
+                if (kOut.exitCode != 0) {
+                    std::cerr << "Direct Z3 verification failed on kit/" << mod << ":\n"
+                              << kOut.stdoutText << "\n";
+                }
+                STAG_CHECK_EQ(kOut.exitCode, 0);
+                STAG_CHECK(kOut.stdoutText.find("Status:       VERIFIED") != std::string::npos);
+                STAG_CHECK(kOut.stdoutText.find("0 disproved, 0 unknown") != std::string::npos);
+            }
+        }
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_z3_contracts_trusted_critical_and_shapes) {
+    if (!stag::findZ3Executable().has_value()) {
+        return;
+    }
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_z3_v3_contracts";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    const fs::path srcPath = tmpDir / "z3_v3_e2e.stag";
+    {
+        std::ofstream ofs(srcPath, std::ios::binary);
+        ofs << R"STAG(
+record Node {
+    val: i64
+    next: *mut Node
+}
+
+@requires(n > 0)
+@ensures(result >= 0 && result < n)
+func safe_slot(x: i64, n: i64) -> i64 {
+    if x < 0 {
+        return 0
+    }
+    if x >= n {
+        return n - 1
+    }
+    return x
+}
+
+@trusted
+@requires(n > 0)
+@ensures(result >= 0 && result < n)
+func audited_slot(x: i64, n: i64) -> i64 {
+    return 0
+}
+
+@critical
+func exact_checksum(a: []i64) -> i64 {
+    var unused_guard: i64 = a.len
+    var sum: i64 = 0
+    var i: i64 = 0
+    @invariant(i >= 0 && i <= a.len)
+    @decreases(a.len - i)
+    while i < a.len {
+        sum = sum + a[i]
+        i = i + 1
+    }
+    return sum
+}
+
+func gcd_pos(a0: i64, b0: i64) -> i64 {
+    var x: i64 = a0
+    var y: i64 = b0
+    if x == -9223372036854775807 - 1 || y == -9223372036854775807 - 1 {
+        return 0
+    }
+    while y != 0 {
+        t := x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+func main() -> i32 {
+    arr: [4]i64 := [5, 10, 15, 12]
+    idx := safe_slot(2, 4)
+    aidx := audited_slot(99, 4)
+    var total: i64 = exact_checksum(arr[..])
+    @critical {
+        var pad: i64 = total
+        total = pad + arr[idx] - arr[aidx]
+    }
+    var list_sum: i64 = 0
+    zone z {
+        n1 := z.new(Node { val: 3, next: null })
+        n2 := z.new(Node { val: 4, next: n1 })
+        var cur: *mut Node = n2
+        while cur != null {
+            list_sum = list_sum + cur.val
+            cur = cur.next
+        }
+    }
+    g := gcd_pos(48, 18)
+    @trusted {
+        total = total + list_sum + g
+    }
+    // exact_checksum = 42, + arr[2](15) - arr[0](5) = 52, + list_sum(7) + gcd(6) = 65
+    if total != 65 {
+        return 1i32
+    }
+    0i32
+}
+)STAG";
+    }
+
+    // 1. Check `--emit=mem` shows VERIFIED + 2 audited `@trusted` boundaries
+    const RunOutput memOut = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {"--allow-legacy-blocks", srcPath.string(), "--verify-memory=z3", "--z3-prove-termination", "--emit=mem",
+         "--no-color"},
+        tmpDir / "mem.log");
+    if (memOut.exitCode != 0) {
+        std::cerr << "Z3 v3 E2E --emit=mem failed:\n" << memOut.stdoutText << "\n";
+    }
+    STAG_REQUIRE(memOut.exitCode == 0);
+    STAG_CHECK(memOut.stdoutText.find("Status:       VERIFIED") != std::string::npos);
+    STAG_CHECK(memOut.stdoutText.find("Trusted:      2 audited") != std::string::npos);
+
+    // 2. Check `--emit=ir -O3` emits `optnone` + `noinline` on `exact_checksum` and outlined
+    //    `__stag_critical_main_`, while `gcd_pos` remains optimized!
+    const RunOutput irOut = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {"--allow-legacy-blocks", srcPath.string(), "--verify-memory=z3", "-O3", "--emit=ir", "-o", "-", "--no-color"},
+        tmpDir / "ir.log");
+    STAG_REQUIRE(irOut.exitCode == 0);
+    STAG_CHECK(irOut.stdoutText.find("optnone") != std::string::npos);
+    STAG_CHECK(irOut.stdoutText.find("noinline") != std::string::npos);
+    STAG_CHECK(irOut.stdoutText.find("__stag_critical_main_") != std::string::npos);
+
+    // 3. Compile native binary at -O3 with `--verify-memory=z3 --z3-prove-termination --Werror`
+    //    and execute it!
+#ifdef _WIN32
+    const fs::path exePath = tmpDir / "z3_v3_e2e.exe";
+#else
+    const fs::path exePath = tmpDir / "z3_v3_e2e";
+#endif
+    const RunOutput compOut = runProcess(
+        STAGC_EXECUTABLE_PATH,
+        {"--allow-legacy-blocks", srcPath.string(), "--verify-memory=z3", "--z3-prove-termination", "-O3", "--Werror",
+         "--no-color", "-o", exePath.string()},
+        tmpDir / "comp.log");
+    if (compOut.exitCode != 0) {
+        std::cerr << "Z3 v3 E2E compile failed:\n" << compOut.stdoutText << "\n";
+    }
+    STAG_REQUIRE(compOut.exitCode == 0);
+    const RunOutput runOut = runProcess(exePath.string(), {}, tmpDir / "run.log");
+    STAG_CHECK_EQ(runOut.exitCode, 0);
+
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_unsafe_hints_and_z3_v4_native_execution) {
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_unsafe_hints_z3_v4";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    // Program A: Exhaustive native execution of `--unsafe` features + 100k `@musttail` calls + hints
+    const fs::path unsafeSrc = tmpDir / "unsafe_native.stag";
+    {
+        std::ofstream ofs(unsafeSrc, std::ios::binary);
+        ofs << R"STAG(
+@noinline
+func deep_tail(n: i64, acc: i64) -> i64:
+    if unlikely(n <= 0):
+        return acc
+    @musttail return deep_tail(n - 1, acc + 1)
+
+func vm_run(start: i64) -> i64:
+    var acc: i64 = 0
+    return dispatch start in [@s0, @s1, @s2]:
+        @s0:
+            acc = acc + 10
+            jump 1
+        @s1:
+            t := dispatch_addr(@s2)
+            acc = acc + 20
+            jump_addr(t)
+        @s2:
+            break acc + 12
+
+func noalias_bump(@noalias dst: *mut i64, @restrict src: *i64) -> i64:
+    assume(*src >= 0)
+    v := ptr_read_unaligned(src)
+    ptr_write_unaligned(dst, v * 3)
+    return ptr_read_volatile(dst)
+
+func main() -> i32:
+    // 1. 100,000-deep @musttail proves O(1) stack!
+    if deep_tail(100000, 0) != 100000:
+        return 1i32
+    // 2. Computed goto dispatch + jump + dispatch_addr + jump_addr -> 42
+    if vm_run(0) != 42:
+        return 2i32
+    // 3. SIMD arithmetic + shuffle + select + bitmask + reduce
+    a := simd_splat[vec[4]i32](10i32)
+    b := simd_from_array([1i32, 2i32, 3i32, 4i32])
+    c := a + b
+    if simd_reduce_add(c) != 50i32:
+        return 3i32
+    m := simd_gt(c, simd_splat[vec[4]i32](12i32))
+    if simd_bitmask(m) != 12u64:
+        return 4i32
+    // 4. Bit-ops + bit_cast + ct_select
+    if bit_popcnt(0xF0F0u64) != 8u64 || bit_rotl(1u64, 4u64) != 16u64:
+        return 5i32
+    if ct_select(true, 42i64, 99i64) != 42:
+        return 6i32
+    // 5. Atomics + fences + secure zero + noalias/unaligned/volatile
+    var atom: i64 = 10
+    _ := atomic_fetch_add(&mut atom, 7)
+    (prev, ok) := atomic_cas(&mut atom, 17, 42)
+    if !ok || prev != 17 || atomic_load_acquire(&atom) != 42:
+        return 7i32
+    var dst: i64 = 0
+    src: i64 := 14
+    if noalias_bump(&mut dst, &src) != 42:
+        return 8i32
+    var secret: [8]u8 = [9u8; 8]
+    mem_zero_secure(&mut secret[0], 8)
+    if secret[0] != 0u8 || secret[7] != 0u8:
+        return 9i32
+    0i32
+)STAG";
+    }
+    for (const char *opt : {"-O0", "-O3"}) {
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / (std::string("unsafe_") + opt + ".exe");
+#else
+        const fs::path exePath = tmpDir / (std::string("unsafe_") + opt);
+#endif
+        const RunOutput comp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", unsafeSrc.string(), "--unsafe", opt, "--no-color", "-o", exePath.string()},
+            tmpDir / (std::string("unsafe_comp_") + opt + ".log"));
+        if (comp.exitCode != 0) {
+            std::cerr << "Unsafe native E2E failed (" << opt << "):\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / "unsafe_run.log");
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+
+    // Program B: Z3 v4 deep inference native execution at -O3 (`choice`/`match`, iterative bsearch,
+    // early-break search, ring-buffer masking, narrowing cast)
+    if (stag::findZ3Executable().has_value()) {
+        const fs::path z3Src = tmpDir / "z3_v4_native.stag";
+        {
+            std::ofstream ofs(z3Src, std::ios::binary);
+            ofs << R"STAG(
+choice Opt[T]:
+    None
+    Some(T)
+
+func bsearch_iter(a: []i64, target: i64) -> i64:
+    var lo: i64 = 0
+    var hi: i64 = a.len
+    while lo < hi:
+        mid := lo + (hi - lo) / 2
+        v := a[mid]
+        if v == target:
+            return mid
+        if v < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    return -1
+
+func find_break(a: []i64, target: i64) -> i64:
+    var found: i64 = -1
+    for i in 0..a.len:
+        if a[i] == target:
+            found = i
+            break
+    if found >= 0:
+        return a[found]
+    return -1
+
+func ring_get(buf: []i64, h: i64, cap: i64) -> i64:
+    if cap <= 0 || cap > buf.len:
+        return 0
+    slot := h & (cap - 1)
+    return buf[slot]
+
+func main() -> i32:
+    arr: [4]i64 := [10, 20, 30, 40]
+    if bsearch_iter(arr[..], 30) != 2:
+        return 1i32
+    if find_break(arr[..], 40) != 40:
+        return 2i32
+    if ring_get(arr[..], 13, 4) != 20:
+        return 3i32
+    o := Opt[i64].Some(1)
+    v := match o:
+        case Opt.Some(k): arr[k]
+        case Opt.None: 0
+    if v != 20:
+        return 4i32
+    b: u8 := (7 & 3) as u8
+    if arr[b as i64] != 40:
+        return 5i32
+    0i32
+)STAG";
+        }
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / "z3_v4_native.exe";
+#else
+        const fs::path exePath = tmpDir / "z3_v4_native";
+#endif
+        const RunOutput comp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", z3Src.string(), "--verify-memory=z3", "--z3-prove-termination", "-O3",
+             "--no-color", "-o", exePath.string()},
+            tmpDir / "z3_v4_comp.log");
+        if (comp.exitCode != 0) {
+            std::cerr << "Z3 v4 native E2E failed:\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / "z3_v4_run.log");
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_direct_c_header_import_native) {
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_c_import";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    // 1. Local C header with structs, packed structs, aligned structs, bitfields, anonymous
+    //    unions/structs, enums, #define expression macros, typedefs, GNU attributes, AND
+    //    `static inline` C functions (compiled via LLVM bitcode bridge — NO separate .c file!).
+    {
+        std::ofstream hfs(tmpDir / "mylib.h", std::ios::binary);
+        hfs << R"C(
+#ifndef MYLIB_H
+#define MYLIB_H
+#include <stdint.h>
+#include <stddef.h>
+
+#define BASE_OFFSET 10
+#define BIT_FLAGS_MASK ((1u << 4) | 0x05u)
+#define SCALE_FACTOR 2.5
+
+#ifndef CUSTOM_BOOST
+#define CUSTOM_BOOST 0
+#endif
+
+enum OpMode {
+    MODE_NONE = 0,
+    MODE_ADD = 1,
+    MODE_MUL = 2
+};
+
+typedef uint64_t my_u64;
+
+typedef struct __attribute__((packed)) {
+    uint8_t tag;
+    uint32_t value;
+    uint16_t crc;
+} PackedWire;
+
+struct BitReg {
+    unsigned lo : 4;
+    unsigned hi : 4;
+    int delta : 5;
+};
+
+struct TaggedVal {
+    uint8_t kind;
+    union {
+        uint32_t raw;
+        struct {
+            uint16_t a;
+            uint16_t b;
+        };
+    };
+};
+
+static inline int c_inline_mix(int a, int b) __attribute__((const));
+static inline int c_inline_mix(int a, int b) {
+    return a * 3 + b + BASE_OFFSET + CUSTOM_BOOST;
+}
+
+static inline uint32_t c_read_packed_val(const PackedWire *p) __attribute__((nonnull(1)));
+static inline uint32_t c_read_packed_val(const PackedWire *p) {
+    return p->value + p->tag + p->crc;
+}
+
+static inline int c_sum_bitreg(struct BitReg r) {
+    return (int)r.lo + (int)r.hi + r.delta;
+}
+
+static inline uint32_t c_tagged_combine(const struct TaggedVal *tv) __attribute__((nonnull(1)));
+static inline uint32_t c_tagged_combine(const struct TaggedVal *tv) {
+    return (uint32_t)tv->kind + (uint32_t)tv->a + (uint32_t)tv->b + (tv->raw & 0xFFFFu);
+}
+
+#endif
+)C";
+    }
+
+    const fs::path srcPath = tmpDir / "main.stag";
+    {
+        std::ofstream ofs(srcPath, std::ios::binary);
+        ofs << R"STAG(
+use c "mylib.h" as mylib
+use c <math.h> as cmath
+use c <string.h> as cstr
+
+func main() -> i32 {
+    // 1. System C headers: <math.h> and <string.h>
+    root := cmath.sqrt(81.0)
+    if root < 8.99 || root > 9.01 {
+        return 1
+    }
+    s := "stag-lang"
+    if cstr.strlen(s.ptr) != 9u64 {
+        return 2
+    }
+
+    // 2. Macros (including -DCUSTOM_BOOST=7 and expression macro) and enums
+    if mylib.BIT_FLAGS_MASK != 21u32 {
+        return 3
+    }
+    if mylib.MODE_MUL != 2 {
+        return 4
+    }
+    // c_inline_mix(4, 5) = 4*3 + 5 + 10 + 7 = 34
+    if mylib.c_inline_mix(4i32, 5i32) != 34i32 {
+        return 5
+    }
+
+    // 3. Packed struct ABI compatibility between Stag and Clang C inline function!
+    pw := mylib.PackedWire { tag: 3u8, value: 100u32, crc: 7u16 }
+    if mylib.c_read_packed_val(&pw) != 110u32 {
+        return 6
+    }
+
+    // 4. C Bitfields (unsigned + signed + read/write/compound assign + pass to C by value!)
+    var br = mylib.BitReg { lo: 5u32, hi: 9u32, delta: -4i32 }
+    br.lo += 2u32
+    // lo=7, hi=9, delta=-4 => sum = 12
+    if br.lo != 7u32 || br.hi != 9u32 || br.delta != -4i32 {
+        return 7
+    }
+    if mylib.c_sum_bitreg(br) != 12i32 {
+        return 8
+    }
+
+    // 5. Anonymous inner struct + union layout shared with C!
+    tv := mylib.TaggedVal { kind: 2u8, a: 10u16, b: 20u16 }
+    // tv.raw & 0xFFFF == tv.a == 10 => 2 + 10 + 20 + 10 = 42
+    if mylib.c_tagged_combine(&tv) != 42u32 {
+        return 9
+    }
+
+    // 6. C typedef alias
+    big: mylib.my_u64 := 12345u64
+    if big != 12345u64 {
+        return 10
+    }
+
+    return 0
+}
+)STAG";
+    }
+
+    for (const char *optFlag : {"-O0", "-O2"}) {
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / (std::string("c_import_") + (optFlag + 1) + ".exe");
+#else
+        const fs::path exePath = tmpDir / (std::string("c_import_") + (optFlag + 1));
+#endif
+        std::vector<std::string> args = {"--allow-legacy-blocks", srcPath.string(), optFlag, "-DCUSTOM_BOOST=7",
+                                         "--no-color", "-o", exePath.string()};
+#ifndef _WIN32
+        args.push_back("-lm");
+#endif
+        const RunOutput comp =
+            runProcess(STAGC_EXECUTABLE_PATH, args, tmpDir / "c_import_comp.log");
+        if (comp.exitCode != 0) {
+            std::cerr << "Direct C import E2E compile failed (" << optFlag << "):\n"
+                      << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / "c_import_run.log");
+        if (run.exitCode != 0) {
+            std::cerr << "Direct C import E2E run failed (" << optFlag << ") exit=" << run.exitCode
+                      << "\n";
+        }
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+
+    // Also verify `--verify-memory=z3` combined with direct C header import!
+    if (stag::findZ3Executable().has_value()) {
+#ifdef _WIN32
+        const fs::path exeZ3 = tmpDir / "c_import_z3.exe";
+#else
+        const fs::path exeZ3 = tmpDir / "c_import_z3";
+#endif
+        std::vector<std::string> z3Args = {srcPath.string(), "-O2", "-DCUSTOM_BOOST=7",
+                                           "--verify-memory=z3", "--no-color", "-o", exeZ3.string()};
+#ifndef _WIN32
+        z3Args.push_back("-lm");
+#endif
+        const RunOutput compZ3 =
+            runProcess(STAGC_EXECUTABLE_PATH, z3Args, tmpDir / "c_import_z3_comp.log");
+        if (compZ3.exitCode != 0) {
+            std::cerr << "Direct C import + Z3 E2E failed:\n" << compZ3.stdoutText << "\n";
+        }
+        STAG_REQUIRE(compZ3.exitCode == 0);
+        const RunOutput runZ3 = runProcess(exeZ3.string(), {}, tmpDir / "c_import_z3_run.log");
+        STAG_CHECK_EQ(runZ3.exitCode, 0);
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_c_import_stdio_stdlib_qsort_and_real_libs) {
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_c_real_libs";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    // 1. Universal stdlib/stdio/qsort/bitfield64/diamond E2E test (works on all platforms)
+    const fs::path ioPath = tmpDir / "stag_stdio_test.bin";
+    const fs::path stdSrc = tmpDir / "std_c_all.stag";
+    {
+        std::ofstream ofs(stdSrc, std::ios::binary);
+        ofs << R"STAG(
+use c <stdio.h> as stdio
+use c <stdlib.h> as stdlib
+use c <string.h> as cstr
+use c <math.h> as cmath
+
+extern "C" func cmp_i32(a: *u8, b: *u8) -> i32 {
+    va := ptr_read(a as *i32)
+    vb := ptr_read(b as *i32)
+    if va < vb {
+        return -1i32
+    }
+    if va > vb {
+        return 1i32
+    }
+    return 0i32
+}
+
+func main() -> i32 {
+    // 1) qsort with Stag `extern "C"` comparator callback + `void*` coercion!
+    var nums: [6]i32 = [42i32, 7i32, 99i32, -5i32, 13i32, 0i32]
+    stdlib.qsort(&mut nums[0], 6u64, 4u64, cmp_i32)
+    if nums[0] != -5i32 || nums[1] != 0i32 || nums[2] != 7i32 ||
+       nums[3] != 13i32 || nums[4] != 42i32 || nums[5] != 99i32 {
+        return 1
+    }
+
+    // 2) malloc / calloc / realloc / memcpy / memmove / memcmp / free
+    raw := stdlib.calloc(8u64, 4u64)
+    if raw == null {
+        return 2
+    }
+    _ := cstr.memcpy(raw, &nums[0], 24u64)
+    if cstr.memcmp(raw, &nums[0], 24u64) != 0i32 {
+        stdlib.free(raw)
+        return 3
+    }
+    raw2 := stdlib.realloc(raw, 64u64)
+    if raw2 == null {
+        stdlib.free(raw)
+        return 4
+    }
+    if ptr_read(raw2 as *i32) != -5i32 {
+        stdlib.free(raw2)
+        return 5
+    }
+    stdlib.free(raw2)
+
+    // 3) Real <stdio.h> file write, seek, tell, read, verify, remove + snprintf + c_stdout
+    var msg: [64]u8 = [0u8; 64]
+    msg_sl: []mut u8 := msg[..]
+    written := stdio.snprintf(msg_sl.ptr, 64u64, "stag-%d-%d".ptr, nums[4], nums[5])
+    if written <= 0i32 {
+        return 6
+    }
+    fp := stdio.fopen(")STAG" << ioPath.generic_string() << R"STAG(".ptr, "wb".ptr)
+    if fp == null {
+        return 7
+    }
+    nw := stdio.fwrite(msg_sl.ptr, 1u64, written as u64, fp)
+    _ := stdio.fclose(fp)
+    if nw != (written as u64) {
+        return 8
+    }
+
+    fp2 := stdio.fopen(")STAG" << ioPath.generic_string() << R"STAG(".ptr, "rb".ptr)
+    if fp2 == null {
+        return 9
+    }
+    _ := stdio.fseek(fp2, 0, stdio.SEEK_END)
+    fsz := stdio.ftell(fp2)
+    _ := stdio.fseek(fp2, 0, stdio.SEEK_SET)
+    var back: [64]u8 = [0u8; 64]
+    back_sl: []mut u8 := back[..]
+    nr := stdio.fread(back_sl.ptr, 1u64, fsz as u64, fp2)
+    _ := stdio.fclose(fp2)
+    _ := stdio.remove(")STAG" << ioPath.generic_string() << R"STAG(".ptr)
+    if nr != (written as u64) {
+        return 10
+    }
+    if cstr.memcmp(msg_sl.ptr, back_sl.ptr, written as u64) != 0i32 {
+        return 11
+    }
+    if cmath.fabs(cmath.sqrt(144.0) - 12.0) > 0.0001 {
+        return 12
+    }
+    return 0
+}
+)STAG";
+    }
+    {
+#ifdef _WIN32
+        const fs::path exePath = tmpDir / "std_c_all.exe";
+#else
+        const fs::path exePath = tmpDir / "std_c_all";
+#endif
+        std::vector<std::string> args = {"--allow-legacy-blocks", stdSrc.string(), "-O2", "--no-color", "-o", exePath.string()};
+#ifndef _WIN32
+        args.push_back("-lm");
+#endif
+        const RunOutput comp = runProcess(STAGC_EXECUTABLE_PATH, args, tmpDir / "std_c_comp.log");
+        if (comp.exitCode != 0) {
+            std::cerr << "std_c_all compile failed:\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(exePath.string(), {}, tmpDir / "std_c_run.log");
+        if (run.exitCode != 0) {
+            std::cerr << "std_c_all run failed exit=" << run.exitCode << "\n";
+        }
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+
+    // 2. Real-world simultaneous multi-library test: SQLite3 + OpenSSL EVP SHA-256 + zlib + stdio!
+    //    Runs automatically when libsqlite3, libcrypto, and libz headers exist on the host.
+#ifdef _WIN32
+    const bool hasRealLibs =
+        fs::exists("C:/msys64/ucrt64/include/sqlite3.h") &&
+        fs::exists("C:/msys64/ucrt64/include/openssl/evp.h") &&
+        fs::exists("C:/msys64/ucrt64/include/zlib.h");
+#else
+    const bool hasRealLibs =
+        fs::exists("/usr/include/sqlite3.h") &&
+        fs::exists("/usr/include/openssl/evp.h") &&
+        fs::exists("/usr/include/zlib.h");
+#endif
+    if (hasRealLibs) {
+        const fs::path multiSrc = tmpDir / "multi_libs.stag";
+        {
+            std::ofstream ofs(multiSrc, std::ios::binary);
+            ofs << R"STAG(
+use c <sqlite3.h> as sql
+use c <openssl/evp.h> as evp
+use c <openssl/sha.h> as sha
+use c <zlib.h> as z
+use c <stdio.h> as stdio
+use c <stdlib.h> as stdlib
+use c <string.h> as cstr
+
+func main() -> i32 {
+    // A) SQLite3 in-memory DB: open, CREATE TABLE, prepared INSERT, SELECT + verify!
+    var db: *mut sql.sqlite3 = null
+    if sql.sqlite3_open(":memory:".ptr, &mut db) != sql.SQLITE_OK || db == null {
+        return 20
+    }
+    var errmsg: *mut u8 = null
+    if sql.sqlite3_exec(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, digest BLOB, crc INTEGER, zdata BLOB);".ptr,
+                        null, null, &mut errmsg) != sql.SQLITE_OK {
+        sql.sqlite3_close(db)
+        return 21
+    }
+
+    // B) OpenSSL EVP SHA-256 + direct SHA256 cross-check
+    payload := "Stag direct libclang C module import with SQLite3 + OpenSSL + zlib!"
+    var digest1: [32]u8 = [0u8; 32]
+    d1_sl: []mut u8 := digest1[..]
+    var d1_len: u32 = 0u32
+    ctx := evp.EVP_MD_CTX_new()
+    if ctx == null {
+        sql.sqlite3_close(db)
+        return 22
+    }
+    if evp.EVP_DigestInit_ex(ctx, evp.EVP_sha256(), null) != 1i32 ||
+       evp.EVP_DigestUpdate(ctx, payload.ptr, payload.len as u64) != 1i32 ||
+       evp.EVP_DigestFinal_ex(ctx, d1_sl.ptr, &mut d1_len) != 1i32 {
+        evp.EVP_MD_CTX_free(ctx)
+        sql.sqlite3_close(db)
+        return 23
+    }
+    evp.EVP_MD_CTX_free(ctx)
+    if d1_len != (sha.SHA256_DIGEST_LENGTH as u32) {
+        sql.sqlite3_close(db)
+        return 24
+    }
+    var digest2: [32]u8 = [0u8; 32]
+    d2_sl: []mut u8 := digest2[..]
+    _ := sha.SHA256(payload.ptr, payload.len as u64, d2_sl.ptr)
+    if cstr.memcmp(d1_sl.ptr, d2_sl.ptr, 32u64) != 0i32 {
+        sql.sqlite3_close(db)
+        return 25
+    }
+
+    // C) zlib compress2 + uncompress + crc32 round-trip
+    crc := z.crc32(0u32, payload.ptr, payload.len as u32)
+    if crc == 0u32 {
+        sql.sqlite3_close(db)
+        return 26
+    }
+    var comp_buf: [256]u8 = [0u8; 256]
+    comp_sl: []mut u8 := comp_buf[..]
+    var comp_len: z.uLongf = 256
+    if z.compress2(comp_sl.ptr, &mut comp_len, payload.ptr, payload.len as z.uLong, z.Z_BEST_COMPRESSION) != z.Z_OK {
+        sql.sqlite3_close(db)
+        return 27
+    }
+    var decomp_buf: [256]u8 = [0u8; 256]
+    decomp_sl: []mut u8 := decomp_buf[..]
+    var decomp_len: z.uLongf = 256
+    if z.uncompress(decomp_sl.ptr, &mut decomp_len, comp_sl.ptr, comp_len) != z.Z_OK {
+        sql.sqlite3_close(db)
+        return 28
+    }
+    if (decomp_len as i64) != payload.len || cstr.memcmp(decomp_sl.ptr, payload.ptr, payload.len as u64) != 0i32 {
+        sql.sqlite3_close(db)
+        return 29
+    }
+
+    // D) Store OpenSSL SHA-256 digest, zlib CRC32, and compressed blob into SQLite3, query back & verify!
+    var ins: *mut sql.sqlite3_stmt = null
+    if sql.sqlite3_prepare_v2(db, "INSERT INTO items (id, digest, crc, zdata) VALUES (?1, ?2, ?3, ?4);".ptr,
+                              -1i32, &mut ins, null) != sql.SQLITE_OK || ins == null {
+        sql.sqlite3_close(db)
+        return 30
+    }
+    _ := sql.sqlite3_bind_int64(ins, 1i32, 77i64)
+    _ := sql.sqlite3_bind_blob(ins, 2i32, d1_sl.ptr, 32i32, null)
+    _ := sql.sqlite3_bind_int64(ins, 3i32, crc as i64)
+    _ := sql.sqlite3_bind_blob(ins, 4i32, comp_sl.ptr, comp_len as i32, null)
+    if sql.sqlite3_step(ins) != sql.SQLITE_DONE {
+        sql.sqlite3_finalize(ins)
+        sql.sqlite3_close(db)
+        return 31
+    }
+    _ := sql.sqlite3_finalize(ins)
+
+    var sel: *mut sql.sqlite3_stmt = null
+    if sql.sqlite3_prepare_v2(db, "SELECT id, digest, crc, zdata FROM items WHERE id = 77;".ptr,
+                              -1i32, &mut sel, null) != sql.SQLITE_OK || sel == null {
+        sql.sqlite3_close(db)
+        return 32
+    }
+    if sql.sqlite3_step(sel) != sql.SQLITE_ROW {
+        sql.sqlite3_finalize(sel)
+        sql.sqlite3_close(db)
+        return 33
+    }
+    got_id := sql.sqlite3_column_int64(sel, 0i32)
+    got_dig := sql.sqlite3_column_blob(sel, 1i32)
+    got_dig_n := sql.sqlite3_column_bytes(sel, 1i32)
+    got_crc := sql.sqlite3_column_int64(sel, 2i32)
+    got_z := sql.sqlite3_column_blob(sel, 3i32)
+    got_z_n := sql.sqlite3_column_bytes(sel, 3i32)
+    if got_id != 77i64 || got_dig == null || got_dig_n != 32i32 || got_crc != (crc as i64) ||
+       got_z == null || got_z_n != (comp_len as i32) {
+        sql.sqlite3_finalize(sel)
+        sql.sqlite3_close(db)
+        return 34
+    }
+    if cstr.memcmp(got_dig, d1_sl.ptr, 32u64) != 0i32 ||
+       cstr.memcmp(got_z, comp_sl.ptr, comp_len as u64) != 0i32 {
+        sql.sqlite3_finalize(sel)
+        sql.sqlite3_close(db)
+        return 35
+    }
+    _ := sql.sqlite3_finalize(sel)
+    _ := sql.sqlite3_close(db)
+    return 0
+}
+)STAG";
+        }
+#ifdef _WIN32
+        const fs::path multiExe = tmpDir / "multi_libs.exe";
+#else
+        const fs::path multiExe = tmpDir / "multi_libs";
+#endif
+        std::vector<std::string> mArgs = {multiSrc.string(), "-O3", "--no-color",
+                                          "-lsqlite3", "-lcrypto", "-lz",
+                                          "-o", multiExe.string()};
+        const RunOutput comp = runProcess(STAGC_EXECUTABLE_PATH, mArgs, tmpDir / "multi_comp.log");
+        if (comp.exitCode != 0) {
+            std::cerr << "multi_libs compile failed:\n" << comp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(comp.exitCode == 0);
+        const RunOutput run = runProcess(multiExe.string(), {}, tmpDir / "multi_run.log");
+        if (run.exitCode != 0) {
+            std::cerr << "multi_libs run failed exit=" << run.exitCode << "\n";
+        }
+        STAG_CHECK_EQ(run.exitCode, 0);
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_stag_to_c_and_cpp_header_interop) {
+    namespace fs = std::filesystem;
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_cheader_interop";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    const fs::path stagLib = tmpDir / "geomlib.stag";
+    const fs::path objFile = tmpDir /
+#ifdef _WIN32
+                             "geomlib.obj";
+#else
+                             "geomlib.o";
+#endif
+    const fs::path hdrFile = tmpDir / "geomlib.h";
+    {
+        std::ofstream ofs(stagLib, std::ios::binary);
+        ofs << R"STAG(
+pub const LIB_MAGIC: i32 = 2026i32
+pub const LIB_SCALE: f64 = 2.5
+pub const LIB_ENABLED: bool = true
+pub const LIB_NAME: str = "geomlib"
+
+pub static VERSION_NUM: i64 = 102i64
+pub static var CALL_COUNT: i64 = 0i64
+
+pub extern record Vec2 {
+    x: i64
+    y: i64
+}
+
+pub extern record Rect {
+    origin: Vec2
+    w: i64
+    h: i64
+}
+
+pub extern packed record PacketHdr {
+    kind: u8
+    flags: u16
+    seq: u32
+}
+
+pub extern union Word32 {
+    u: u32
+    f: f32
+}
+
+pub extern record Node {
+    val: i64
+    next: *mut Node
+}
+
+pub extern record I64SliceView {
+    ptr: *i64
+    len: i64
+}
+
+pub extern record MutI64SliceView {
+    ptr: *mut i64
+    len: i64
+}
+
+pub extern record ByteSliceView {
+    ptr: *u8
+    len: i64
+}
+
+pub choice Status {
+    Ok
+    Retry
+    Fail
+}
+
+pub choice EvalResult {
+    Val(i64)
+    Coord { px: i32, py: i32 }
+    Empty
+}
+
+extern "C" func rect_area(r: Rect) -> i64 {
+    CALL_COUNT = CALL_COUNT + 1i64
+    return r.w * r.h + r.origin.x + r.origin.y
+}
+
+extern "C" func packet_checksum(p: PacketHdr) -> u32 {
+    return (p.kind as u32) + (p.flags as u32) * 10u32 + p.seq
+}
+
+extern "C" func sum_i64_slice(xs: I64SliceView) -> i64 {
+    if xs.ptr == null || xs.len <= 0i64 { return 0i64 }
+    var acc: i64 = 0
+    for i in 0..xs.len {
+        acc = acc + ptr_read(ptr_offset(xs.ptr, i))
+    }
+    return acc
+}
+
+extern "C" func double_mut_slice(xs: MutI64SliceView) -> i64 {
+    if xs.ptr == null || xs.len <= 0i64 { return 0i64 }
+    var total: i64 = 0
+    for i in 0..xs.len {
+        p := ptr_offset(xs.ptr, i)
+        v := ptr_read(p) * 2i64
+        ptr_write(p, v)
+        total = total + v
+    }
+    return total
+}
+
+extern "C" func count_char_bytes(s: ByteSliceView, ch: u8) -> i64 {
+    if s.ptr == null || s.len <= 0i64 { return 0i64 }
+    var cnt: i64 = 0
+    for i in 0..s.len {
+        if ptr_read(ptr_offset(s.ptr, i)) == ch {
+            cnt = cnt + 1i64
+        }
+    }
+    return cnt
+}
+
+extern "C" func apply_callback(a: i64, b: i64, cb: extern "C" func(i64, i64) -> i64) -> i64 {
+    if cb == null { return 0i64 }
+    return cb(a, b)
+}
+
+extern "C" func walk_nodes(head: *Node) -> i64 {
+    var cur: *Node = head
+    var sum: i64 = 0
+    while cur != null {
+        sum = sum + cur.val
+        cur = cur.next
+    }
+    return sum
+}
+
+extern "C" func union_bits(w: Word32) -> u32 {
+    return w.u
+}
+
+extern "C" func classify_status_code(code: i32) -> i32 {
+    if code == 0i32 { return 0i32 }
+    if code == 1i32 { return 1i32 }
+    return 2i32
+}
+)STAG";
+    }
+
+    // 1. Compile Stag library to native object + generate C/C++ `.h` header in one invocation!
+    std::vector<std::string> stagArgs = {
+        stagLib.string(), "--emit=obj", "-O2", "--no-color",
+        "--emit-c-header=" + hdrFile.string(),
+        "--c-header-prefix=GEOMLIB",
+        "--c-header-namespace=geom",
+        "-o", objFile.string(),
+    };
+    const RunOutput sComp = runProcess(STAGC_EXECUTABLE_PATH, stagArgs, tmpDir / "stag_comp.log");
+    if (sComp.exitCode != 0) {
+        std::cerr << "Stag library + header gen failed:\n" << sComp.stdoutText << "\n";
+    }
+    STAG_REQUIRE(sComp.exitCode == 0);
+    STAG_REQUIRE(fs::exists(objFile));
+    STAG_REQUIRE(fs::exists(hdrFile));
+
+    // 2. Compile & execute a STRICT ISO C11 consumer (`-std=c11 -Wall -Wextra -Wpedantic -Werror`)!
+    const fs::path cSrc = tmpDir / "consumer_c11.c";
+    {
+        std::ofstream ofs(cSrc, std::ios::binary);
+        ofs << R"C(
+#include "geomlib.h"
+#include <string.h>
+
+static int64_t mul_add(int64_t a, int64_t b) { return a * 10 + b; }
+
+int main(void) {
+    if (LIB_MAGIC != 2026 || LIB_SCALE != 2.5 || !LIB_ENABLED) return 1;
+    if (strcmp(LIB_NAME, "geomlib") != 0) return 2;
+    if (VERSION_NUM != 102 || CALL_COUNT != 0) return 3;
+
+    Rect r = { { 3, 4 }, 10, 5 };
+    if (rect_area(r) != 57 || CALL_COUNT != 1) return 4;
+
+    PacketHdr pkt = { 2, 3, 100 };
+    if (packet_checksum(pkt) != 132u) return 5;
+
+    const int64_t ro_arr[4] = { 10, 20, 30, 40 };
+    I64SliceView ro = { ro_arr, 4 };
+    if (sum_i64_slice(ro) != 100) return 6;
+
+    int64_t rw_arr[3] = { 2, 5, 7 };
+    MutI64SliceView rw = { rw_arr, 3 };
+    if (double_mut_slice(rw) != 28 || rw_arr[0] != 4 || rw_arr[2] != 14) return 7;
+
+    const char *msg = "banana";
+    ByteSliceView bv = { (const uint8_t *)msg, 6 };
+    if (count_char_bytes(bv, (uint8_t)'a') != 3) return 8;
+
+    if (apply_callback(6, 7, mul_add) != 67) return 9;
+
+    Node n3 = { 30, NULL };
+    Node n2 = { 20, &n3 };
+    Node n1 = { 10, &n2 };
+    if (walk_nodes(&n1) != 60) return 10;
+
+    Word32 w;
+    w.f = 1.0f;
+    if (union_bits(w) != 0x3f800000u) return 11;
+
+    EvalResult ev;
+    ev.tag = EvalResult_Coord;
+    ev.payload.Coord.px = 11;
+    ev.payload.Coord.py = 22;
+    if (ev.tag != EvalResult_Coord || ev.payload.Coord.px != 11 || ev.payload.Coord.py != 22) return 12;
+
+    if (classify_status_code(0) != Status_Ok || classify_status_code(1) != Status_Retry ||
+        classify_status_code(9) != Status_Fail) return 13;
+
+    return 0;
+}
+)C";
+    }
+
+    auto clangBin = llvm::sys::findProgramByName("clang");
+    auto clangxxBin = llvm::sys::findProgramByName("clang++");
+    if (clangBin) {
+        const fs::path cExe = tmpDir /
+#ifdef _WIN32
+                              "consumer_c11.exe";
+#else
+                              "consumer_c11";
+#endif
+        const RunOutput ccRes = runProcess(
+            *clangBin,
+            {"-std=c11", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+             cSrc.string(), objFile.string(), "-o", cExe.string()},
+            tmpDir / "cc11.log");
+        if (ccRes.exitCode != 0) {
+            std::cerr << "C11 consumer compile failed:\n" << ccRes.stdoutText << "\n";
+        }
+        STAG_REQUIRE(ccRes.exitCode == 0);
+        const RunOutput cRun = runProcess(cExe.string(), {}, tmpDir / "c11_run.log");
+        STAG_CHECK_EQ(cRun.exitCode, 0);
+    }
+
+    // 3. Compile & execute a STRICT ISO C++20 consumer (`-std=c++20 -Wall -Wextra -Wpedantic -Werror`)!
+    const fs::path cppSrc = tmpDir / "consumer_cpp20.cpp";
+    {
+        std::ofstream ofs(cppSrc, std::ios::binary);
+        ofs << R"CPP(
+#include "geomlib.h"
+#include <array>
+#include <string_view>
+
+extern "C" int64_t cpp_cb(int64_t a, int64_t b) { return a + b * 2; }
+
+int main() {
+    geom::Rect r{ geom::Vec2{ 1, 2 }, 8, 9 };
+    if (geom::rect_area(r) != 75) return 1;
+
+    std::array<int64_t, 3> ro = { 5, 10, 15 };
+    if (geom::sum_i64_slice(geom::I64SliceView{ ro.data(), static_cast<int64_t>(ro.size()) }) != 30) return 2;
+
+    std::array<int64_t, 3> rw = { 3, 4, 5 };
+    if (geom::double_mut_slice(geom::MutI64SliceView{ rw.data(), static_cast<int64_t>(rw.size()) }) != 24) return 3;
+    if (rw[0] != 6 || rw[1] != 8 || rw[2] != 10) return 4;
+
+    std::string_view sv = "abracadabra";
+    geom::ByteSliceView bv{ reinterpret_cast<const uint8_t *>(sv.data()), static_cast<int64_t>(sv.size()) };
+    if (geom::count_char_bytes(bv, static_cast<uint8_t>('a')) != 5) return 5;
+
+    if (geom::apply_callback(10, 4, cpp_cb) != 18) return 6;
+
+    geom::Word32 w{};
+    w.f = 1.0f;
+    if (geom::union_bits(w) != 0x3f800000u) return 7;
+
+    geom::EvalResult ev{};
+    ev.tag = EvalResult_Val;
+    ev.payload.Val = 777;
+    if (ev.tag != EvalResult_Val || ev.payload.Val != 777) return 8;
+
+    return 0;
+}
+)CPP";
+    }
+
+    if (clangxxBin) {
+        const fs::path cppExe = tmpDir /
+#ifdef _WIN32
+                                "consumer_cpp20.exe";
+#else
+                                "consumer_cpp20";
+#endif
+        const RunOutput cxxRes = runProcess(
+            *clangxxBin,
+            {"-std=c++20", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+             cppSrc.string(), objFile.string(), "-o", cppExe.string()},
+            tmpDir / "cxx20.log");
+        if (cxxRes.exitCode != 0) {
+            std::cerr << "C++20 consumer compile failed:\n" << cxxRes.stdoutText << "\n";
+        }
+        STAG_REQUIRE(cxxRes.exitCode == 0);
+        const RunOutput cppRun = runProcess(cppExe.string(), {}, tmpDir / "cpp20_run.log");
+        STAG_CHECK_EQ(cppRun.exitCode, 0);
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
+STAG_TEST(e2e_c_import_advanced_macros_errno_and_zlib_stream) {
+    namespace fs = std::filesystem;
+    const fs::path tmpDir = fs::temp_directory_path() / "stag_e2e_cimport_adv_macros";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    // 1. Cross-platform `<errno.h>` (`c_errno()` / `c_set_errno()`), always available!
+    const fs::path errnoSrc = tmpDir / "errno_test.stag";
+    {
+        std::ofstream ofs(errnoSrc, std::ios::binary);
+        ofs << R"STAG(
+use c <errno.h> as ce
+
+func main() -> i32 {
+    ce.c_set_errno(0i32)
+    if ce.c_errno() != 0i32 { return 1i32 }
+    ce.c_set_errno(ce.EINVAL)
+    if ce.c_errno() != ce.EINVAL { return 2i32 }
+    ce.c_set_errno(0i32)
+    return 0i32
+}
+)STAG";
+    }
+    const fs::path errnoExe = tmpDir /
+#ifdef _WIN32
+                              "errno_test.exe";
+#else
+                              "errno_test";
+#endif
+    const RunOutput eComp = runProcess(STAGC_EXECUTABLE_PATH,
+                                       {"--allow-legacy-blocks", errnoSrc.string(), "-O2", "--no-color", "-o", errnoExe.string()},
+                                       tmpDir / "errno_comp.log");
+    if (eComp.exitCode != 0) {
+        std::cerr << "errno test compile failed:\n" << eComp.stdoutText << "\n";
+    }
+    STAG_REQUIRE(eComp.exitCode == 0);
+    const RunOutput eRun = runProcess(errnoExe.string(), {}, tmpDir / "errno_run.log");
+    STAG_CHECK_EQ(eRun.exitCode, 0);
+
+    // 2. If zlib + sqlite3 are installed, test real function-like C forwarding macros
+    //    (`deflateInit`, `inflateInit`) AND typed sentinel pointer macro (`SQLITE_TRANSIENT()`)!
+    bool hasZlibAndSqlite = false;
+    for (const char *inc : {"C:/msys64/ucrt64/include", "/usr/include", "/opt/homebrew/include"}) {
+        if (fs::exists(fs::path(inc) / "zlib.h") && fs::exists(fs::path(inc) / "sqlite3.h")) {
+            hasZlibAndSqlite = true;
+            break;
+        }
+    }
+    if (hasZlibAndSqlite) {
+        const fs::path macroSrc = tmpDir / "macro_libs.stag";
+        {
+            std::ofstream ofs(macroSrc, std::ios::binary);
+            ofs << R"STAG(
+use c <zlib.h> as zl
+use c <sqlite3.h> as sq
+use c <string.h> as cstr
+
+func main() -> i32 {
+    // 1. Real zlib streaming API via C function-like forwarding macros `deflateInit` / `inflateInit`!
+    var inp: [64]u8 = [0u8; 64]
+    for i in 0..64 {
+        inp[i] = ((i * 7 + 13) & 255) as u8
+    }
+    var comp: [128]u8 = [0u8; 128]
+    var decomp: [64]u8 = [0u8; 64]
+
+    var dstrm: zl.z_stream = zl.z_stream {
+        next_in: &mut inp[0], avail_in: 64u32, total_in: 0u32,
+        next_out: &mut comp[0], avail_out: 128u32, total_out: 0u32,
+        msg: null, state: null, zalloc: null, zfree: null, opaque: null,
+        data_type: 0i32, adler: 0u32, reserved: 0u32,
+    }
+    if zl.deflateInit(&mut dstrm, zl.Z_DEFAULT_COMPRESSION) != zl.Z_OK { return 10i32 }
+    if zl.deflate(&mut dstrm, zl.Z_FINISH) != zl.Z_STREAM_END {
+        _ := zl.deflateEnd(&mut dstrm)
+        return 11i32
+    }
+    compLen := dstrm.total_out
+    _ := zl.deflateEnd(&mut dstrm)
+
+    var istrm: zl.z_stream = zl.z_stream {
+        next_in: &mut comp[0], avail_in: compLen, total_in: 0u32,
+        next_out: &mut decomp[0], avail_out: 64u32, total_out: 0u32,
+        msg: null, state: null, zalloc: null, zfree: null, opaque: null,
+        data_type: 0i32, adler: 0u32, reserved: 0u32,
+    }
+    if zl.inflateInit(&mut istrm) != zl.Z_OK { return 12i32 }
+    if zl.inflate(&mut istrm, zl.Z_FINISH) != zl.Z_STREAM_END {
+        _ := zl.inflateEnd(&mut istrm)
+        return 13i32
+    }
+    _ := zl.inflateEnd(&mut istrm)
+    if cstr.memcmp(&inp[0], &decomp[0], 64u64) != 0i32 { return 14i32 }
+
+    // 2. Real SQLite3 typed sentinel macro `SQLITE_TRANSIENT()` copying a mutated stack buffer!
+    var db: *mut sq.sqlite3 = null
+    if sq.sqlite3_open(":memory:".ptr, &mut db) != sq.SQLITE_OK || db == null { return 20i32 }
+    if sq.sqlite3_exec(db, "CREATE TABLE t(b BLOB);".ptr, null, null, null) != sq.SQLITE_OK {
+        _ := sq.sqlite3_close(db)
+        return 21i32
+    }
+    var ins: *mut sq.sqlite3_stmt = null
+    if sq.sqlite3_prepare_v2(db, "INSERT INTO t VALUES(?1);".ptr, -1i32, &mut ins, null) != sq.SQLITE_OK {
+        _ := sq.sqlite3_close(db)
+        return 22i32
+    }
+    var tmpBuf: [8]u8 = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    _ := sq.sqlite3_bind_blob(ins, 1i32, &tmpBuf[0], 8i32, sq.SQLITE_TRANSIENT())
+    // Overwrite stack buffer immediately — proves SQLITE_TRANSIENT copied it!
+    for i in 0..8 { tmpBuf[i] = 99u8 }
+    if sq.sqlite3_step(ins) != sq.SQLITE_DONE {
+        _ := sq.sqlite3_finalize(ins)
+        _ := sq.sqlite3_close(db)
+        return 23i32
+    }
+    _ := sq.sqlite3_finalize(ins)
+
+    var sel: *mut sq.sqlite3_stmt = null
+    if sq.sqlite3_prepare_v2(db, "SELECT b FROM t;".ptr, -1i32, &mut sel, null) != sq.SQLITE_OK {
+        _ := sq.sqlite3_close(db)
+        return 24i32
+    }
+    if sq.sqlite3_step(sel) != sq.SQLITE_ROW {
+        _ := sq.sqlite3_finalize(sel)
+        _ := sq.sqlite3_close(db)
+        return 25i32
+    }
+    got := sq.sqlite3_column_blob(sel, 0i32)
+    expected := [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    if got == null || cstr.memcmp(got, &expected[0], 8u64) != 0i32 {
+        _ := sq.sqlite3_finalize(sel)
+        _ := sq.sqlite3_close(db)
+        return 26i32
+    }
+    _ := sq.sqlite3_finalize(sel)
+    _ := sq.sqlite3_close(db)
+    return 0i32
+}
+)STAG";
+        }
+        const fs::path macroExe = tmpDir /
+#ifdef _WIN32
+                                  "macro_libs.exe";
+#else
+                                  "macro_libs";
+#endif
+        const RunOutput mComp = runProcess(
+            STAGC_EXECUTABLE_PATH,
+            {"--allow-legacy-blocks", macroSrc.string(), "-O2", "--no-color", "-lsqlite3", "-lz", "-o", macroExe.string()},
+            tmpDir / "macro_comp.log");
+        if (mComp.exitCode != 0) {
+            std::cerr << "macro_libs compile failed:\n" << mComp.stdoutText << "\n";
+        }
+        STAG_REQUIRE(mComp.exitCode == 0);
+        const RunOutput mRun = runProcess(macroExe.string(), {}, tmpDir / "macro_run.log");
+        STAG_CHECK_EQ(mRun.exitCode, 0);
+    }
+
     fs::remove_all(tmpDir, ec);
 }
 

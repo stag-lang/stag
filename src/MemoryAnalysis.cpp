@@ -482,9 +482,21 @@ void runEffectAndCaptureInference(hir::Program &program) {
                 "rename",     "getenv",    "system",   "exit",      "abort",    "clock_gettime",
                 "gettimeofday", "time",    "localtime", "gmtime",
             };
-            if (fn.isExtern && kPureLibmExterns.count(fn.irName) > 0) {
+            if (fn.isExtern && (fn.cAttrConst || kPureLibmExterns.count(fn.irName) > 0)) {
                 sum.effect = hir::MemoryEffectKind::Pure;
                 sum.canTrap = false;
+            } else if (fn.isExtern && fn.cAttrPure) {
+                sum.effect = hir::MemoryEffectKind::ReadOnly;
+                sum.canTrap = false;
+                for (size_t p = 0; p < fn.paramTypes.size(); ++p) {
+                    if (sum.params[p].isPointerOrSlice) {
+                        sum.params[p].reads = true;
+                        sum.params[p].writes = false;
+                        sum.params[p].captured = false;
+                        sum.params[p].usesPtrOffset = true;
+                        sum.params[p].returned = false;
+                    }
+                }
             } else {
                 sum.effect = hir::MemoryEffectKind::GlobalEffect;
                 sum.canTrap = true;
@@ -1222,6 +1234,8 @@ void runEffectAndCaptureInference(hir::Program &program) {
                                 markParamRead({pIdx});
                             }
                             return {};
+                        } else {
+                            return {};
                         }
                     },
                     e.node);
@@ -1855,6 +1869,8 @@ void runEscapeProver(const hir::Program &program, DiagnosticEngine &diags) {
                             zp.zones.push_back(ZoneTag{zDepth, n.zoneId, zoneNameById[n.zoneId]});
                         }
                         return zp;
+                    } else {
+                        return Provenance{};
                     }
                 },
                 e.node);
@@ -2598,7 +2614,7 @@ void runSeparationAndBorrowProver(hir::Program &program, DiagnosticEngine &diags
         }
     }
 
-    // Honor explicit user-declared `@noalias` / `@restrict` annotations (--allow-unsafe-lowlevel).
+    // Honor explicit user-declared `@noalias` / `@restrict` annotations (--unsafe).
     for (size_t i = 0; i < nFns; ++i) {
         const auto &fn = program.functions[i];
         auto &sum = program.fnMemorySummaries[i];
@@ -7073,6 +7089,15 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                 cert.witnessReason += " [hint: @parallel]";
             }
 
+            if (fn.hints.criticalHint) {
+                cert.kind = hir::ParallelKind::Sequential;
+                cert.willParallelize = false;
+                cert.witnessReason = "inside @critical function (forced exact sequential)";
+                loop.parallelKind = cert.kind;
+                loop.parCert = cert;
+                fnSum.loops.push_back(cert);
+                return false;
+            }
             cert.isOutermostParallel = !alreadyInsideParallel;
             const bool canOutline = cert.isOutermostParallel && parMode != hir::ParMode::Off &&
                                     cert.step >= 1 && counterVar < fn.locals.size() &&
@@ -7129,6 +7154,10 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
                 [&](auto &n) {
                     using T = std::decay_t<decltype(n)>;
                     if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                        if (n.isCritical) {
+                            // Loops inside `@critical:` blocks must never be auto-parallelized.
+                            return;
+                        }
                         std::vector<hir::LocalId> added;
                         for (auto &st : n.stmts) {
                             if (auto *b = std::get_if<hir::BindingStmt>(&st.node)) {
@@ -7351,7 +7380,74 @@ void runLoopParallelismProver(hir::Program &program, hir::ParMode parMode) {
 
 } // namespace
 
-void MemoryAnalyzer::analyze(hir::Program &program, hir::ParMode parMode) {
+void MemoryAnalyzer::analyze(hir::Program &program, hir::ParMode parMode,
+                             const MemoryAnalysisOptions &options, const SourceManager *sources) {
+    if (options.mode == MemoryVerifyMode::Z3) {
+        Z3MemoryVerifier z3Verifier(diags_);
+        const bool ok = z3Verifier.verify(program, sources, parMode, options.z3);
+        if (!program.z3Report.szsmFallbackFnIds.empty()) {
+            // Surgical per-function fallback to SZSM static memory analysis ONLY for functions
+            // flagged by `--z3-fallback-szsm`, preserving Z3 summaries and drop-elisions for all
+            // Z3-verified functions!
+            std::unordered_set<hir::FnId> fbSet(program.z3Report.szsmFallbackFnIds.begin(),
+                                                program.z3Report.szsmFallbackFnIds.end());
+            const auto savedSummaries = program.fnMemorySummaries;
+            std::vector<std::vector<hir::DropElision>> savedDrops(program.functions.size());
+            for (size_t i = 0; i < program.functions.size(); ++i) {
+                savedDrops[i].reserve(program.functions[i].locals.size());
+                for (const auto &ld : program.functions[i].locals) {
+                    savedDrops[i].push_back(ld.dropElision);
+                }
+            }
+
+            DiagnosticEngine szsmDiags;
+            runEffectAndCaptureInference(program);
+            runEscapeProver(program, szsmDiags);
+            runSeparationAndBorrowProver(program, szsmDiags);
+            runStaticDropFlagElision(program);
+
+            auto spanInFallbackFn = [&](Span sp) -> bool {
+                if (!sp.isValid()) return false;
+                for (hir::FnId fid : fbSet) {
+                    if (fid >= program.functions.size()) continue;
+                    const auto &fn = program.functions[fid];
+                    const Span fs = fn.span;
+                    const Span bs = fn.body ? fn.body->span : Span{};
+                    if (fs.isValid() && sp.fileId == fs.fileId && sp.begin >= fs.begin &&
+                        sp.end <= fs.end) {
+                        return true;
+                    }
+                    if (bs.isValid() && sp.fileId == bs.fileId && sp.begin >= bs.begin &&
+                        sp.end <= bs.end) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (const auto &d : szsmDiags.diagnostics()) {
+                if (spanInFallbackFn(d.span)) {
+                    diags_.report(d.severity, d.code, d.message, d.span, d.notes, d.helps);
+                }
+            }
+            // Restore Z3 summaries and drop-elisions for all non-fallback functions.
+            for (size_t i = 0; i < program.functions.size(); ++i) {
+                if (fbSet.count(static_cast<hir::FnId>(i)) != 0) continue;
+                if (i < savedSummaries.size() && i < program.fnMemorySummaries.size()) {
+                    program.fnMemorySummaries[i] = savedSummaries[i];
+                }
+                for (size_t j = 0; j < program.functions[i].locals.size() &&
+                                   j < savedDrops[i].size();
+                     ++j) {
+                    program.functions[i].locals[j].dropElision = savedDrops[i][j];
+                }
+            }
+        }
+        if (ok && !diags_.hasErrors() && parMode != hir::ParMode::Off) {
+            runLoopParallelismProver(program, parMode);
+        }
+        return;
+    }
+
     // 1. Interprocedural fixed-point memory effect, capture, and return-origin inference.
     runEffectAndCaptureInference(program);
 
@@ -7369,6 +7465,10 @@ void MemoryAnalyzer::analyze(hir::Program &program, hir::ParMode parMode) {
 }
 
 void dumpMemoryReport(const hir::Program &program, std::ostream &os) {
+    if (program.z3Report.active) {
+        dumpZ3MemoryReport(program, os);
+        return;
+    }
     os << "=== Stag Memory & Parallelism Proof Certificates (SZSM v" << STAG_VERSION_STRING
        << ") ===\n";
     for (size_t i = 0; i < program.functions.size(); ++i) {

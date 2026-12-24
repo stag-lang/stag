@@ -328,6 +328,24 @@ void dumpExpr(const Expr &expr, const Program &prog, const Function &fn, std::os
                    << tr.format(expr.type) << "\n";
                 if (node.arg0) dumpExpr(*node.arg0, prog, fn, os, level + 1);
                 if (node.arg1) dumpExpr(*node.arg1, prog, fn, os, level + 1);
+            } else if constexpr (std::is_same_v<T, ContractPredExpr>) {
+                indent(os, level);
+                os << "ContractPred kind=" << static_cast<int>(node.kind) << " : "
+                   << tr.format(expr.type) << "\n";
+                for (const auto &a : node.args) {
+                    if (a) dumpExpr(*a, prog, fn, os, level + 1);
+                }
+            } else if constexpr (std::is_same_v<T, ProofAssertExpr>) {
+                indent(os, level);
+                os << "ProofAssert : " << tr.format(expr.type) << "\n";
+                if (node.condition) dumpExpr(*node.condition, prog, fn, os, level + 1);
+            } else if constexpr (std::is_same_v<T, ForallExpr>) {
+                indent(os, level);
+                os << "Forall local#" << node.varLocal << (node.inclusive ? " ..=" : " ..")
+                   << " : " << tr.format(expr.type) << "\n";
+                if (node.start) dumpExpr(*node.start, prog, fn, os, level + 1);
+                if (node.end) dumpExpr(*node.end, prog, fn, os, level + 1);
+                if (node.body) dumpExpr(*node.body, prog, fn, os, level + 1);
             }
         },
         expr.node);

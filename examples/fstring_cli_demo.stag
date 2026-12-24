@@ -12,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Demonstrates Stag 0.1.0:
 // - Compile-time desugared formatted strings (`f"..."` lowered to `kit.text` and `kit.scribe.Show`)
 // - Command-line arguments via `fn main(argv: []str)` and `kit::args`
@@ -27,19 +26,22 @@ use kit.table (Table)
 use kit.text (Text)
 use kit.time
 
-record Metric:
+record Metric {
     label: str
     value: i64
+}
 
-attach Metric : Show:
-    func show(in self, out: *mut Text):
+attach Metric : Show {
+    func show(in self, out: *mut Text) {
         out.push_str(self.label)
         out.push_str("=")
         out.push_i64(self.value)
+    }
+}
 
 func cmp_text(a: *Text, b: *Text) -> i32 = a.cmp(b)
 
-func main(argv: []str) -> i32:
+func main(argv: []str) -> i32 {
     prog := path.stem(if argv.len > 0 then argv[0] else "demo")
     timer := time.Timer.start()
     var tags = List[Text].new()
@@ -51,13 +53,16 @@ func main(argv: []str) -> i32:
     _ := weights.set(Text.from_str("alpha"), 12)
     _ := weights.set(Text.from_str("beta"), 30)
     var total: i64 = 0
-    for e in weights.iter():
+    for e in weights.iter() {
         total += *e.val
+    }
     hyp := math.round_f64(math.hypot_f64(3.0, 4.0)) as i64
     m := Metric { label: "score", value: total }
     line := f"[{prog}] {m}, tags[0]={tags[0]}, hyp={hyp}, args={args.count()}, elapsed={timer.elapsed_seconds()}s"
     Console.println(line.as_str())
-    if total == 42 && hyp == 5 && tags[0].eq_str("kit") && tags[1].eq_str("stag"):
+    if total == 42 && hyp == 5 && tags[0].eq_str("kit") && tags[1].eq_str("stag") {
         42
-    else:
+    } else {
         1
+    }
+}

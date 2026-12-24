@@ -1176,11 +1176,15 @@ std::string primitiveHoverDoc(std::string_view word) {
     if (word == "drop_in_place") return "intrinsic func drop_in_place[T](ptr: *mut T)";
     if (word == "forget") return "intrinsic func forget[T](value: T)";
     if (word == "trap") return "intrinsic func trap() -> never";
-    if (word == "vec") return "vec[N]T — explicit SIMD vector (N in {2,4,8,16,32,64}; requires --allow-unsafe-lowlevel)";
-    if (word == "dispatch") return "dispatch idx in [@arm0, ...]: — scoped computed-goto jump table (--allow-unsafe-lowlevel)";
-    if (word == "jump") return "jump idx — computed-goto transfer to arm index inside enclosing dispatch (--allow-unsafe-lowlevel)";
-    if (word == "jump_addr") return "jump_addr(ptr: *u8) — direct-threaded computed-goto transfer to blockaddress (--allow-unsafe-lowlevel)";
-    if (word == "dispatch_addr") return "dispatch_addr(@arm) -> *u8 — obtain blockaddress of a dispatch arm (--allow-unsafe-lowlevel)";
+    if (word == "vec") return "vec[N]T — explicit SIMD vector (N in {2,4,8,16,32,64}; requires --unsafe)";
+    if (word == "dispatch") return "dispatch idx in [@arm0, ...] { ... } — scoped computed-goto jump table (--unsafe)";
+    if (word == "jump") return "jump idx — computed-goto transfer to arm index inside enclosing dispatch (--unsafe)";
+    if (word == "jump_addr") return "jump_addr(ptr: *u8) — direct-threaded computed-goto transfer to blockaddress (--unsafe)";
+    if (word == "dispatch_addr") return "dispatch_addr(@arm) -> *u8 — obtain blockaddress of a dispatch arm (--unsafe)";
+    if (word == "packed") return "extern packed record — C-ABI record layout with 1-byte alignment and no interior padding";
+    if (word == "forall") return "forall(i in lo..hi, pred) — universally quantified contract predicate verified by Z3";
+    if (word == "old") return "old(expr) — pre-state value of an expression inside @ensures contracts";
+    if (word == "result") return "result — return value binding inside @ensures postcondition contracts";
     if (word == "ptr_read_unaligned") return "intrinsic func ptr_read_unaligned[T](ptr: *T) -> T  // 1-byte aligned load";
     if (word == "ptr_write_unaligned") return "intrinsic func ptr_write_unaligned[T](ptr: *mut T, val: T)  // 1-byte aligned store";
     if (word == "ptr_read_volatile") return "intrinsic func ptr_read_volatile[T](ptr: *T) -> T  // volatile MMIO load";
@@ -1281,9 +1285,16 @@ std::string hintHoverDoc(std::string_view name) {
     if (name == "parallel") return "@parallel — prefer parallelizing this proved loop even below static cost break-even";
     if (name == "noparallel") return "@noparallel — force loop to remain sequential under --par";
     if (name == "hint") return "@hint(...) — group multiple optimization hints on one item";
-    if (name == "noalias") return "@noalias — assert pointer/slice parameter does not alias other accesses (--allow-unsafe-lowlevel)";
-    if (name == "restrict") return "@restrict — alias for @noalias on pointer/slice parameters (--allow-unsafe-lowlevel)";
-    if (name == "musttail") return "@musttail — guarantee LLVM musttail call on return with O(1) stack (--allow-unsafe-lowlevel)";
+    if (name == "noalias") return "@noalias — assert pointer/slice parameter does not alias other accesses (--unsafe)";
+    if (name == "restrict") return "@restrict — alias for @noalias on pointer/slice parameters (--unsafe)";
+    if (name == "musttail") return "@musttail — guarantee LLVM musttail call on return with O(1) stack (--unsafe)";
+    if (name == "trusted") return "@trusted — audited verification boundary: skips Z3 VC generation inside scope while keeping type safety, runtime checks, and caller contracts enforced";
+    if (name == "critical") return "@critical — exact unoptimized codegen (LLVM optnone + noinline + nomerge), disables auto-hints and auto-parallelization, suppresses unused warnings";
+    if (name == "requires") return "@requires(expr) — pure boolean function precondition verified by Z3 at every call site";
+    if (name == "ensures") return "@ensures(expr) — pure boolean function postcondition (may reference `result`) verified by Z3 on all return paths";
+    if (name == "invariant") return "@invariant(expr) — pure boolean loop invariant verified by Z3 for both initiation and consecution";
+    if (name == "decreases") return "@decreases(expr) — pure integer loop termination measure proved >= 0 and strictly decreasing by Z3";
+    if (name == "assert") return "@assert(expr) — formal proof assertion checked by Z3 under --verify-memory=z3";
     return "";
 }
 
@@ -1316,6 +1327,7 @@ struct LspServer::Impl {
     std::unordered_map<std::string, OpenDocument> docs;
     std::vector<std::string> workspaceRoots;
     bool allowUnsafeLowLevel = false;
+    bool allowLegacyBlocks = false;
     bool shutdownRequested = false;
 
     void send(const LspJson &msg) {
@@ -1360,8 +1372,11 @@ struct LspServer::Impl {
             importPaths.push_back(parent.string());
         }
 
+        CImportOptions cImportOpts;
+        cImportOpts.includeDirs = importPaths;
         ModuleLoader loader(snap->sources, snap->diags, importPaths, buildVirtualFiles(doc.path),
-                            "", /*enableEmbeddedKit=*/true);
+                            "", /*enableEmbeddedKit=*/true, std::move(cImportOpts),
+                            allowLegacyBlocks);
         snap->graph = loader.loadFromRootBuffer(doc.path, doc.text);
         if (!snap->graph.modules.empty()) {
             snap->rootFileId = snap->graph.modules[0].fileId;
@@ -1530,6 +1545,14 @@ struct LspServer::Impl {
                 hoverOut = std::string(s.isMutable ? "static var " : "static ") + s.name +
                            (s.type ? (": " + ast::formatTypeExpr(*s.type)) : "");
                 defOut = s.nameSpan.isValid() ? s.nameSpan : s.span;
+                return true;
+            }
+        }
+        for (const auto &eg : mod.ast.externGlobals) {
+            if (eg.name == name && (!requirePub || eg.isPub)) {
+                hoverOut = std::string(eg.isMutable ? "extern var " : "extern const ") + eg.name +
+                           (eg.type ? (": " + ast::formatTypeExpr(*eg.type)) : "");
+                defOut = eg.nameSpan.isValid() ? eg.nameSpan : eg.span;
                 return true;
             }
         }
@@ -1910,6 +1933,14 @@ struct LspServer::Impl {
                         (s.type ? (": " + ast::formatTypeExpr(*s.type)) : "")));
             }
         }
+        for (const auto &eg : mod.ast.externGlobals) {
+            if ((!requirePub || eg.isPub) && seen.insert(eg.name).second) {
+                items.push(makeCompletionItem(
+                    eg.name, kCompVariable,
+                    (eg.isMutable ? "extern var" : "extern const") +
+                        (eg.type ? (": " + ast::formatTypeExpr(*eg.type)) : "")));
+            }
+        }
     }
 
     void addTypeMembersToCompletion(const ModuleGraph &graph, std::string_view typeName,
@@ -1992,6 +2023,8 @@ struct LspServer::Impl {
                     "likely",    "unlikely", "vectorize", "novectorize", "unroll",
                     "nounroll",  "parallel", "noparallel", "hint",
                     "noalias",   "restrict", "musttail",
+                    "trusted",   "critical", "requires",  "ensures",    "invariant", "decreases",
+                    "assert",
                 };
                 for (const char *h : kHints) {
                     if (seen.insert(h).second) {
@@ -2047,6 +2080,8 @@ struct LspServer::Impl {
                 }
                 return items;
             }
+            items.push(makeCompletionItem("c", kCompKeyword,
+                                          "Direct C header import [beta]: use c <header.h> as alias"));
             items.push(makeCompletionItem("kit", kCompModule, "Stag Standard Kit"));
             for (const auto &entry : allEmbeddedKitFiles()) {
                 if (entry.path.rfind("kit/", 0) == 0 && entry.path.size() > 9 &&
@@ -2180,10 +2215,11 @@ struct LspServer::Impl {
 
         static constexpr const char *kKeywords[] = {
             "func",   "record", "union",   "choice", "trait",  "attach", "use",   "pub",
-            "var",    "mut",    "in",      "const",  "static", "extern", "if",      "elif",
-            "then",   "else",   "match",   "case",   "while",  "for",    "loop",    "do",
-            "zone",   "defer",  "return",  "break",  "continue", "pass", "test",    "true",
-            "false",  "null",   "as",      "sizeof", "alignof", "asm",   "end",
+            "var",    "mut",    "in",      "const",  "static", "extern", "packed", "if",
+            "elif",   "then",   "else",    "match",  "case",   "while",  "for",   "loop",
+            "do",     "zone",   "defer",   "return", "break",  "continue", "pass", "test",
+            "true",   "false",  "null",    "as",     "sizeof", "alignof", "asm",
+            "forall", "old",    "result",
             "dispatch", "jump", "jump_addr", "dispatch_addr", "inout", "pure",
         };
         for (const char *kw : kKeywords) {
@@ -2481,6 +2517,10 @@ void LspServer::setSendCallback(SendCallback cb) {
 
 void LspServer::setAllowUnsafeLowLevel(bool allow) noexcept {
     impl_->allowUnsafeLowLevel = allow;
+}
+
+void LspServer::setAllowLegacyBlocks(bool allow) noexcept {
+    impl_->allowLegacyBlocks = allow;
 }
 
 std::string LspServer::pathToUri(const std::string &path) {

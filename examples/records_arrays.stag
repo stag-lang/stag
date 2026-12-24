@@ -12,30 +12,35 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
-record Node:
+record Node {
     val: i64
     next: *Node
+}
 
-record Stats:
+record Stats {
     sum: i64
     count: i64
+}
 
-func walk_list(var cur: *Node, out: *mut Stats):
-    while cur != null:
+func walk_list(var cur: *Node, out: *mut Stats) {
+    while cur != null {
         out.sum += cur.val
         out.count += 1
         cur = cur.next
+    }
+}
 
-func sum_array(arr: *[4]i64) -> i64:
+func sum_array(arr: *[4]i64) -> i64 {
     var total: i64 = 0
     var i: i64 = 0
-    while i < arr.len:
+    while i < arr.len {
         total += arr[i]
         i += 1
+    }
     total
+}
 
-func main() -> i32:
+func main() -> i32 {
     n3 := Node { val: 15, next: null }
     n2 := Node { val: 12, next: &n3 }
     n1 := Node { val: 5, next: &n2 }
@@ -46,3 +51,4 @@ func main() -> i32:
     // [11, 2, 3, 4] => sum = 20
     // stats.sum (32) + stats.count (3) + sum_array(&nums) (20) = 55
     (stats.sum + stats.count + sum_array(&nums)) as i32
+}

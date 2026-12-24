@@ -70,13 +70,18 @@ void dumpStmt(const Stmt &stmt, std::ostream &os, int level) {
 
 void dumpBlock(const BlockExpr &block, std::ostream &os, int level) {
     indent(os, level);
-    os << "Block\n";
+    os << "Block";
+    if (block.isTrusted) os << " @trusted";
+    if (block.isCritical) os << " @critical";
+    os << "\n";
     for (const auto &stmt : block.stmts) {
         if (stmt) {
             dumpStmt(*stmt, os, level + 1);
         }
     }
-    if (block.tail) {
+    const bool isEmptyPassTail =
+        block.stmts.empty() && block.tail && std::holds_alternative<UnitLitExpr>(block.tail->node);
+    if (block.tail && !isEmptyPassTail) {
         indent(os, level + 1);
         os << "Tail\n";
         dumpExpr(*block.tail, os, level + 2);
@@ -387,6 +392,16 @@ void dumpExpr(const Expr &expr, std::ostream &os, int level) {
                 indent(os, level);
                 os << (node.isAddr ? "JumpAddr\n" : "Jump\n");
                 if (node.target) dumpExpr(*node.target, os, level + 1);
+            } else if constexpr (std::is_same_v<T, ProofAssertExpr>) {
+                indent(os, level);
+                os << "ProofAssert\n";
+                if (node.condition) dumpExpr(*node.condition, os, level + 1);
+            } else if constexpr (std::is_same_v<T, ForallExpr>) {
+                indent(os, level);
+                os << "Forall " << node.varName << (node.inclusive ? " ..=\n" : " ..\n");
+                if (node.start) dumpExpr(*node.start, os, level + 1);
+                if (node.end) dumpExpr(*node.end, os, level + 1);
+                if (node.body) dumpExpr(*node.body, os, level + 1);
             } else if constexpr (std::is_same_v<T, DispatchAddrExpr>) {
                 indent(os, level);
                 os << "DispatchAddr @" << node.label << "\n";
@@ -532,9 +547,14 @@ void dumpAst(const Program &program, std::ostream &os) {
     for (const auto &imp : program.imports) {
         indent(os, 1);
         os << "Use ";
-        for (size_t i = 0; i < imp.path.size(); ++i) {
-            if (i > 0) os << "::";
-            os << imp.path[i];
+        if (imp.isCImport) {
+            os << "c " << (imp.cIsSystemHeader ? "<" : "\"") << imp.cHeaderPath
+               << (imp.cIsSystemHeader ? ">" : "\"");
+        } else {
+            for (size_t i = 0; i < imp.path.size(); ++i) {
+                if (i > 0) os << "::";
+                os << imp.path[i];
+            }
         }
         if (imp.alias.has_value()) {
             os << " as " << *imp.alias;

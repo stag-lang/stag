@@ -13,18 +13,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Multi-Core Cooperative 6-Engine Orchestrator for the Standalone Stag Fuzzer Ensemble.
-// Runs 6 distinct, orthogonal fuzzing engines simultaneously across ALL CPU cores:
+// Multi-Core Cooperative 7-Engine Orchestrator for the Standalone Stag Fuzzer Ensemble.
+// Runs 7 distinct, orthogonal fuzzing engines simultaneously across ALL CPU cores:
 //   Engine 1: LLVM libFuzzer         (Official LLVM Entropic + SanCov + Stag mutator)
 //   Engine 2: Google Honggfuzz       (Official mangle.c + SanCov + CMP auto-dict)
 //   Engine 3: AFL++                  (Official afl-mutations.h Havoc/Explore/Text/Splice)
 //   Engine 4: MOpt-Adaptive+RedQueen (Official afl-fuzz-mopt-adaptive.c + NDSS '19 I2S CMP solver)
 //   Engine 5: AutoTokens             (Token-level structural lexer fuzzer + live vocab)
 //   Engine 6: Gramatron + Superion   (Official HexHive PDA automaton + live AST-subtree splicer)
+//   Engine 7: DiagSoundness          (Bidirectional error-path, false-positive/negative & Z3 CE oracle)
 //
-// Each 1 ensemble round (`--runs=N`) executes 1 test per engine (6x total executions),
+// Each 1 ensemble round (`--runs=N`) executes 1 test per engine (7x total executions),
 // cooperatively sharing one evolving corpus, one Hunted.txt bug log, live & final combined
-// 6-engine exact Clang llvm-cov coverage, and graceful Ctrl+C shutdown with full log.txt output!
+// 7-engine exact Clang llvm-cov coverage, and graceful Ctrl+C shutdown with full log.txt output!
 
 #include "stag_fuzz_synth.hpp"
 
@@ -67,7 +68,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr size_t kNumEngines = 6;
+constexpr size_t kNumEngines = 8;
 
 enum class EngineKind : uint8_t {
     LibFuzzer = 0,
@@ -76,6 +77,8 @@ enum class EngineKind : uint8_t {
     MoptRedQueen = 3,
     AutoTokens = 4,
     Gramatron = 5,
+    DiagSoundness = 6,
+    CImport = 7,
 };
 
 const char *engineLabel(EngineKind k) noexcept {
@@ -86,6 +89,8 @@ const char *engineLabel(EngineKind k) noexcept {
     case EngineKind::MoptRedQueen: return "MOpt-Adaptive + RedQueen";
     case EngineKind::AutoTokens: return "AutoTokens (Token-Level)";
     case EngineKind::Gramatron: return "Gramatron PDA + Superion AST";
+    case EngineKind::DiagSoundness: return "DiagSoundness (Error-Path)";
+    case EngineKind::CImport: return "CImport (libclang + ABI + Z3)";
     }
     return "?";
 }
@@ -98,6 +103,8 @@ const char *engineShort(EngineKind k) noexcept {
     case EngineKind::MoptRedQueen: return "MQ";
     case EngineKind::AutoTokens: return "AT";
     case EngineKind::Gramatron: return "GR";
+    case EngineKind::DiagSoundness: return "DS";
+    case EngineKind::CImport: return "CI";
     }
     return "?";
 }
@@ -110,6 +117,8 @@ const char *engineTag(EngineKind k) noexcept {
     case EngineKind::MoptRedQueen: return "mq";
     case EngineKind::AutoTokens: return "at";
     case EngineKind::Gramatron: return "gr";
+    case EngineKind::DiagSoundness: return "ds";
+    case EngineKind::CImport: return "ci";
     }
     return "?";
 }
@@ -156,13 +165,113 @@ struct WorkerState {
     std::atomic<bool> finished{false};
 };
 
+constexpr size_t kNumSeverities = 4;
+enum class FindingSeverity : uint8_t {
+    Critical = 0,
+    High = 1,
+    Medium = 2,
+    Low = 3,
+};
+
+constexpr size_t kNumComponents = 11;
+enum class FindingComponent : uint8_t {
+    Lexer = 0,
+    Parser = 1,
+    Sema = 2,
+    Szsm = 3,
+    Z3 = 4,
+    Hints = 5,
+    Unsafe = 6,
+    CodeGen = 7,
+    Opt = 8,
+    Formatter = 9,
+    Runtime = 10,
+};
+
+const char *severityName(FindingSeverity s) noexcept {
+    switch (s) {
+    case FindingSeverity::Critical: return "CRITICAL";
+    case FindingSeverity::High: return "HIGH";
+    case FindingSeverity::Medium: return "MEDIUM";
+    case FindingSeverity::Low: return "LOW";
+    }
+    return "MEDIUM";
+}
+
+const char *componentName(FindingComponent c) noexcept {
+    switch (c) {
+    case FindingComponent::Lexer: return "lexer";
+    case FindingComponent::Parser: return "parser";
+    case FindingComponent::Sema: return "sema";
+    case FindingComponent::Szsm: return "szsm";
+    case FindingComponent::Z3: return "z3";
+    case FindingComponent::Hints: return "hints";
+    case FindingComponent::Unsafe: return "unsafe";
+    case FindingComponent::CodeGen: return "codegen";
+    case FindingComponent::Opt: return "opt";
+    case FindingComponent::Formatter: return "formatter";
+    case FindingComponent::Runtime: return "runtime";
+    }
+    return "runtime";
+}
+
+const char *componentShort(FindingComponent c) noexcept {
+    switch (c) {
+    case FindingComponent::Lexer: return "lex";
+    case FindingComponent::Parser: return "par";
+    case FindingComponent::Sema: return "sema";
+    case FindingComponent::Szsm: return "szsm";
+    case FindingComponent::Z3: return "z3";
+    case FindingComponent::Hints: return "hint";
+    case FindingComponent::Unsafe: return "unsf";
+    case FindingComponent::CodeGen: return "cg";
+    case FindingComponent::Opt: return "opt";
+    case FindingComponent::Formatter: return "fmt";
+    case FindingComponent::Runtime: return "rt";
+    }
+    return "rt";
+}
+
+FindingSeverity parseSeverity(std::string_view s) noexcept {
+    if (s == "CRITICAL") return FindingSeverity::Critical;
+    if (s == "HIGH") return FindingSeverity::High;
+    if (s == "LOW") return FindingSeverity::Low;
+    return FindingSeverity::Medium;
+}
+
+FindingComponent parseComponent(std::string_view s) noexcept {
+    if (s == "lexer") return FindingComponent::Lexer;
+    if (s == "parser") return FindingComponent::Parser;
+    if (s == "sema") return FindingComponent::Sema;
+    if (s == "szsm") return FindingComponent::Szsm;
+    if (s == "z3") return FindingComponent::Z3;
+    if (s == "hints") return FindingComponent::Hints;
+    if (s == "unsafe") return FindingComponent::Unsafe;
+    if (s == "codegen") return FindingComponent::CodeGen;
+    if (s == "opt") return FindingComponent::Opt;
+    if (s == "formatter") return FindingComponent::Formatter;
+    return FindingComponent::Runtime;
+}
+
+struct FindingAlert {
+    FindingSeverity severity = FindingSeverity::Medium;
+    FindingComponent component = FindingComponent::Runtime;
+    std::string category;
+    std::string engine;
+    std::string sigHex;
+};
+
 std::mutex gHuntedMtx;
 std::mutex gCovMtx;
 std::mutex gProcMtx;
+std::mutex gAlertMtx;
 std::atomic<uint64_t> gBugsHunted{0};
 std::atomic<uint64_t> gCrashBugs{0};
 std::atomic<uint64_t> gInvariantBugs{0};
 std::array<std::atomic<uint64_t>, kNumEngines> gBugsByEngine{};
+std::array<std::atomic<uint64_t>, kNumSeverities> gBugsBySeverity{};
+std::array<std::atomic<uint64_t>, kNumComponents> gBugsByComponent{};
+std::vector<FindingAlert> gPendingAlerts;
 std::atomic<bool> gStopRequested{false};
 std::atomic<bool> gInterrupted{false};
 std::unordered_set<std::string> gHarvestedArtifacts;
@@ -426,15 +535,26 @@ void harvestCrashArtifact(const Config &cfg, EngineKind eng, const fs::path &art
     }
 
     std::string kind = "FATAL_CRASH";
-    if (key.find("ubsan-trap") != std::string::npos) kind = "UBSAN_UNDEFINED_BEHAVIOR";
-    else if (key.find("timeout-") != std::string::npos) kind = "HANG_TIMEOUT";
-    else if (key.find("oom-") != std::string::npos) kind = "OUT_OF_MEMORY";
+    FindingSeverity sev = FindingSeverity::Critical;
+    FindingComponent comp = FindingComponent::Runtime;
+    if (key.find("ubsan-trap") != std::string::npos) {
+        kind = "UBSAN_UNDEFINED_BEHAVIOR";
+        sev = FindingSeverity::Critical;
+    } else if (key.find("timeout-") != std::string::npos) {
+        kind = "HANG_TIMEOUT";
+        sev = FindingSeverity::High;
+    } else if (key.find("oom-") != std::string::npos) {
+        kind = "OUT_OF_MEMORY";
+        sev = FindingSeverity::Critical;
+    }
 
     std::ofstream ofs(cfg.huntedFile, std::ios::app | std::ios::binary);
     if (ofs) {
         ofs << "================================================================================\n"
             << "[HUNTED BUG] " << kind << " (engine=" << engineLabel(eng)
             << ", worker=" << workerId << ", exit=" << exitCode << ")\n"
+            << "Severity  : " << severityName(sev) << "\n"
+            << "Component : " << componentName(comp) << "\n"
             << "Timestamp : " << utcNow() << "\n"
             << "Artifact  : " << artPath.string() << " (" << payload.size() << " bytes)\n";
         if (!stderrTail.empty()) {
@@ -476,7 +596,7 @@ void harvestCrashArtifact(const Config &cfg, EngineKind eng, const fs::path &art
         if (!fs::exists(regFile, rec)) {
             std::ofstream rofs(regFile, std::ios::binary | std::ios::trunc);
             if (rofs) {
-                rofs << "# auto-exported fuzzer regression | kind=" << kind
+                rofs << "// auto-exported fuzzer regression | kind=" << kind
                      << " | engine=" << engineLabel(eng) << " | sig=0x" << hexSig << "\n"
                      << stagSrc;
                 if (stagSrc.empty() || stagSrc.back() != '\n') rofs << "\n";
@@ -487,6 +607,12 @@ void harvestCrashArtifact(const Config &cfg, EngineKind eng, const fs::path &art
     gCrashBugs.fetch_add(1, std::memory_order_relaxed);
     gBugsHunted.fetch_add(1, std::memory_order_relaxed);
     gBugsByEngine[static_cast<size_t>(eng)].fetch_add(1, std::memory_order_relaxed);
+    gBugsBySeverity[static_cast<size_t>(sev)].fetch_add(1, std::memory_order_relaxed);
+    gBugsByComponent[static_cast<size_t>(comp)].fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> alk(gAlertMtx);
+        gPendingAlerts.push_back(FindingAlert{sev, comp, kind, engineShort(eng), key});
+    }
 }
 
 // Auto-bootstrap 96 diverse structured seeds from scratch whenever corpus is empty or --fresh-corpus!
@@ -524,9 +650,41 @@ void autoBootstrapCorpus(const Config &cfg) {
 
 void parseWorkerLine(const std::string &line, WorkerState &ws) {
     if (line.rfind("STAG_HUNTED_BUG:", 0) == 0) {
+        // Format: STAG_HUNTED_BUG:<ENGINE>:<SEVERITY>:<COMPONENT>:<CATEGORY>:0x<SIG>
+        std::vector<std::string> parts;
+        size_t pos = 0;
+        while (pos <= line.size()) {
+            size_t next = line.find(':', pos);
+            if (next == std::string::npos) {
+                parts.push_back(line.substr(pos));
+                break;
+            }
+            parts.push_back(line.substr(pos, next - pos));
+            pos = next + 1;
+        }
+        FindingSeverity sev = FindingSeverity::Medium;
+        FindingComponent comp = FindingComponent::Runtime;
+        std::string cat = "ORACLE_VIOLATION";
+        std::string sigHex = "0x0";
+        if (parts.size() >= 6) {
+            sev = parseSeverity(parts[2]);
+            comp = parseComponent(parts[3]);
+            cat = parts[4];
+            sigHex = parts[5];
+        } else if (parts.size() >= 4) {
+            cat = parts[2];
+            sigHex = parts[3];
+        }
         gInvariantBugs.fetch_add(1, std::memory_order_relaxed);
         gBugsHunted.fetch_add(1, std::memory_order_relaxed);
         gBugsByEngine[static_cast<size_t>(ws.engine)].fetch_add(1, std::memory_order_relaxed);
+        gBugsBySeverity[static_cast<size_t>(sev)].fetch_add(1, std::memory_order_relaxed);
+        gBugsByComponent[static_cast<size_t>(comp)].fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> alk(gAlertMtx);
+            gPendingAlerts.push_back(
+                FindingAlert{sev, comp, std::move(cat), engineShort(ws.engine), std::move(sigHex)});
+        }
         return;
     }
     if (!line.empty() && line[0] == '#') {
@@ -564,7 +722,7 @@ void writeLogReport(const Config &cfg, const std::string &startTimestamp, double
     rep << "stag-fuzz coverage & differential verification report ("
         << (isFinal ? (gInterrupted.load() ? "interrupted" : "completed") : "snapshot") << ")\n";
     rep << "--------------------------------------------------------------------------------\n";
-    rep << "engines         : libFuzzer, Honggfuzz, AFL++, MOpt+RedQueen, AutoTokens, Gramatron+AST\n";
+    rep << "engines         : libFuzzer, Honggfuzz, AFL++, MOpt+RedQueen, AutoTokens, Gramatron+AST, DiagSoundness, CImport\n";
     rep << "instrumentation : clang -O2, sancov (8bit/cmp), ubsan-trap, llvm-cov\n";
     rep << "started (utc)   : " << startTimestamp << "\n";
     rep << "updated (utc)   : " << utcNow() << "\n";
@@ -590,6 +748,21 @@ void writeLogReport(const Config &cfg, const std::string &startTimestamp, double
     rep << "restarts        : " << totalRestarts << "\n";
     rep << "findings        : " << totalBugs << " (crash/ubsan/timeout=" << crashBugs
         << ", oracle=" << invBugs << ") -> " << cfg.huntedFile.string() << "\n";
+    rep << "  by severity   : CRITICAL=" << gBugsBySeverity[0].load(std::memory_order_relaxed)
+        << " HIGH=" << gBugsBySeverity[1].load(std::memory_order_relaxed)
+        << " MEDIUM=" << gBugsBySeverity[2].load(std::memory_order_relaxed)
+        << " LOW=" << gBugsBySeverity[3].load(std::memory_order_relaxed) << "\n";
+    rep << "  by component  :";
+    bool anyCompRep = false;
+    for (size_t c = 0; c < kNumComponents; ++c) {
+        const uint64_t cnt = gBugsByComponent[c].load(std::memory_order_relaxed);
+        if (cnt > 0) {
+            rep << " " << componentName(static_cast<FindingComponent>(c)) << "=" << cnt;
+            anyCompRep = true;
+        }
+    }
+    if (!anyCompRep) rep << " none";
+    rep << "\n";
     rep << "regressions     : " << cfg.regressionDir.string() << "\n";
     rep << "--------------------------------------------------------------------------------\n";
     if (cov.valid) {
@@ -645,14 +818,52 @@ void runWorkerLoop(const Config &cfg, uint64_t targetRuns, const fs::path &crash
 
         // 1 designated publisher per engine writes to sharedCorpusDir; all other workers
         // read from sharedCorpusDir and keep new seeds local/in-RAM (zero NTFS storms!).
+        // For LLVM libFuzzer, libFuzzer unconditionally replays every file in its input corpus
+        // before counting `-runs=N`. When `sharedCorpusDir` is larger than half the worker's
+        // run budget, stage a strided sample into a local seed dir so bounded runs terminate on
+        // budget instead of spending minutes replaying tens of thousands of seeds.
         const uint32_t reloadSec = (remaining > 5000) ? 45 : 0;
         std::ostringstream cmd;
         cmd << quoteArg(workerExe.string()) << " ";
-        if (ws.engine == EngineKind::LibFuzzer && !ws.isPublisher) {
-            const fs::path localDir = cfg.workDir / "local" / ("lf_w" + std::to_string(ws.id));
+        if (ws.engine == EngineKind::LibFuzzer) {
+            const uint64_t seedCap = std::max<uint64_t>(64ULL, remaining / 2ULL);
+            std::vector<fs::path> allSeeds;
             std::error_code dirEc;
-            fs::create_directories(localDir, dirEc);
-            cmd << quoteArg(localDir.string()) << " " << quoteArg(cfg.corpusDir.string());
+            if (fs::is_directory(cfg.corpusDir, dirEc)) {
+                for (const auto &ent : fs::directory_iterator(cfg.corpusDir, dirEc)) {
+                    if (ent.is_regular_file(dirEc)) {
+                        allSeeds.push_back(ent.path());
+                    }
+                }
+            }
+            if (allSeeds.size() > seedCap) {
+                const fs::path sampleDir =
+                    cfg.workDir / "local" / ("lf_sample_w" + std::to_string(ws.id));
+                fs::remove_all(sampleDir, dirEc);
+                fs::create_directories(sampleDir, dirEc);
+                const size_t step = std::max<size_t>(1, allSeeds.size() / static_cast<size_t>(seedCap));
+                size_t copied = 0;
+                for (size_t idx = (static_cast<size_t>(ws.id) % step);
+                     idx < allSeeds.size() && copied < seedCap; idx += step) {
+                    fs::copy_file(allSeeds[idx], sampleDir / allSeeds[idx].filename(),
+                                  fs::copy_options::overwrite_existing, dirEc);
+                    ++copied;
+                }
+                if (ws.isPublisher) {
+                    cmd << quoteArg(sampleDir.string());
+                } else {
+                    const fs::path localDir =
+                        cfg.workDir / "local" / ("lf_w" + std::to_string(ws.id));
+                    fs::create_directories(localDir, dirEc);
+                    cmd << quoteArg(localDir.string()) << " " << quoteArg(sampleDir.string());
+                }
+            } else if (!ws.isPublisher) {
+                const fs::path localDir = cfg.workDir / "local" / ("lf_w" + std::to_string(ws.id));
+                fs::create_directories(localDir, dirEc);
+                cmd << quoteArg(localDir.string()) << " " << quoteArg(cfg.corpusDir.string());
+            } else {
+                cmd << quoteArg(cfg.corpusDir.string());
+            }
         } else {
             cmd << quoteArg(cfg.corpusDir.string());
         }
@@ -830,12 +1041,12 @@ void runWorkerLoop(const Config &cfg, uint64_t targetRuns, const fs::path &crash
 
 void printUsage(const char *prog) {
     std::cout
-        << "stag-fuzz: 6-engine coverage-guided compiler fuzzer\n"
-        << "  engines: libFuzzer, Honggfuzz, AFL++, MOpt+RedQueen, AutoTokens, Gramatron+AST\n\n"
+        << "stag-fuzz: 8-engine coverage-guided compiler fuzzer\n"
+        << "  engines: libFuzzer, Honggfuzz, AFL++, MOpt+RedQueen, AutoTokens, Gramatron+AST, DiagSoundness, CImport\n\n"
         << "usage: " << prog << " [options]\n\n"
         << "options:\n"
-        << "  --runs=<N>             rounds per engine (total execs = 6*N; default: 20000)\n"
-        << "  --threads=<N|auto>     worker processes across 6 engines (default: auto)\n"
+        << "  --runs=<N>             rounds per engine (total execs = 8*N; default: 20000)\n"
+        << "  --threads=<N|auto>     worker processes across 8 engines (default: auto)\n"
         << "  --max-time=<sec>       wall-clock limit in seconds (default: 0 = unlimited)\n"
         << "  --corpus=<dir>         shared corpus directory (synthesized if empty)\n"
         << "  --fresh-corpus         clear corpus directory before starting\n"
@@ -877,6 +1088,8 @@ int main(int argc, char **argv) {
     cfg.engineExes[3] = exeDir / "stag_fuzzer_mopt_rq.exe";
     cfg.engineExes[4] = exeDir / "stag_fuzzer_autotokens.exe";
     cfg.engineExes[5] = exeDir / "stag_fuzzer_gramatron.exe";
+    cfg.engineExes[6] = exeDir / "stag_fuzzer_diag_soundness.exe";
+    cfg.engineExes[7] = exeDir / "stag_fuzzer_cimport.exe";
 #else
     cfg.engineExes[0] = exeDir / "stag_fuzzer_libfuzzer";
     cfg.engineExes[1] = exeDir / "stag_fuzzer_honggfuzz";
@@ -884,6 +1097,8 @@ int main(int argc, char **argv) {
     cfg.engineExes[3] = exeDir / "stag_fuzzer_mopt_rq";
     cfg.engineExes[4] = exeDir / "stag_fuzzer_autotokens";
     cfg.engineExes[5] = exeDir / "stag_fuzzer_gramatron";
+    cfg.engineExes[6] = exeDir / "stag_fuzzer_diag_soundness";
+    cfg.engineExes[7] = exeDir / "stag_fuzzer_cimport";
 #endif
     cfg.corpusDir = fuzzerRoot / "corpus";
     cfg.dictFile = fuzzerRoot / "stag.dict";
@@ -953,6 +1168,7 @@ int main(int argc, char **argv) {
     const fs::path crashDir = cfg.workDir / "crashes";
     const fs::path profDir = cfg.workDir / "profiles";
     std::error_code ec;
+    fs::remove_all(crashDir, ec);
     fs::create_directories(crashDir, ec);
     fs::remove_all(profDir, ec);
     fs::create_directories(profDir, ec);
@@ -967,13 +1183,15 @@ int main(int argc, char **argv) {
     }
     const uint64_t totalTargetExecs = cfg.roundsPerEngine * static_cast<uint64_t>(kNumEngines);
 
-    std::cout << "stag-fuzz: 6-engine coverage-guided compiler fuzzer (sancov, ubsan-trap, llvm-cov)\n"
+    std::cout << "stag-fuzz: 8-engine coverage-guided compiler fuzzer (sancov, ubsan-trap, llvm-cov)\n"
               << "  engines : [1] libFuzzer (" << coresPerEngine[0] << ")"
               << "  [2] Honggfuzz (" << coresPerEngine[1] << ")"
-              << "  [3] AFL++ (" << coresPerEngine[2] << ")\n"
-              << "            [4] MOpt+RedQueen (" << coresPerEngine[3] << ")"
-              << "  [5] AutoTokens (" << coresPerEngine[4] << ")"
-              << "  [6] Gramatron+AST (" << coresPerEngine[5] << ")\n"
+              << "  [3] AFL++ (" << coresPerEngine[2] << ")"
+              << "  [4] MOpt+RedQueen (" << coresPerEngine[3] << ")\n"
+              << "            [5] AutoTokens (" << coresPerEngine[4] << ")"
+              << "  [6] Gramatron+AST (" << coresPerEngine[5] << ")"
+              << "  [7] DiagSoundness (" << coresPerEngine[6] << ")"
+              << "  [8] CImport (" << coresPerEngine[7] << ")\n"
               << "  target  : " << fmtCommas(cfg.roundsPerEngine)
               << " rounds/engine (" << fmtCommas(totalTargetExecs) << " total execs)"
               << (cfg.maxTimeSec > 0 ? (" | max " + std::to_string(cfg.maxTimeSec) + "s") : "")
@@ -1098,6 +1316,27 @@ int main(int argc, char **argv) {
             covSnap = gLiveCov;
         }
 
+        // Flush any newly discovered finding alerts cleanly ABOVE the live progress bar!
+        {
+            std::vector<FindingAlert> alerts;
+            {
+                std::lock_guard<std::mutex> alk(gAlertMtx);
+                alerts.swap(gPendingAlerts);
+            }
+            if (!alerts.empty()) {
+                if (isTty && prevLineLen > 0) {
+                    std::cout << "\r" << std::string(prevLineLen, ' ') << "\r";
+                    prevLineLen = 0;
+                }
+                for (const auto &al : alerts) {
+                    std::cout << "[finding] " << severityName(al.severity) << " | "
+                              << componentName(al.component) << " | " << al.category
+                              << " (engine=" << al.engine << ", id=" << al.sigHex << ")\n";
+                }
+                std::cout << std::flush;
+            }
+        }
+
         const bool shouldPrint =
             allDone || isTty ||
             std::chrono::duration<double>(now - lastPrint).count() >= 2.0;
@@ -1111,6 +1350,7 @@ int main(int argc, char **argv) {
             bar.reserve(kBarW);
             for (int b = 0; b < kBarW; ++b) bar.push_back(b < filled ? '#' : '-');
 
+            const uint64_t totalF = gBugsHunted.load(std::memory_order_relaxed);
             std::ostringstream core;
             core << "[" << bar << "] " << std::fixed << std::setprecision(1) << (frac * 100.0)
                  << "% | " << fmtCompact(doneRounds) << "/" << fmtCompact(cfg.roundsPerEngine)
@@ -1119,7 +1359,22 @@ int main(int argc, char **argv) {
                  << " | cov ";
             if (covSnap.valid) core << std::setprecision(2) << covSnap.linePct << "%";
             else core << "--";
-            core << " | find " << gBugsHunted.load(std::memory_order_relaxed);
+            core << " | find " << totalF;
+            if (totalF > 0) {
+                core << " [C:" << gBugsBySeverity[0].load(std::memory_order_relaxed)
+                     << " H:" << gBugsBySeverity[1].load(std::memory_order_relaxed)
+                     << " M:" << gBugsBySeverity[2].load(std::memory_order_relaxed)
+                     << " L:" << gBugsBySeverity[3].load(std::memory_order_relaxed);
+                bool firstComp = true;
+                for (size_t c = 0; c < kNumComponents; ++c) {
+                    const uint64_t cnt = gBugsByComponent[c].load(std::memory_order_relaxed);
+                    if (cnt == 0) continue;
+                    core << (firstComp ? " | " : " ")
+                         << componentShort(static_cast<FindingComponent>(c)) << ":" << cnt;
+                    firstComp = false;
+                }
+                core << "]";
+            }
 
             std::string rendered = core.str();
             std::ostringstream engDetail;
@@ -1128,7 +1383,9 @@ int main(int argc, char **argv) {
                       << " AFL:" << fmtCompact(engRuns[2])
                       << " MQ:" << fmtCompact(engRuns[3])
                       << " AT:" << fmtCompact(engRuns[4])
-                      << " GR:" << fmtCompact(engRuns[5]);
+                      << " GR:" << fmtCompact(engRuns[5])
+                      << " DS:" << fmtCompact(engRuns[6])
+                      << " CI:" << fmtCompact(engRuns[7]);
             const std::string detailStr = engDetail.str();
             if (static_cast<int>(rendered.size() + detailStr.size()) <= maxCols) {
                 rendered += detailStr;
@@ -1198,7 +1455,9 @@ int main(int argc, char **argv) {
               << " AFL=" << fmtCommas(finalEngRuns[2])
               << " MQ=" << fmtCommas(finalEngRuns[3])
               << " AT=" << fmtCommas(finalEngRuns[4])
-              << " GR=" << fmtCommas(finalEngRuns[5]) << ")\n"
+              << " GR=" << fmtCommas(finalEngRuns[5])
+              << " DS=" << fmtCommas(finalEngRuns[6])
+              << " CI=" << fmtCommas(finalEngRuns[7]) << ")\n"
               << "  corpus  : " << fmtCommas(finalCorpusCount)
               << " units | peak_ft=" << fmtCommas(peakFt) << "\n";
     if (finalCov.valid) {
@@ -1207,7 +1466,22 @@ int main(int argc, char **argv) {
                   << fmtCommas(finalCov.linesTotal) << ") | " << finalCov.fnPct
                   << "% funcs | " << finalCov.branchPct << "% branches\n";
     }
-    std::cout << "  findings: " << totalBugs << " -> " << cfg.huntedFile.string()
+    std::cout << "  findings: " << totalBugs
+              << " [CRITICAL=" << gBugsBySeverity[0].load(std::memory_order_relaxed)
+              << " HIGH=" << gBugsBySeverity[1].load(std::memory_order_relaxed)
+              << " MEDIUM=" << gBugsBySeverity[2].load(std::memory_order_relaxed)
+              << " LOW=" << gBugsBySeverity[3].load(std::memory_order_relaxed) << "]";
+    bool anyCompOut = false;
+    for (size_t c = 0; c < kNumComponents; ++c) {
+        const uint64_t cnt = gBugsByComponent[c].load(std::memory_order_relaxed);
+        if (cnt > 0) {
+            std::cout << (anyCompOut ? " " : " (")
+                      << componentName(static_cast<FindingComponent>(c)) << "=" << cnt;
+            anyCompOut = true;
+        }
+    }
+    if (anyCompOut) std::cout << ")";
+    std::cout << " -> " << cfg.huntedFile.string()
               << " (regressions: " << cfg.regressionDir.string() << ")\n"
               << "  report  : " << cfg.logFile.string() << "\n";
 

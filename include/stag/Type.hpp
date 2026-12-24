@@ -108,6 +108,11 @@ struct RecordFieldInfo {
     std::string name;
     TypeId type = 0;
     Span span;
+    uint64_t cByteOffset = 0;     // Exact byte offset from libclang (valid when hasExplicitCLayout)
+    uint64_t cTotalBitOffset = 0; // Exact bit offset from libclang (for C bitfields & layout)
+    uint32_t bitWidth = 0;        // Non-zero for C bitfields (1..64)
+    bool isBitfield = false;
+    bool isConst = false;         // True for C `const` struct fields
 };
 
 struct RecordDef {
@@ -121,6 +126,9 @@ struct RecordDef {
     bool isOpaque = false;
     bool isUnion = false;
     bool isPacked = false;
+    bool hasExplicitCLayout = false;
+    uint64_t cSizeBytes = 0;
+    uint64_t cAlignBytes = 1;
     bool isZeroSized = false;
     bool hasCycle = false;
     bool bodyResolved = false;

@@ -71,10 +71,14 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     const bool genArraysAndPrim = bs.coin(1, 2);
     const bool genAsmAndTest = bs.coin(1, 4);
     const bool genLowLevel = bs.coin(1, 2);
-    const uint32_t llKind = genLowLevel ? bs.range(5) : 0;
-    const bool genErrorEdge = bs.coin(1, 8); // intentional semantic/const/escape traps!
+    const uint32_t llKind = genLowLevel ? bs.range(7) : 0;
+    const bool genContractsAndCrit = bs.coin(2, 3);
+    const uint32_t z3Kind = genContractsAndCrit ? bs.range(10) : 0;
+    const bool genErrorEdge = bs.coin(1, 8); // intentional semantic/const/escape/contract traps!
 
-    const uint32_t blockStyle = bs.range(3); // 0=indent, 1=braces, 2=end
+    // Bias 50% toward official brace blocks while still fuzzing deprecated indent/end paths.
+    const uint32_t styleRoll = bs.range(4);
+    const uint32_t blockStyle = (styleRoll < 2) ? 1U : ((styleRoll == 2) ? 0U : 2U); // 0=indent, 1=braces, 2=end
     const char *semi = bs.coin(1, 5) ? ";" : "";
 
     auto openBlk = [&]() -> const char * {
@@ -87,10 +91,12 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     };
 
     static constexpr const char *kFnHints[] = {"", "@inline\n", "@noinline\n", "@hot\n",
-                                               "@cold\n", "@pure\n"};
+                                               "@cold\n", "@pure\n", "@critical\n",
+                                               "@hint(noinline, hot)\n"};
     static constexpr const char *kLoopHints[] = {"", "@parallel\n", "@noparallel\n",
                                                  "@vectorize\n", "@novectorize\n",
-                                                 "@unroll(4)\n", "@unroll(full)\n"};
+                                                 "@unroll(4)\n", "@unroll(full)\n",
+                                                 "@nounroll\n"};
 
     if (useOutcome) out << "use kit.outcome\n";
     if (useText) out << "use kit.text (Text)\n";
@@ -162,12 +168,21 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     }
 
     // =========================================================================
-    // 2. CAbi & FFI subsystem stress generator: extern "C" func, extern record, @packed,
-    //    extern union, HFA float structs, large >16B structs, variadic externs!
+    // 2. CAbi, Direct C Header Import (`use c`), & FFI stress generator
     // =========================================================================
     if (genCAbi) {
-        const uint32_t abiKind = bs.range(4);
-        if (abiKind == 0) {
+        const uint32_t abiKind = bs.range(5);
+        if (abiKind == 4) {
+            out << "use c <math.h> as cmath\n";
+            out << "use c <string.h> as cstr\n";
+            out << "use c <stdint.h> as cstdint\n";
+            out << "func use_c_hdr(x: f64) -> i64" << openBlk();
+            out << "    r := cmath.sqrt(cmath.fabs(x) + 1.0)\n";
+            out << "    n := cstr.strlen(\"stag\".ptr)\n";
+            out << "    v: cstdint.uint32_t := 7u32\n";
+            out << "    return (r as i64) + (n as i64) + (v as i64)\n";
+            out << closeBlk("");
+        } else if (abiKind == 0) {
             out << "extern record CSmall" << openBlk();
             out << "    a: i32\n    b: f32\n";
             out << closeBlk("");
@@ -263,7 +278,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     out << "record Vec2" << openBlk();
     out << "    x: i64\n    y: i64\n";
     out << closeBlk("");
-    out << kFnHints[bs.range(6)];
+    out << kFnHints[bs.range(8)];
     out << "func vec_norm(p: *Vec2) -> i64" << openBlk();
     out << "    return p.x * p.x + p.y * p.y" << semi << "\n";
     out << closeBlk("");
@@ -319,11 +334,11 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     // =========================================================================
     if (genParKernel) {
         const uint32_t k = bs.range(14);
-        out << kFnHints[bs.range(6)];
+        out << kFnHints[bs.range(8)];
         switch (k) {
         case 0: // 1D transform (exclusive/inclusive, forward/reversed)
             out << "func k_map(dst: []mut i64, src: []i64, n: i64)" << openBlk();
-            out << "    " << kLoopHints[bs.range(7)];
+            out << "    " << kLoopHints[bs.range(8)];
             out << (bs.coin() ? "    for i in 0..n" : "    for i in 0..=n") << openBlk();
             if (bs.coin()) {
                 out << "        dst[i] = src[i] * " << (1 + bs.range(7)) << " + " << bs.range(9) << "\n";
@@ -336,7 +351,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
         case 1: // Multi-monoid reduction (+=, *=, ^=, &=, |=, min, max)
             out << "func k_red(xs: []i64) -> i64" << openBlk();
             out << "    var acc: i64 = " << (bs.coin() ? "0" : "1") << "\n";
-            out << "    " << kLoopHints[bs.range(7)];
+            out << "    " << kLoopHints[bs.range(8)];
             if (bs.coin()) {
                 out << "    for x in xs" << openBlk();
             } else {
@@ -358,7 +373,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             break;
         case 2: // Widening vs narrowing casts in subscripts
             out << "func k_cast(dst: []mut i64, n: i32)" << openBlk();
-            out << "    " << kLoopHints[bs.range(7)];
+            out << "    " << kLoopHints[bs.range(8)];
             if (bs.coin()) {
                 out << "    for i in 0i32..n" << openBlk();
                 out << "        dst[i as i64] = (i as i64) * 3\n";
@@ -371,7 +386,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             break;
         case 3: // Indirect gather read + runtime alias check
             out << "func k_gather(dst: []mut i64, lut: []i64, idx: []i64)" << openBlk();
-            out << "    " << kLoopHints[bs.range(7)];
+            out << "    " << kLoopHints[bs.range(8)];
             out << "    for i in 0..dst.len" << openBlk();
             out << "        dst[i] = lut[idx[i]] + i\n";
             out << closeBlk("    ");
@@ -379,7 +394,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             break;
         case 4: // Idiomatic `for p in &mut dst`
             out << "func k_for_mut(var dst: []mut i64, bias: []i64)" << openBlk();
-            out << "    " << kLoopHints[bs.range(7)];
+            out << "    " << kLoopHints[bs.range(8)];
             out << "    for p in &mut dst" << openBlk();
             out << "        *p = *p * 2 + bias[0]\n";
             out << closeBlk("    ");
@@ -387,7 +402,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             break;
         case 5: // 2D nested / collapse + stencil
             out << "func k_2d(grid: []mut i64, rows: i64, cols: i64)" << openBlk();
-            out << "    " << kLoopHints[bs.range(7)];
+            out << "    " << kLoopHints[bs.range(8)];
             out << "    for i in 0.." << (bs.coin() ? "8" : "rows") << openBlk();
             out << "        for j in 0..cols" << openBlk();
             out << "            grid[i * cols + j] = i * 10 + j\n";
@@ -405,7 +420,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             break;
         case 7: // AoS read-only & mutating field helpers
             out << "func k_aos(pts: []mut Vec2)" << openBlk();
-            out << "    " << kLoopHints[bs.range(7)];
+            out << "    " << kLoopHints[bs.range(8)];
             out << "    for i in 0..pts.len" << openBlk();
             out << "        v := vec_norm(&pts[i])\n        vec_bump(&mut pts[i].x, v)\n";
             out << closeBlk("    ");
@@ -454,7 +469,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             break;
         case 12: // Fixed 2D stack array + SIMD math intrinsics
             out << "func k_math(dst: []mut f64, src: []f64)" << openBlk();
-            out << "    " << kLoopHints[bs.range(7)];
+            out << "    " << kLoopHints[bs.range(8)];
             out << "    for i in 0..dst.len" << openBlk();
             out << "        dst[i] = src[i] * 2.5 + 1.0\n";
             out << closeBlk("    ");
@@ -479,7 +494,7 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
     }
 
     // =========================================================================
-    // 4b. Opt-in Low-Level Systems Extensions (--allow-unsafe-lowlevel)
+    // 4b. Opt-in Low-Level Systems Extensions (--unsafe)
     // =========================================================================
     if (genLowLevel) {
         if (llKind == 0) {
@@ -535,11 +550,16 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "    ptr_write_unaligned(dst, u + 1)\n";
             out << "    return ptr_read_volatile(dst)\n";
             out << closeBlk("");
-        } else {
+        } else if (llKind == 4) {
             out << "func ll_atomics() -> i64" << openBlk();
             out << "    var a: i64 = 10\n";
             out << "    var flg: bool = false\n";
             out << "    _ := atomic_fetch_add(&mut a, 5)\n";
+            out << "    _ := atomic_fetch_sub(&mut a, 1)\n";
+            out << "    _ := atomic_fetch_and(&mut a, 0xFF)\n";
+            out << "    _ := atomic_fetch_or(&mut a, 1)\n";
+            out << "    _ := atomic_fetch_xor(&mut a, 2)\n";
+            out << "    _ := atomic_xchg(&mut a, 15)\n";
             out << "    (prev, ok) := atomic_cas(&mut a, 15, 25)\n";
             out << "    (_, okb) := atomic_cas(&mut flg, false, true)\n";
             out << "    memory_fence()\n";
@@ -548,6 +568,162 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
             out << "    var buf: [8]u8 = [1u8; 8]\n";
             out << "    mem_zero_secure(&mut buf[0], 8)\n";
             out << "    return prev + (if ok && okb then atomic_load_acquire(&a) else 0)\n";
+            out << closeBlk("");
+        } else if (llKind == 5) {
+            out << "func ll_simd_ext(v: f32) -> i64" << openBlk();
+            out << "    var fb: [4]f32 = [v, v + 1.0f32, v + 2.0f32, v + 3.0f32]\n";
+            out << "    var ib: [4]i32 = [0i32, 1i32, 2i32, 3i32]\n";
+            out << "    va := simd_load_unaligned[vec[4]f32](&fb[0])\n";
+            out << "    vb := simd_splat[vec[4]f32](1.5f32)\n";
+            out << "    vf := simd_fma(va, vb, va)\n";
+            out << "    vs := simd_sqrt(simd_abs(simd_floor(simd_ceil(simd_min(simd_max(vf, va), vb)))))\n";
+            out << "    simd_store_nontemporal(&mut fb[0], vs)\n";
+            out << "    m := simd_ge(vs, vb)\n";
+            out << "    iv := simd_load_unaligned[vec[4]i32](&ib[0])\n";
+            out << "    gv := simd_gather(&fb[0], iv, m, vb)\n";
+            out << "    simd_scatter(&mut fb[0], iv, m, gv)\n";
+            out << "    bc := simd_bitcast[vec[4]i32](gv)\n";
+            out << "    arr4 := simd_to_array(bc)\n";
+            out << "    return (arr4[0] as i64) + (if simd_any(m) || simd_all(m) then 1 else 0)\n";
+            out << closeBlk("");
+        } else {
+            out << "func ll_hints_io(@noalias dst: *mut i64, @restrict src: *i64) -> i64" << openBlk();
+            out << "    assume_aligned(src, 8)\n";
+            out << "    assume_range(*src, 0, 1024)\n";
+            out << "    prefetch_write(dst, 2)\n";
+            out << "    v := ptr_read_nontemporal(src)\n";
+            out << "    ptr_write_nontemporal(dst, v + 1)\n";
+            out << "    if likely(v >= 0)" << openBlk();
+            out << "        return ptr_read_volatile(dst)\n";
+            out << closeBlk("    ");
+            out << "    return v\n";
+            out << closeBlk("");
+        }
+    }
+
+    // =========================================================================
+    // 4c. Formal Contracts, @trusted, @critical, Recursive Shapes & Z3 Kernels
+    // =========================================================================
+    if (genContractsAndCrit) {
+        if (z3Kind == 0) {
+            out << "@requires(n > 0)\n";
+            out << "@ensures(result >= 0 && result < n)\n";
+            out << "func z3_clamp(x: i64, n: i64) -> i64" << openBlk();
+            out << "    if x < 0:\n        return 0\n";
+            out << "    if x >= n:\n        return n - 1\n";
+            out << "    return x\n";
+            out << closeBlk("");
+        } else if (z3Kind == 1) {
+            out << "record ZNode" << openBlk();
+            out << "    val: i64\n    next: *mut ZNode\n";
+            out << closeBlk("");
+            out << "func z3_list_sum() -> i64" << openBlk();
+            out << "    var s: i64 = 0\n";
+            out << "    zone lz" << openBlk();
+            out << "        n1 := lz.new(ZNode { val: 5, next: null })\n";
+            out << "        n2 := lz.new(ZNode { val: 7, next: n1 })\n";
+            out << "        var cur: *mut ZNode = n2\n";
+            out << "        while cur != null" << openBlk();
+            out << "            s = s + cur.val\n            cur = cur.next\n";
+            out << closeBlk("        ");
+            out << closeBlk("    ");
+            out << "    return s\n";
+            out << closeBlk("");
+        } else if (z3Kind == 2) {
+            out << "@critical\n";
+            out << "func z3_crit_scan(a: []i64) -> i64" << openBlk();
+            out << "    var unused_pad: i64 = a.len\n";
+            out << "    var i: i64 = 0\n    var acc: i64 = 0\n";
+            out << "    @invariant(i >= 0 && i <= a.len)\n";
+            out << "    @decreases(a.len - i)\n";
+            out << "    while i < a.len" << openBlk();
+            out << "        acc = acc + a[i]\n        i = i + 1\n";
+            out << closeBlk("    ");
+            out << "    return acc\n";
+            out << closeBlk("");
+        } else if (z3Kind == 3) {
+            out << "@trusted\n";
+            out << "@requires(n > 0)\n";
+            out << "@ensures(result >= 0 && result < n)\n";
+            out << "func z3_trusted_slot(k: i64, n: i64) -> i64" << openBlk();
+            out << "    return 0\n";
+            out << closeBlk("");
+            out << "func z3_ring(buf: []i64, h: i64, cap: i64) -> i64" << openBlk();
+            out << "    if cap <= 0 || cap > buf.len:\n        return 0\n";
+            out << "    s := h & (cap - 1)\n";
+            out << "    return buf[s]\n";
+            out << closeBlk("");
+        } else if (z3Kind == 4) {
+            out << "func z3_bsearch(a: []i64, key: i64) -> i64" << openBlk();
+            out << "    var lo: i64 = 0\n    var hi: i64 = a.len\n";
+            out << "    while lo < hi" << openBlk();
+            out << "        mid := lo + (hi - lo) / 2\n";
+            out << "        if a[mid] == key { return mid }\n";
+            out << "        if a[mid] < key { lo = mid + 1 } else { hi = mid }\n";
+            out << closeBlk("    ");
+            out << "    return -1\n";
+            out << closeBlk("");
+        } else if (z3Kind == 5) {
+            // Implicational loop invariant (`found => 0 <= best < a.len`)
+            out << "func z3_find_best(a: []i64, target: i64) -> i64" << openBlk();
+            out << "    var found: bool = false\n    var best: i64 = 0\n    var i: i64 = 0\n";
+            out << "    while i < a.len" << openBlk();
+            out << "        if a[i] == target { found = true; best = i }\n";
+            out << "        i += 1\n";
+            out << closeBlk("    ");
+            out << "    if found { return a[best] }\n";
+            out << "    return 0\n";
+            out << closeBlk("");
+        } else if (z3Kind == 6) {
+            // 3-variable merge loop (`k == i + j`) + merge termination
+            out << "func z3_merge_sum(a: []i64, b: []i64, dst: []mut i64) -> i64" << openBlk();
+            out << "    if dst.len < a.len + b.len { return 0 }\n";
+            out << "    var i: i64 = 0\n    var j: i64 = 0\n    var k: i64 = 0\n";
+            out << "    while i < a.len && j < b.len" << openBlk();
+            out << "        if a[i] <= b[j] { dst[k] = a[i]; i += 1 } else { dst[k] = b[j]; j += 1 }\n";
+            out << "        k += 1\n";
+            out << closeBlk("    ");
+            out << "    return k\n";
+            out << closeBlk("");
+        } else if (z3Kind == 7) {
+            // Quantified array content range invariant (`forall k: 0 <= lut[k] < buf.len`)
+            out << "func z3_lut_read(buf: []i64, idx: i64) -> i64" << openBlk();
+            out << "    if buf.len <= 0 { return 0 }\n";
+            out << "    var res: i64 = 0\n";
+            out << "    zone lz" << openBlk();
+            out << "        lut := lz.alloc[i64](4)\n";
+            out << "        var i: i64 = 0\n";
+            out << "        while i < 4" << openBlk();
+            out << "            lut[i] = i % buf.len\n";
+            out << "            i += 1\n";
+            out << closeBlk("        ");
+            out << "        if idx >= 0 && idx < 4 { res = buf[lut[idx]] }\n";
+            out << closeBlk("    ");
+            out << "    return res\n";
+            out << closeBlk("");
+        } else if (z3Kind == 8) {
+            // Sub-slice `a[1..3]` + `loop { if i >= sub.len { break } }` termination
+            out << "func z3_subslice_loop(a: []i64) -> i64" << openBlk();
+            out << "    if a.len < 4 { return 0 }\n";
+            out << "    sub := a[1..3]\n";
+            out << "    var i: i64 = 0\n    var sum: i64 = 0\n";
+            out << "    loop" << openBlk();
+            out << "        if i >= sub.len { break }\n";
+            out << "        sum += *ptr_offset(sub.ptr, i)\n";
+            out << "        i += 1\n";
+            out << closeBlk("    ");
+            out << "    return sum\n";
+            out << closeBlk("");
+        } else {
+            // Two-pointer converging window (`lo`, `hi`) with `hi - lo` termination
+            out << "func z3_two_ptr(a: []i64) -> i64" << openBlk();
+            out << "    if a.len <= 0 { return 0 }\n";
+            out << "    var lo: i64 = 0\n    var hi: i64 = a.len - 1\n    var acc: i64 = 0\n";
+            out << "    while lo < hi" << openBlk();
+            out << "        acc += a[lo] + a[hi]\n";
+            out << "        lo += 1\n        hi -= 1\n";
+            out << closeBlk("    ");
+            out << "    return acc\n";
             out << closeBlk("");
         }
     }
@@ -681,8 +857,46 @@ inline std::string synthesizeStagProgram(const uint8_t *data, size_t size) {
         } else if (llKind == 3) {
             out << "    var ll_d: i64 = 0\n    ll_s: i64 := 7\n";
             out << "    acc += ll_tail(5, 0) + ll_noalias(&mut ll_d, &ll_s)\n";
-        } else {
+        } else if (llKind == 4) {
             out << "    acc += ll_atomics()\n";
+        } else if (llKind == 5) {
+            out << "    acc += ll_simd_ext(2.0f32)\n";
+        } else {
+            out << "    var ll_d2: i64 = 0\n    ll_s2: i64 := 9\n";
+            out << "    acc += ll_hints_io(&mut ll_d2, &ll_s2)\n";
+        }
+    }
+    if (genContractsAndCrit) {
+        out << "    z3_arr: [4]i64 := [1, 2, 3, 4]\n";
+        if (z3Kind == 0) {
+            out << "    acc += z3_arr[z3_clamp(acc, 4)]\n";
+        } else if (z3Kind == 1) {
+            out << "    acc += z3_list_sum()\n";
+        } else if (z3Kind == 2) {
+            out << "    acc += z3_crit_scan(z3_arr[..])\n";
+            out << "    @critical" << openBlk();
+            out << "        var pad_c: i64 = acc\n        acc = pad_c + 1\n";
+            out << closeBlk("    ");
+        } else if (z3Kind == 3) {
+            out << "    sl_i := z3_trusted_slot(acc, 4)\n";
+            out << "    acc += z3_arr[sl_i] + z3_ring(z3_arr[..], acc, 4)\n";
+            out << "    @trusted" << openBlk();
+            out << "        acc = acc + z3_arr[0]\n";
+            out << closeBlk("    ");
+        } else if (z3Kind == 4) {
+            out << "    bi := z3_bsearch(z3_arr[..], 3)\n";
+            out << "    if bi >= 0 && bi < 4 { acc += z3_arr[bi] }\n";
+        } else if (z3Kind == 5) {
+            out << "    acc += z3_find_best(z3_arr[..], 3)\n";
+        } else if (z3Kind == 6) {
+            out << "    var z3_dst: [8]i64 = [0, 0, 0, 0, 0, 0, 0, 0]\n";
+            out << "    acc += z3_merge_sum(z3_arr[..], z3_arr[..], z3_dst[..])\n";
+        } else if (z3Kind == 7) {
+            out << "    acc += z3_lut_read(z3_arr[..], acc & 3)\n";
+        } else if (z3Kind == 8) {
+            out << "    acc += z3_subslice_loop(z3_arr[..])\n";
+        } else {
+            out << "    acc += z3_two_ptr(z3_arr[..])\n";
         }
     }
 

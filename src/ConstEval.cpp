@@ -1431,6 +1431,11 @@ private:
                                  "compile-time evaluation",
                                  expr.span);
                     return FlowResult::err();
+                } else if constexpr (std::is_same_v<T, hir::ProofAssertExpr> ||
+                                     std::is_same_v<T, hir::ContractPredExpr> ||
+                                     std::is_same_v<T, hir::ForallExpr>) {
+                    return FlowResult{FlowKind::Normal, EvalVal::fromConst(ConstValue::makeUnit()),
+                                      hir::kInvalidLoopId};
                 }
             },
             expr.node);

@@ -207,6 +207,8 @@ struct Stmt {
 struct BlockExpr {
     std::vector<Stmt> stmts;
     ExprPtr tail;
+    bool isTrusted = false;
+    bool isCritical = false;
 };
 
 enum class HintSource : uint8_t {
@@ -262,6 +264,10 @@ struct FnHints {
     bool pureHint = false;
     HintSource pureSource = HintSource::None;
     Span pureSpan;
+    bool trustedHint = false;
+    Span trustedSpan;
+    bool criticalHint = false;
+    Span criticalSpan;
 };
 
 struct LoopHints {
@@ -418,6 +424,8 @@ struct LoopExpr {
     ParallelKind parallelKind = ParallelKind::Unknown;
     std::optional<LoopParallelCert> parCert;
     LoopHints hints;
+    std::vector<ExprPtr> invariants;      // @invariant(bool_expr)
+    std::vector<ExprPtr> decreases;       // @decreases(int_expr)
 };
 
 struct BreakExpr {
@@ -502,7 +510,7 @@ enum class IntrinsicKind : uint8_t {
     MathLog10,
     MathPow,
 
-    // Low-level opt-in hardware & systems intrinsics (--allow-unsafe-lowlevel)
+    // Low-level opt-in hardware & systems intrinsics (--unsafe)
     // 1. Raw unaligned / volatile / non-temporal memory access
     PtrReadUnaligned,
     PtrWriteUnaligned,
@@ -632,6 +640,35 @@ struct ZoneOpExpr {
     ExprPtr arg1;
 };
 
+// Built-in pure proof-contract predicates (zero runtime codegen; evaluated in Z3).
+enum class ContractPredKind : uint8_t {
+    Old = 0,     // old(expr) inside @ensures
+    ValidPtr,    // valid_ptr(p)
+    ValidRange,  // valid_range(p, n)
+    Disjoint,    // disjoint(p1, n1, p2, n2)
+    SameAlloc,   // same_alloc(p1, p2)
+    InBounds,    // in_bounds(p, idx)
+};
+
+struct ContractPredExpr {
+    ContractPredKind kind = ContractPredKind::ValidPtr;
+    std::vector<ExprPtr> args;
+};
+
+// Inline formal proof checkpoint `@assert(bool_expr)` (zero runtime codegen).
+struct ProofAssertExpr {
+    ExprPtr condition;
+};
+
+// Bounded universal quantifier `forall(i in lo..hi, pred)` inside formal contracts.
+struct ForallExpr {
+    LocalId varLocal = kInvalidLocalId;
+    ExprPtr start;
+    ExprPtr end;
+    bool inclusive = false;
+    ExprPtr body;
+};
+
 using ExprVariant = std::variant<
     IntConst,
     FloatConst,
@@ -675,7 +712,10 @@ using ExprVariant = std::variant<
     PtrOffsetExpr,
     IntrinsicExpr,
     ZoneExpr,
-    ZoneOpExpr>;
+    ZoneOpExpr,
+    ContractPredExpr,
+    ProofAssertExpr,
+    ForallExpr>;
 
 struct Expr {
     ExprVariant node;
@@ -740,6 +780,16 @@ struct Function {
     bool hasBody = false;
     bool isVariadic = false;
     bool isInternal = false;
+    // Direct C header import metadata (populated by libclang importer):
+    bool isCImport = false;
+    bool isCStaticInline = false;
+    bool cAttrConst = false;    // GNU __attribute__((const)) — no memory reads/writes
+    bool cAttrPure = false;     // GNU __attribute__((pure))  — read-only memory
+    bool cAttrNoReturn = false; // _Noreturn / __attribute__((noreturn))
+    std::vector<bool> cParamNonNull;      // GNU __attribute__((nonnull(...))) / _Nonnull
+    std::vector<bool> cParamIsVoidPtr;    // True if original C param was `void*` / `const void*`
+    std::vector<std::string> cParamNames; // Original C parameter names for diagnostics
+    std::string cHeaderPath;    // Source C header for static-inline LLVM bitcode bridge
     CallingConv callingConv = CallingConv::Stag;
     std::string name;
     std::string irName;
@@ -749,6 +799,9 @@ struct Function {
     std::vector<LocalDecl> locals;
     ExprPtr body;
     FnHints hints;
+    std::vector<ExprPtr> requiresContracts; // @requires(bool_expr)
+    std::vector<ExprPtr> ensuresContracts;  // @ensures(bool_expr) referencing `result`
+    LocalId ensuresResultLocal = kInvalidLocalId;
     Span span;
 };
 
@@ -778,14 +831,119 @@ struct HintReportEntry {
     std::string detail;
 };
 
+enum class Z3ObligationKind : uint8_t {
+    RegionEscape = 0,
+    ZoneLifetime,
+    NullDeref,
+    IndexBounds,
+    SliceBounds,
+    PtrOffsetBounds,
+    RawMemBounds,
+    RawMemOverlap,
+    BorrowDisjoint,
+    CallArgDisjoint,
+    MoveOwnership,
+    DoubleDrop,
+    IndexOverflow,
+    IndexDivZero,
+    LoopInvariant,
+    CalleePrecondition,
+    Postcondition,
+    Termination,
+    LoopCarriedIndep,
+};
+
+enum class Z3ObligationVerdict : uint8_t {
+    Proved = 0,
+    CachedProved,
+    Disproved,
+    Unknown,
+};
+
+struct Z3ObligationRecord {
+    std::string fnName;
+    Z3ObligationKind kind = Z3ObligationKind::IndexBounds;
+    std::string description;
+    Span span;
+    Z3ObligationVerdict verdict = Z3ObligationVerdict::Proved;
+    std::string counterexample;
+    std::string smtScript;
+    double solveMs = 0.0;
+    bool wasSplit = false;
+};
+
+struct Z3LoopReportRecord {
+    std::string fnName;
+    LoopId loopId = kInvalidLoopId;
+    bool terminationProved = false;
+    std::string rankingDesc;
+    bool dataRaceChecked = false;
+    bool dataRaceFree = false;
+    std::string raceWitness;
+};
+
+struct Z3VerificationReport {
+    bool active = false;
+    std::string z3Executable;
+    std::string z3Version;
+    uint64_t totalVcs = 0;
+    uint64_t provedVcs = 0;
+    uint64_t cachedVcs = 0;
+    uint64_t splitVcs = 0;
+    uint64_t disprovedVcs = 0;
+    uint64_t unknownVcs = 0;
+    uint64_t trustedBoundaries = 0;
+    double totalSolveMs = 0.0;
+    std::vector<Z3ObligationRecord> obligations;
+    std::vector<Z3LoopReportRecord> loops;
+    std::vector<std::string> trustedLocations;
+    std::vector<FnId> szsmFallbackFnIds;
+    std::vector<std::string> szsmFallbackFunctions; // "fn_name: reason"
+};
+
+struct CInlineFnSpec {
+    std::string cName;
+    std::string linkSymbol;
+    std::string cReturnSpelling;
+    std::vector<std::string> cParamSpellings;
+    std::string customBody; // Optional custom C body (e.g. `return stdout;`)
+    bool cReturnIsVoid = false;
+    bool attrAlwaysInline = false;
+};
+
+struct CInlineUnit {
+    std::string headerPath;
+    bool isSystemHeader = false;
+    std::string resolvedDiskPath;
+    std::string headerContent; // Non-empty for virtual headers
+    std::vector<std::pair<std::string, std::string>> virtualSiblings;
+    std::vector<std::string> clangArgs;
+    std::string unitHash;
+    std::vector<CInlineFnSpec> functions;
+};
+
+struct ExportedConst {
+    std::string name;
+    TypeId type = TypeRegistry::kError;
+    ConstValue value;
+    Span span;
+};
+
 struct Program {
     TypeRegistry types;
     std::vector<ExternGlobal> externGlobals;
     std::vector<Function> functions;
+    std::vector<CInlineUnit> cInlineUnits;
     std::vector<TestEntry> tests;
+    std::vector<FnId> rootExportedFns;
+    std::vector<GlobalId> rootExportedStatics;
+    std::vector<RecordId> rootExportedRecords;
+    std::vector<ChoiceId> rootExportedChoices;
+    std::vector<ExportedConst> exportedConsts;
     std::unordered_map<TypeId, FnId> dropImplFns; // Concrete TypeId -> Drop::drop FnId
     std::vector<FnMemorySummary> fnMemorySummaries;
     std::vector<HintReportEntry> hintReport;
+    Z3VerificationReport z3Report;
     ParMode activeParMode = ParMode::Off;
     uint64_t calibratedDispatchNs = 0;
     FnId mainFn = kInvalidFnId;

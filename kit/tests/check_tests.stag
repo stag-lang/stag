@@ -12,14 +12,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Native test suite for kit.check.
 use kit.check
 use kit.maybe (Maybe)
 use kit.outcome (Outcome)
 use kit.text (Text)
 
-test "numeric, boolean, string, and floating-point assertions":
+test "numeric, boolean, string, and floating-point assertions" {
     check.ok(true)
     check.assert(2 + 2 == 4, "basic arithmetic")
     check.eq_i32(7i32, 7i32, "eq_i32")
@@ -35,23 +34,22 @@ test "numeric, boolean, string, and floating-point assertions":
     check.ne_str("stag", "other", "ne_str")
     check.contains_str("hello stag world", "stag", "contains_str")
     check.near_f64(3.14159, 3.1415, 0.001, "near_f64")
+}
 
-test "Text, generic Eq, Maybe, and Outcome assertions":
+test "Text, generic Eq, Maybe, and Outcome assertions" {
     t := Text.from_str("hello")
     check.eq_text(&t, "hello", "eq_text")
-
     a: i64 := 42
     b: i64 := 42
     c: i64 := 99
     check.eq(&a, &b, "generic eq")
     check.ne(&a, &c, "generic ne")
-
     ms := Maybe[i64].Some(5)
     mn := Maybe[i64].None
     check.is_some(&ms, "is_some")
     check.is_none(&mn, "is_none")
-
     okv := Outcome[i64, i32].Ok(10)
     errv := Outcome[i64, i32].Err(1i32)
     check.is_ok(&okv, "is_ok")
     check.is_err(&errv, "is_err")
+}

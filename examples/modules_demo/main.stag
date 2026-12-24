@@ -12,14 +12,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Multi-file project demonstrating aliased imports, selective imports, diamond deduplication,
 // cross-module methods, pipes, and guarded `defer`.
 use geom.vec as v
 use geom.vec (UNIT_SCALE)
 use geom.shape
 
-func main() -> i32:
+func main() -> i32 {
     var p = v.Vec2.new(3, 4)
     p.scale(UNIT_SCALE)
     // (6, 8) => norm_sq = 100
@@ -30,11 +29,14 @@ func main() -> i32:
     circ := shape.Shape.Circle(4)
     // 48
     var cleanup_ran = false
-    total := do:
+    total := do {
         defer if !cleanup_ran then cleanup_ran = true
         p.norm_sq() + rect.score() + circ.score()
+    }
     // 100 + 55 + 48 = 203
-    if cleanup_ran && total == 203:
+    if cleanup_ran && total == 203 {
         0i32
-    else:
+    } else {
         1i32
+    }
+}

@@ -12,13 +12,15 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
-func fib(n: i64) -> i64:
-    match:
+func fib(n: i64) -> i64 {
+    match {
         case n <= 0: 0
         case n == 1: 1
         else: fib(n - 1) + fib(n - 2)
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     result := fib(10)
     result as i32
+}

@@ -190,16 +190,19 @@ private:
         if (key == "block_style") {
             std::string v;
             if (!parseString(v, err)) return false;
-            if (v == "any") cfg.blockStyle = BlockStylePolicy::Any;
-            else if (v == "indent") cfg.blockStyle = BlockStylePolicy::Indent;
-            else if (v == "braces") cfg.blockStyle = BlockStylePolicy::Braces;
-            else if (v == "end") cfg.blockStyle = BlockStylePolicy::End;
-            else {
-                err = "invalid 'block_style' value '" + v +
-                      "' (expected 'any', 'indent', 'braces', or 'end')";
+            if (v == "braces" || v == "any") {
+                cfg.blockStyle = BlockStylePolicy::Braces;
+                return true;
+            }
+            if (v == "indent" || v == "end") {
+                err = "'block_style' cannot select legacy '" + v +
+                      "' in format.json; brace-delimited '{ ... }' is the official Stag block "
+                      "syntax and format.json only configures formatting cleanliness";
                 return false;
             }
-            return true;
+            err = "invalid 'block_style' value '" + v +
+                  "' (brace-delimited '{ ... }' is the sole official block syntax)";
+            return false;
         }
         if (key == "semicolons") {
             std::string v;
@@ -311,7 +314,7 @@ private:
     size_t pos_ = 0;
 };
 
-const char *blockStyleName(ast::BlockStyle s) noexcept {
+[[maybe_unused]] const char *blockStyleName(ast::BlockStyle s) noexcept {
     switch (s) {
     case ast::BlockStyle::Indent: return "indent";
     case ast::BlockStyle::Braces: return "braces";
@@ -320,7 +323,7 @@ const char *blockStyleName(ast::BlockStyle s) noexcept {
     return "indent";
 }
 
-const char *blockPolicyName(BlockStylePolicy p) noexcept {
+[[maybe_unused]] const char *blockPolicyName(BlockStylePolicy p) noexcept {
     switch (p) {
     case BlockStylePolicy::Any: return "any";
     case BlockStylePolicy::Indent: return "indent";
@@ -330,7 +333,7 @@ const char *blockPolicyName(BlockStylePolicy p) noexcept {
     return "any";
 }
 
-bool blockStyleMatches(ast::BlockStyle actual, BlockStylePolicy policy) noexcept {
+[[maybe_unused]] bool blockStyleMatches(ast::BlockStyle actual, BlockStylePolicy policy) noexcept {
     switch (policy) {
     case BlockStylePolicy::Any: return true;
     case BlockStylePolicy::Indent: return actual == ast::BlockStyle::Indent;
@@ -523,15 +526,9 @@ public:
 private:
     static constexpr int kMaxWalkDepth = 256;
 
-    void checkBlockStyle(ast::BlockStyle actual, Span span, const std::string &context) {
-        if (!blockStyleMatches(actual, cfg_.blockStyle)) {
-            diags_.error("E5001",
-                         context + " uses '" + blockStyleName(actual) +
-                             "' block style, but format.json requires '" +
-                             blockPolicyName(cfg_.blockStyle) + "'",
-                         span, {},
-                         {"run 'stagc --fmt --format-config <path> -i <file>' to auto-format"});
-        }
+    void checkBlockStyle(ast::BlockStyle /*actual*/, Span /*span*/, const std::string & /*context*/) {
+        // Block syntax is no longer configured or enforced by format.json.
+        // Official `{ ... }` brace syntax is enforced directly by the parser (E1090).
     }
 
     void checkSemicolon(bool hasSemi, Span span, const char *context) {
@@ -540,13 +537,13 @@ private:
                          std::string("missing ';' after ") + context +
                              " (required by format.json semicolons=\"required\")",
                          span, {},
-                         {"run 'stagc --fmt --format-config <path> -i <file>' to auto-format"});
+                         {"run 'stagc --fmt-experimental --format-config <path> -i <file>' to auto-format"});
         } else if (cfg_.semicolons == SemicolonPolicy::Forbidden && hasSemi) {
             diags_.error("E5002",
                          std::string("unexpected ';' after ") + context +
                              " (forbidden by format.json semicolons=\"forbidden\")",
                          span, {},
-                         {"run 'stagc --fmt --format-config <path> -i <file>' to auto-format"});
+                         {"run 'stagc --fmt-experimental --format-config <path> -i <file>' to auto-format"});
         }
     }
 
@@ -669,14 +666,19 @@ private:
                 } else if constexpr (std::is_same_v<T, ast::IfExpr>) {
                     if (n.condition) validateExpr(*n.condition, nesting, stmtCount, walkDepth + 1);
                     if (n.thenBranch) {
-                        checkBlockStyle(n.thenBranch->blockStyle, expr.span, "'if' branch");
+                        if (!n.thenBranch->isInlineExpr) {
+                            checkBlockStyle(n.thenBranch->blockStyle, expr.span, "'if' branch");
+                        }
                         validateBlock(*n.thenBranch, nesting + 1, stmtCount, walkDepth + 1);
                     }
                     if (n.elseBranch) {
                         if (const auto *eb =
                                 std::get_if<std::unique_ptr<ast::BlockExpr>>(&n.elseBranch->node)) {
                             if (*eb) {
-                                checkBlockStyle((*eb)->blockStyle, (*eb)->span, "'else' branch");
+                                if (!(*eb)->isInlineExpr) {
+                                    checkBlockStyle((*eb)->blockStyle, (*eb)->span,
+                                                    "'else' branch");
+                                }
                                 validateBlock(**eb, nesting + 1, stmtCount, walkDepth + 1);
                             }
                         } else {

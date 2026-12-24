@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_total_runs:
-        description: "Total executions across the 6-engine fuzzer ensemble"
+        description: "Total executions across the 8-engine fuzzer ensemble"
         required: false
         default: "1000000"
 
@@ -73,7 +73,7 @@ jobs:
           CODENAME="$(lsb_release -cs)"
           echo "deb http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y clang-20 llvm-20-dev lld-20 libzstd-dev zlib1g-dev libtinfo-dev libffi-dev libxml2-dev
+          sudo apt-get install -y clang-20 libclang-20-dev llvm-20-dev lld-20 z3 libzstd-dev zlib1g-dev libtinfo-dev libffi-dev libxml2-dev
 
       - name: Configure, build, and run CTest (Linux)
         if: matrix.platform == 'linux'
@@ -94,7 +94,7 @@ jobs:
         if: matrix.platform == 'macos'
         run: |
           brew update
-          brew install llvm zstd cmake ninja
+          brew install llvm zstd cmake ninja z3
 
       - name: Configure, build, and run CTest (macOS)
         if: matrix.platform == 'macos'
@@ -122,6 +122,7 @@ jobs:
             mingw-w64-ucrt-x86_64-llvm
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-z3
 
       - name: Configure, build, and run CTest (Windows)
         if: matrix.platform == 'windows'
@@ -137,13 +138,13 @@ jobs:
           ctest --test-dir build --output-on-failure
 
   fuzz-1m:
-    name: 6-Engine Fuzzer (1,000,000 Executions)
+    name: 8-Engine Fuzzer (1,000,000 Executions)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install LLVM 20 + Fuzzer Runtime
+      - name: Install LLVM 20 + Fuzzer Runtime + Z3
         run: |
           sudo apt-get update
           sudo apt-get install -y wget lsb-release software-properties-common gnupg cmake ninja-build
@@ -151,9 +152,9 @@ jobs:
           CODENAME="$(lsb_release -cs)"
           echo "deb http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y clang-20 llvm-20 llvm-20-dev lld-20 libzstd-dev zlib1g-dev libtinfo-dev libffi-dev libxml2-dev
+          sudo apt-get install -y clang-20 libclang-20-dev llvm-20 llvm-20-dev lld-20 z3 libzstd-dev zlib1g-dev libtinfo-dev libffi-dev libxml2-dev
 
-      - name: Build standalone 6-engine fuzzer ensemble
+      - name: Build standalone 8-engine fuzzer ensemble
         run: |
           LLVM_CMAKE_DIR="$(llvm-config-20 --cmakedir)"
           cmake -S tools/fuzzer -B tools/fuzzer/build -G Ninja \
@@ -164,10 +165,10 @@ jobs:
             -DLLVM_DIR="${LLVM_CMAKE_DIR}"
           cmake --build tools/fuzzer/build -j
 
-      - name: Execute 1,000,000 coverage-guided fuzz tests across all 6 engines
+      - name: Execute 1,000,000 coverage-guided fuzz tests across all 8 engines
         run: |
           TOTAL_RUNS="${{ github.event.inputs.fuzz_total_runs || '1000000' }}"
-          ROUNDS_PER_ENGINE="$(( (TOTAL_RUNS + 5) / 6 ))"
+          ROUNDS_PER_ENGINE="$(( (TOTAL_RUNS + 7) / 8 ))"
           echo "Running ${ROUNDS_PER_ENGINE} rounds/engine (~${TOTAL_RUNS} total executions)"
           PATH="/usr/lib/llvm-20/bin:${PATH}" ./tools/fuzzer/build/stag-fuzz-hunter \
             --runs="${ROUNDS_PER_ENGINE}" \

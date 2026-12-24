@@ -12,16 +12,19 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Shape tagged-union module importing sibling `vec` module.
 use vec
 
-pub choice Shape:
+pub choice Shape {
     Circle(i64)
     Rect { origin: vec.Vec2, w: i64, h: i64 }
+}
 
-attach Shape:
-    pub func score(in self) -> i64:
-        match *self:
+attach Shape {
+    pub func score(in self) -> i64 {
+        match *self {
             case Shape.Circle(r): r * r * 3
             case Shape.Rect { origin, w, h }: origin.norm_sq() + w * h
+        }
+    }
+}

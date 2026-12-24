@@ -12,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Compile-time constants, fat-pointer slices (`[]T`, `[]mut T`), and `str`.
 extern func puts(s: *u8) -> i32
 
@@ -20,21 +19,25 @@ const BASE_LEN: i64 = 3
 const TOTAL_LEN: i64 = BASE_LEN * 2
 const GREETING: str = "stag-v0.1.0"
 
-func sum_slice(xs: []i64) -> i64:
+func sum_slice(xs: []i64) -> i64 {
     var total: i64 = 0
     var i: i64 = 0
-    while i < xs.len:
+    while i < xs.len {
         total += xs[i]
         i += 1
+    }
     total
+}
 
-func scale_inplace(xs: []mut i64, factor: i64):
+func scale_inplace(xs: []mut i64, factor: i64) {
     var i: i64 = 0
-    while i < xs.len:
+    while i < xs.len {
         xs[i] *= factor
         i += 1
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     puts(GREETING.ptr)
     var data: [TOTAL_LEN]i64 = [1, 2, 3, 4, 5, 6]
     middle: []mut i64 := data[1..5]
@@ -43,7 +46,9 @@ func main() -> i32:
     prefix := GREETING[..4]
     ok := prefix == "stag" && GREETING[5..] == "v0.1.0" && GREETING.len == 11
     // data is now [1, 20, 30, 40, 50, 6] => sum = 147
-    if ok && full_sum == 147:
+    if ok && full_sum == 147 {
         0i32
-    else:
+    } else {
         1i32
+    }
+}

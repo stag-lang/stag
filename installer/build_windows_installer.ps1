@@ -51,7 +51,7 @@ $StubExe = Join-Path $BuildAbs "stag_win_setup_stub.exe"
     -o $PackExe
 if ($LASTEXITCODE -ne 0) { throw "Failed to build stag_pack.exe" }
 
-& clang++ -std=c++20 -O2 -Wall -Wextra -fno-exceptions -mwindows -municode `
+& clang++ -std=c++20 -O2 -Wall -Wextra -fno-exceptions -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -mwindows -municode `
     (Join-Path $PSScriptRoot "win_setup.cpp") `
     -static -lcomctl32 -lshell32 -lole32 -ladvapi32 -lgdi32 -luser32 `
     -o $StubExe

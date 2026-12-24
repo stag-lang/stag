@@ -53,7 +53,9 @@ enum class NamingPolicy : uint8_t {
 };
 
 struct FormatConfig {
-    BlockStylePolicy blockStyle = BlockStylePolicy::Any;
+    // Official Stag block syntax is brace-delimited `{ ... }`.
+    // Legacy enum values remain for compatibility, but format.json cannot select or enforce block styles.
+    BlockStylePolicy blockStyle = BlockStylePolicy::Braces;
     SemicolonPolicy semicolons = SemicolonPolicy::Optional;
     IndentStylePolicy indentStyle = IndentStylePolicy::Spaces;
     int indentWidth = 4;

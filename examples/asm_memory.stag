@@ -12,15 +12,16 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Demonstrates memory-accessing inline assembly using Stag typed pointers (`^i64`, `*mut i64`).
-func asm_store_i64(dst: *mut i64, value: i64):
+func asm_store_i64(dst: *mut i64, value: i64) {
     asm intel { "mov [$0], $1" } in("r"(dst), "r"(value)) clobber("memory")
+}
 
 func asm_load_i64(src: *i64) -> i64 = asm intel { "mov $0, [$1]" } in("r"(src)) out("=r": i64) clobber("memory")
 
-func main() -> i32:
+func main() -> i32 {
     var cell: i64 = 0
     asm_store_i64(&mut cell, 42)
     loaded := asm_load_i64(&cell)
     loaded as i32
+}

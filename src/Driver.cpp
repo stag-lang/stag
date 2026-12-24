@@ -17,6 +17,8 @@
 
 #include "stag/Ast.hpp"
 #include "stag/BuildCache.hpp"
+#include "stag/CHeaderGen.hpp"
+#include "stag/CImporter.hpp"
 #include "stag/CodeGen.hpp"
 #include "stag/FormatConfig.hpp"
 #include "stag/Hir.hpp"
@@ -27,6 +29,7 @@
 #include "stag/ParRuntime.hpp"
 #include "stag/Parser.hpp"
 #include "stag/Sema.hpp"
+#include "stag/Z3MemoryVerifier.hpp"
 
 #include <llvm/Support/Program.h>
 #include <llvm/Support/raw_ostream.h>
@@ -75,9 +78,11 @@ std::string defaultOutputPath(const std::string &inputPath, EmitKind emit) {
     case EmitKind::Ast: return stem + ".ast";
     case EmitKind::Hir: return stem + ".hir";
     case EmitKind::Mem: return stem + ".mem";
+    case EmitKind::Smt: return stem + ".smt2";
     case EmitKind::Par: return stem + ".par";
     case EmitKind::Hints: return stem + ".hints";
     case EmitKind::Tokens: return stem + ".tokens";
+    case EmitKind::CHeader: return stem + ".h";
     }
     return stem;
 }
@@ -133,6 +138,14 @@ std::string computeBuildFlagsHash(const CompileOptions &options,
     h.updateU64(options.debugFast ? 1ULL : 0ULL);
     h.updateU64(options.debugInfo ? 1ULL : 0ULL);
     h.updateU64(options.allowUnsafeLowLevel ? 1ULL : 0ULL);
+    h.updateU64(options.allowLegacyBlocks ? 1ULL : 0ULL);
+    h.updateU64(options.verifyMemoryZ3 ? 1ULL : 0ULL);
+    h.updateField("z3_path", options.z3Path);
+    h.updateU64(options.z3TimeoutMs);
+    h.updateU64(options.z3StrictOverflow ? 1ULL : 0ULL);
+    h.updateU64(options.z3ProveTermination ? 1ULL : 0ULL);
+    h.updateU64(options.z3Deep ? 1ULL : 0ULL);
+    h.updateU64(options.z3FallbackSzsm ? 1ULL : 0ULL);
     h.updateU64(options.runtimeChecks ? 1ULL : 0ULL);
     h.updateU64(options.warningsAsErrors ? 1ULL : 0ULL);
     h.updateU64(static_cast<uint64_t>(options.parMode));
@@ -154,6 +167,18 @@ std::string computeBuildFlagsHash(const CompileOptions &options,
     h.updateU64(options.importPaths.size());
     for (const std::string &ip : options.importPaths) {
         h.updateField("imp", normalizePathForKey(ip));
+    }
+    h.updateU64(options.cIncludeDirs.size());
+    for (const std::string &ci : options.cIncludeDirs) {
+        h.updateField("cinc", normalizePathForKey(ci));
+    }
+    h.updateU64(options.cDefines.size());
+    for (const std::string &cd : options.cDefines) {
+        h.updateField("cdef", cd);
+    }
+    h.updateU64(options.extraCFlags.size());
+    for (const std::string &cf : options.extraCFlags) {
+        h.updateField("cflg", cf);
     }
 
     if (!options.formatConfigPath.empty()) {
@@ -216,6 +241,7 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
         diags.setWarningsAsErrors(true);
     }
     CompileResult result;
+    const bool effectiveZ3Mode = options.verifyMemoryZ3 || (options.emit == EmitKind::Smt);
     if (options.emit == EmitKind::Tokens) {
         const FileId fid = sources.addBuffer(virtualPath, std::move(source));
         const SourceFile *file = sources.getFile(fid);
@@ -227,8 +253,14 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
     }
 
     const auto tParse0 = std::chrono::steady_clock::now();
+    CImportOptions cImportOpts;
+    cImportOpts.targetTriple = options.targetTriple;
+    cImportOpts.includeDirs = options.cIncludeDirs;
+    cImportOpts.defines = options.cDefines;
+    cImportOpts.extraCFlags = options.extraCFlags;
     ModuleLoader loader(sources, diags, options.importPaths, options.virtualFiles, options.kitPath,
-                        options.enableEmbeddedKit);
+                        options.enableEmbeddedKit, std::move(cImportOpts),
+                        options.allowLegacyBlocks);
     ModuleGraph graph = loader.loadFromRootBuffer(virtualPath, std::move(source));
     result.timings.parseMs = elapsedMsSince(tParse0);
 
@@ -273,6 +305,19 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
     {
         std::unordered_set<std::string> seenPaths;
         for (const auto &mod : graph.modules) {
+            if (mod.cModule != nullptr) {
+                for (const std::string &hdrPath : mod.cModule->includedDiskFiles) {
+                    if (hdrPath.empty() || !seenPaths.insert(hdrPath).second) {
+                        continue;
+                    }
+                    uint64_t hSz = 0;
+                    if (auto hHash = Sha256::hashFile(hdrPath, &hSz)) {
+                        result.loadedFiles.push_back(
+                            CachedSourceFileEntry{hdrPath, hSz, std::move(*hHash)});
+                    }
+                }
+                continue;
+            }
             const SourceFile *sf = sources.getFile(mod.fileId);
             if (!sf || sf->path.empty() || sf->path.front() == '<') {
                 continue;
@@ -349,7 +394,25 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
 
     const auto tMem0 = std::chrono::steady_clock::now();
     MemoryAnalyzer memAnalyzer(diags);
-    memAnalyzer.analyze(hirProgram, effectiveParMode);
+    MemoryAnalysisOptions memOpts;
+    if (effectiveZ3Mode) {
+        memOpts.mode = MemoryVerifyMode::Z3;
+        memOpts.z3.z3Path = options.z3Path;
+        memOpts.z3.deepMode = options.z3Deep;
+        if (options.z3Deep && !options.z3TimeoutExplicit) {
+            memOpts.z3.vcTimeoutMs = 15000U;
+            memOpts.z3.vcRlimit = 8000000U;
+        } else {
+            memOpts.z3.vcTimeoutMs = options.z3TimeoutMs;
+            if (options.z3Deep) memOpts.z3.vcRlimit = 8000000U;
+        }
+        memOpts.z3.recordSmtTranscript = (options.emit == EmitKind::Smt);
+        memOpts.z3.strictMode = true;
+        memOpts.z3.checkAllOverflow = options.z3StrictOverflow;
+        memOpts.z3.proveTermination = options.z3ProveTermination;
+        memOpts.z3.fallbackSzsm = options.z3FallbackSzsm;
+    }
+    memAnalyzer.analyze(hirProgram, effectiveParMode, memOpts, &sources);
     result.timings.memMs = elapsedMsSince(tMem0);
 
     if (!options.debugFast || options.emit == EmitKind::Hints) {
@@ -362,6 +425,14 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
     if (options.emit == EmitKind::Mem) {
         std::ostringstream oss;
         dumpMemoryReport(hirProgram, oss);
+        result.textOutput = oss.str();
+        result.success = !diags.hasErrors();
+        return result;
+    }
+
+    if (options.emit == EmitKind::Smt) {
+        std::ostringstream oss;
+        dumpZ3SmtReport(hirProgram, oss);
         result.textOutput = oss.str();
         result.success = !diags.hasErrors();
         return result;
@@ -385,6 +456,31 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
 
     if (diags.hasErrors()) {
         return result;
+    }
+
+    if (options.emit == EmitKind::CHeader || !options.emitCHeaderPath.empty()) {
+        llvm::Triple hdrTriple;
+        std::string hdrDlStr;
+        if (!resolveTargetLayout(options.targetTriple, hdrTriple, hdrDlStr, diags)) {
+            return result;
+        }
+        llvm::DataLayout hdrDl(hdrDlStr);
+        CHeaderGenOptions hdrOpts;
+        hdrOpts.inputPath = virtualPath;
+        hdrOpts.targetTriple = hdrTriple.str();
+        hdrOpts.guardPrefix = options.cHeaderPrefix;
+        hdrOpts.cppNamespace = options.cHeaderNamespace;
+        hdrOpts.z3Verified = effectiveZ3Mode;
+        std::string hdrText;
+        if (!generateCHeader(hirProgram, hdrDl, llvmCtx, hdrOpts, hdrText, diags)) {
+            return result;
+        }
+        if (options.emit == EmitKind::CHeader) {
+            result.textOutput = std::move(hdrText);
+            result.success = !diags.hasErrors();
+            return result;
+        }
+        result.cHeaderOutput = std::move(hdrText);
     }
 
     result.testNames.reserve(hirProgram.tests.size());
@@ -414,6 +510,14 @@ CompileResult Driver::compileBuffer(const std::string &virtualPath, std::string 
     result.timings.codegenMs = elapsedMsSince(tCg0);
     if (!module || diags.hasErrors()) {
         return result;
+    }
+
+    if (!hirProgram.cInlineUnits.empty()) {
+        if (!linkCInlineUnitsIntoModule(*module, llvmCtx, hirProgram.cInlineUnits,
+                                        options.targetTriple, diags) ||
+            diags.hasErrors()) {
+            return result;
+        }
     }
 
     std::unique_ptr<llvm::TargetMachine> tm;
@@ -457,7 +561,7 @@ int Driver::runCli(const CompileOptions &options, std::ostream &out, std::ostrea
                                    : options.outputPath;
 
     const bool canUseCache = !options.noCache && !options.verifyOnly && !options.dumpIr &&
-                             !options.testMode &&
+                             !options.testMode && options.emitCHeaderPath.empty() &&
                              (options.emit == EmitKind::Executable || options.emit == EmitKind::Object);
 
     fs::path cacheDir;
@@ -611,6 +715,15 @@ int Driver::runCli(const CompileOptions &options, std::ostream &out, std::ostrea
         out << res.textOutput;
     }
 
+    if (!options.emitCHeaderPath.empty() && !res.cHeaderOutput.empty()) {
+        if (options.emitCHeaderPath == "-") {
+            out << res.cHeaderOutput;
+        } else if (!writeTextFile(options.emitCHeaderPath, res.cHeaderOutput, diags)) {
+            diags.render(err, cleanSources, options.useColor);
+            return 1;
+        }
+    }
+
     if (options.verifyOnly) {
         if (options.timePasses) {
             printPassTimings(err, res.timings, elapsedMsSince(cliStart), false, 0, 0);
@@ -632,10 +745,13 @@ int Driver::runCli(const CompileOptions &options, std::ostream &out, std::ostrea
     case EmitKind::Ast:
     case EmitKind::Hir:
     case EmitKind::Mem:
+    case EmitKind::Smt:
     case EmitKind::Par:
     case EmitKind::Hints:
     case EmitKind::LlvmIr:
-        if (options.outputPath.empty() && options.emit != EmitKind::LlvmIr) {
+    case EmitKind::CHeader:
+        if (options.outputPath.empty() && options.emit != EmitKind::LlvmIr &&
+            options.emit != EmitKind::CHeader) {
             out << res.textOutput;
             return 0;
         }

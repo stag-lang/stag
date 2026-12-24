@@ -12,12 +12,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
-func gcd(var a: i64, var b: i64) -> i64:
-    while b != 0:
+func gcd(var a: i64, var b: i64) -> i64 {
+    while b != 0 {
         t := a % b
         a = b
         b = t
+    }
     a
+}
 
 func main() -> i32 = gcd(252, 105) as i32

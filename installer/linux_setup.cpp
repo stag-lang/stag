@@ -414,7 +414,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::string version = "0.1.2";
+    std::string version = "0.2.0";
     {
         std::ifstream ifs(selfPath, std::ios::binary);
         stag_inst::BundleIndex idx;

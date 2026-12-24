@@ -16,11 +16,13 @@
 #pragma once
 
 #include "stag/Ast.hpp"
+#include "stag/CImporter.hpp"
 #include "stag/Diagnostics.hpp"
 #include "stag/SourceManager.hpp"
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -46,6 +48,7 @@ struct LoadedModule {
     std::string filePath;
     FileId fileId = kInvalidFileId;
     ast::Program ast;
+    std::shared_ptr<CImportedModule> cModule; // Non-null for direct C header modules (`use c`)
     std::vector<ResolvedImport> imports;
 };
 
@@ -58,7 +61,8 @@ public:
     ModuleLoader(SourceManager &sources, DiagnosticEngine &diags,
                  std::vector<std::string> importPaths = {},
                  std::unordered_map<std::string, std::string> virtualFiles = {},
-                 std::string kitPath = "", bool enableEmbeddedKit = true);
+                 std::string kitPath = "", bool enableEmbeddedKit = true,
+                 CImportOptions cImportOptions = {}, bool allowLegacyBlocks = false);
 
     [[nodiscard]] ModuleGraph loadFromRootBuffer(const std::string &rootPath,
                                                  std::string rootSource);
@@ -88,6 +92,8 @@ private:
     std::unordered_map<std::string, std::string> virtualFiles_;
     std::string kitPath_;
     bool enableEmbeddedKit_ = true;
+    CImportOptions cImportOptions_;
+    bool allowLegacyBlocks_ = false;
 
     ModuleGraph graph_;
     std::unordered_map<std::string, ModuleId> loadedByKey_;

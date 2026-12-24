@@ -134,6 +134,7 @@ private:
         std::string name;
         std::string manglePrefix;
         const ast::Program *ast = nullptr;
+        std::shared_ptr<CImportedModule> cModule;
 
         std::unordered_map<std::string, ConstEntry> consts;
         std::vector<std::string> constOrder;
@@ -142,6 +143,7 @@ private:
         std::unordered_map<std::string, hir::GlobalId> globals;
         std::unordered_map<std::string, bool> globalIsPub;
         std::unordered_map<std::string, RecordId> records;
+        std::unordered_map<std::string, TypeId> cTypeAliases;
         std::unordered_map<std::string, ChoiceId> choices;
         std::unordered_map<std::string, TraitId> traits;
         std::unordered_map<std::string, hir::FnId> functions;
@@ -198,12 +200,14 @@ private:
         hir::FnId currentFnId = hir::kInvalidFnId;
         hir::Function *syntheticFn = nullptr;
         std::vector<LocalUsage> localUsage;
+        std::vector<bool> localInCritical;
         std::vector<std::optional<Span>> localMovedAt;
         std::vector<std::unordered_map<std::string, hir::LocalId>> scopes;
         std::vector<LoopContext> loopStack;
         std::vector<DispatchContext> dispatchStack;
         uint32_t deferDepth = 0;
         uint32_t activeCleanupDepth = 0;
+        uint32_t inCriticalDepth = 0;
         uint32_t currentTaskInstDepth = 0;
         std::unordered_map<std::string, TypeId> typeParamBindings;
         bool inPlaceContext = false;
@@ -246,6 +250,9 @@ private:
     void initTargetDataLayout(const std::string &targetTriple);
     void registerBuiltinTraits();
     void registerModuleDeclarations(const ModuleGraph &graph);
+    void registerCModuleDeclarations(ModuleId mid, const CImportedModule &cMod);
+    void collectReferencedCInlineUnits();
+    void collectRootExports();
     void resolveSelectiveImports(const ModuleGraph &graph);
     void resolveAllTraitSupertraits();
     void registerAllTraitImpls();
@@ -348,6 +355,8 @@ private:
     std::optional<RecordId> lookupVisibleRecord(const std::optional<std::string> &modAlias,
                                                 const std::string &name, Span useSpan,
                                                 bool emitVisibilityError = true);
+    std::optional<TypeId> lookupVisibleCTypeAlias(const std::optional<std::string> &modAlias,
+                                                  const std::string &name);
     std::optional<ChoiceId> lookupVisibleChoice(const std::optional<std::string> &modAlias,
                                                 const std::string &name, Span useSpan,
                                                 bool emitVisibilityError = true);
@@ -368,6 +377,9 @@ private:
     hir::ExprPtr constValueToHir(const ConstValue &cv, Span span) const;
     hir::ExprPtr checkExpr(const ast::Expr &expr, std::optional<TypeId> expected);
     hir::ExprPtr checkPlaceExpr(const ast::Expr &expr);
+    [[nodiscard]] bool checkContractExprPure(const hir::Expr &expr, const char *attrName);
+    void checkFnContracts(const ast::FnDecl &astFn, hir::Function &hirFn);
+    void checkLoopContracts(const std::vector<ast::HintAttr> &attrs, hir::LoopExpr &hirLoop);
     bool typeNeedsDrop(TypeId tid);
     void consumePlaceAsValue(hir::Expr &expr, Span useSpan);
     TypeId getOrCreateRangeType(TypeId elemTy, bool inclusive);
@@ -545,6 +557,10 @@ private:
     uint32_t nextClosureId_ = 0;
     std::unordered_map<std::string, ExternFnSymInfo> externFnSymbols_;
     std::unordered_map<std::string, ExternGlobalSymInfo> externGlobalSymbols_;
+    // Canonical C record deduplication across multiple `use c` headers (e.g. shared FILE/structs)
+    std::unordered_map<std::string, RecordId> canonicalCRecords_;
+    // Maps FnId of an imported C `static inline` function -> (cModuleId, index in cMod.functions)
+    std::unordered_map<hir::FnId, std::pair<ModuleId, size_t>> cStaticInlineSpecs_;
 
     // Generic instantiation caches & worklist state
     static constexpr uint32_t kMaxTotalInstantiations = 4096;
@@ -566,6 +582,7 @@ private:
     hir::FnId currentFnId_ = hir::kInvalidFnId;
     hir::Function *syntheticFn_ = nullptr;
     std::vector<LocalUsage> localUsage_;
+    std::vector<bool> localInCritical_;
     std::vector<std::optional<Span>> localMovedAt_;
     std::vector<std::unordered_map<std::string, hir::LocalId>> scopes_;
     std::vector<LoopContext> loopStack_;
@@ -575,6 +592,9 @@ private:
     hir::DispatchId nextDispatchId_ = 0;
     uint32_t deferDepth_ = 0;
     uint32_t activeCleanupDepth_ = 0;
+    uint32_t inCriticalDepth_ = 0;
+    uint32_t contractExprDepth_ = 0;
+    bool inEnsuresContract_ = false;
     bool inPlaceContext_ = false;
     bool inMutPlaceContext_ = false;
     // Active closure capture substitution: varName -> (selfLocalId, closureRecId, fieldIdx, isByRef)

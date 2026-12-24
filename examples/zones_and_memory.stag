@@ -12,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Stag 0.1.0 Showcase: Sealed Zone & Separation Memory Model (SZSM)
 // Demonstrates:
 //   1. Lexical memory zones (`zone`) with 4 KB inline stack slab + automatic heap spill
@@ -28,80 +27,101 @@ extern func clock() -> i64
 static var DROP_SUM: i64 = 0
 static var DROP_ORDER: i64 = 0
 
-record Guard:
+record Guard {
     id: i64
+}
 
-attach Guard : Drop:
-    func drop(mut self):
+attach Guard : Drop {
+    func drop(mut self) {
         DROP_ORDER = DROP_ORDER * 10 + self.id
         DROP_SUM += self.id
+    }
+}
 
-record Node:
+record Node {
     val: i64
     next: *mut Node
+}
 
 // Pure function -> LLVM `memory(none)`
 func sq_plus_one(x: i64) -> i64 = x * x + 1
 
 // Proven disjoint pointers -> LLVM `noalias`, `readonly`, `writeonly`, `captures(none)`
-func add_into(dst: *mut i64, a: *i64, b: *i64):
+func add_into(dst: *mut i64, a: *i64, b: *i64) {
     *dst = *a + *b
+}
 
 // Symbolic disjoint mutable slice processing (no `.split_at_mut()` needed!)
-func scale_both(left: []mut i64, right: []mut i64, k: i64):
-    for i in 0..left.len:
+func scale_both(left: []mut i64, right: []mut i64, k: i64) {
+    for i in 0..left.len {
         left[i] = left[i] * k
-    for j in 0..right.len:
+    }
+    for j in 0..right.len {
         right[j] = right[j] + k
+    }
+}
 
 // Bernstein-proved `Independent` parallel loop (emits LLVM `llvm.loop.parallel_accesses`)
-func saxpy(dst: []mut i64, a: []i64, b: []i64, alpha: i64):
-    for i in 0..dst.len:
+func saxpy(dst: []mut i64, a: []i64, b: []i64, alpha: i64) {
+    for i in 0..dst.len {
         dst[i] = alpha * a[i] + b[i]
+    }
+}
 
 // Bernstein-proved `Reduction` parallel loop (`sum +=`)
-func dot_product(a: []i64, b: []i64) -> i64:
+func dot_product(a: []i64, b: []i64) -> i64 {
     var sum: i64 = 0
-    for i in 0..a.len:
+    for i in 0..a.len {
         sum += a[i] * b[i]
+    }
     sum
+}
 
 // Sequential loop witness (loop-carried dependence `arr[i - 1]`)
-func prefix_sum(arr: []mut i64):
-    for i in 1..arr.len:
+func prefix_sum(arr: []mut i64) {
+    for i in 1..arr.len {
         arr[i] = arr[i] + arr[i - 1]
+    }
+}
 
-func test_zone_early_return() -> i64:
-    zone z:
+func test_zone_early_return() -> i64 {
+    zone z {
         _g1 := z.new(Guard { id: 1 })
         _g2 := z.new(Guard { id: 2 })
         big := z.alloc[i64](1024)
         big[0] = 7
         big[1023] = 5
         return big[0] + big[1023]
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     // 1. Fast inline-slab lexical zone: linked list + typed slices + nested zone
-    zone_total := zone scratch:
+    zone_total := zone scratch {
         n1 := scratch.new(Node { val: 10, next: null as *mut Node })
         n2 := scratch.new(Node { val: 20, next: n1 })
         n3 := scratch.new(Node { val: 12, next: n2 })
         var list_sum: i64 = 0
         var cur: *mut Node = n3
-        while cur != null:
+        while cur != null {
             list_sum += cur.val
             cur = cur.next
+        }
         ones := scratch.fill[i64](8, 3)
         cloned := scratch.copy_slice(ones)
         var extra: i64 = 0
-        zone inner:
+        zone inner {
             tmp := inner.alloc[i64](4)
-            for i in 0..4:
+            for i in 0..4 {
                 tmp[i] = sq_plus_one(i)
-            for i in 0..4:
+            }
+            for i in 0..4 {
                 extra += tmp[i]
+            }
+        }
         // list_sum = 42, cloned[0] = 3, extra = 1 + 2 + 5 + 10 = 18
         list_sum + cloned[0] + extra + (if scratch.used() > 0 then 0 else 1000)
+    }
     // 2. Heap-spilled zone (> 4 KB) + deterministic LIFO Drop across early `return`
     early_v := test_zone_early_return()
     // DROP_ORDER must be 21 (g2 dropped before g1), DROP_SUM = 3, early_v = 12
@@ -131,35 +151,44 @@ func main() -> i32:
     nodes_per_batch := 500
     t0 := clock()
     var z_chk: i64 = 0
-    for b_idx in 0..batches:
-        zone bench:
+    for b_idx in 0..batches {
+        zone bench {
             var head: *mut Node = null as *mut Node
-            for k in 0..nodes_per_batch:
+            for k in 0..nodes_per_batch {
                 head = bench.new(Node { val: b_idx + k, next: head })
+            }
             var p: *mut Node = head
-            while p != null:
+            while p != null {
                 z_chk += p.val
                 p = p.next
+            }
+        }
+    }
     t1 := clock()
     t2 := clock()
     var m_chk: i64 = 0
-    for b_idx in 0..batches:
+    for b_idx in 0..batches {
         var head: *mut Node = null as *mut Node
-        for k in 0..nodes_per_batch:
+        for k in 0..nodes_per_batch {
             n := alloc.alloc_array[Node](1)
             ptr_write(n, Node { val: b_idx + k, next: head })
             head = n
+        }
         var p: *mut Node = head
-        while p != null:
+        while p != null {
             nxt := p.next
             m_chk += p.val
             alloc.dealloc_array(p)
             p = nxt
+        }
+    }
     t3 := clock()
     msg := f"zone_total={zone_total} early={early_v} drops={DROP_ORDER} out={out} dot={dot} pfx={pfx[3]} zone_ms={t1 - t0} malloc_ms={t3 - t2}"
     Console.println(msg.as_str())
     ok := zone_total == 63 && early_v == 12 && DROP_ORDER == 21 && DROP_SUM == 3 && out == 37 && arr[0] == 2 && arr[4] == 7 && dot == 160 && pfx[3] == 10 && z_chk == m_chk
-    if ok:
+    if ok {
         42i32
-    else:
+    } else {
         1i32
+    }
+}

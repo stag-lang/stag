@@ -26,6 +26,10 @@ This document is the technical specification and programming manual for the Stag
 18. [Embedded Standard Kit (`kit.*`) Complete Reference](#18-embedded-standard-kit-kit-complete-reference)
 19. [Runtime Checks, Debugging, Cross-Compilation, Diagnostics, and Emission Outputs](#19-runtime-checks-debugging-cross-compilation-diagnostics-and-emission-outputs)
 20. [C++20 Embedding and Tooling API (`stag/Stag.hpp`)](#20-c20-embedding-and-tooling-api-stagstaghpp)
+21. [Worked End-to-End Input/Output Specifications](#21-worked-end-to-end-inputoutput-specifications)
+22. [Opt-In Low-Level Systems Extensions (`--unsafe`)](#22-opt-in-low-level-systems-extensions---unsafe)
+23. [Formal SMT Memory Verification (`--verify-memory=z3`), Contracts, `@trusted`, and `@critical`](#23-formal-smt-memory-verification---verify-memoryz3-contracts-trusted-and-critical)
+24. [Diagnostic Code Reference & Editor Integration](#24-diagnostic-code-reference--editor-integration)
 
 ---
 
@@ -47,7 +51,7 @@ Both Windows (`stag-setup-<version>-windows-x64.exe`) and Linux (`stag-setup-<ve
 ```mermaid
 flowchart TD
     SRC["UTF-8 Source Files (.stag) + Embedded kit/*.stag"] --> LEX["1. Lexer (Tokens, Indentation, Comments)"]
-    LEX --> PAR["2. Parser (AST, Tri-Style Blocks)"]
+    LEX --> PAR["2. Parser (AST, Official Brace Blocks)"]
     PAR --> MOD["3. ModuleLoader (Transitive 'use' Graph)"]
     PAR --> FMT["Formatter (Beta) / FormatConfig Style Policy (E5000..E5012)"]
     MOD --> SEMA["4. SemanticAnalyzer + ConstEval (Types, Generics, Traits, Moves, HIR)"]
@@ -65,10 +69,12 @@ Each intermediate representation can be inspected directly via `--emit=<kind>`:
 | `tokens` | Stage 1 (`Lexer`) | Tab-separated `line:col`, token kind, and lexeme |
 | `ast` | Stage 2 (`Parser`) | Indented textual AST dump |
 | `hir` | Stage 4 (`SemanticAnalyzer`) | Typed HIR with local IDs, types, and desugared control flow |
-| `mem` | Stage 5 (`MemoryAnalyzer`) | Interprocedural effect summaries, parameter attributes, and loop proofs |
+| `mem` | Stage 5 (`MemoryAnalyzer` / `Z3MemoryVerifier`) | Interprocedural effect summaries, parameter attributes, loop proofs, or formal Z3 verification certificate |
+| `smt` | Stage 5 (`Z3MemoryVerifier`) | Complete SMT-LIB2 verification transcript with verdicts, timings, and counterexamples |
 | `par` | Stage 5 (`MemoryAnalyzer` + `--par`) | Per-loop parallelization decisions, cost estimates, and sequential fallback reasons |
 | `hints` | Stage 6 (`HintAnalyzer`) | Manual and automatically inferred function/branch/loop optimization hints |
 | `ir` | Stage 7–8 (`CodeGen` + `Optimizer`) | Verified LLVM IR text (`.ll`) |
+| `c-header` | Stage 4–9 (`CHeaderGen`) | **[beta]** Self-contained C11/C++11..23 header (`.h`) with `STAG_STATIC_ASSERT` ABI checks |
 | `asm` | Stage 9 (`Backend`) | Target machine assembly (`.s`) |
 | `obj` | Stage 9 (`Backend`) | Native relocatable object file (`.o` / `.obj`) |
 | `exe` *(default)* | Stage 9 (`Backend` + Linker) | Native linked executable |
@@ -102,7 +108,20 @@ Complete CLI flag summary:
 | `--kit-path <dir>` | embedded kit by default | Override the embedded Standard Kit (`kit.*`) directory on disk. |
 | `--no-kit` | off | Disable the embedded Standard Kit (freestanding compilation). |
 | `-L <dir>` / `-l <lib>` | repeatable | Forward linker search paths and libraries to the native linker. |
-| `--emit=<kind>` | `exe` | Select output stage (`exe`, `obj`, `asm`, `ir`, `ast`, `hir`, `mem`, `par`, `hints`, `tokens`). |
+| `--emit=<kind>` | `exe` | Select output stage (`exe`, `obj`, `asm`, `ir`, `c-header` [beta], `ast`, `hir`, `mem`, `smt`, `par`, `hints`, `tokens`). |
+| `--emit-c-header=<path>` | off | **[beta]** Emit a C11/C++11..23 header (`.h`) alongside normal object/executable/verify compilation (`-` for stdout). |
+| `--c-header-prefix=<PREFIX>` | file stem | **[beta]** Custom uppercase include-guard prefix (`STAG_<PREFIX>_H`) for generated C/C++ headers. |
+| `--c-header-namespace=<ns>` | `stag` | **[beta]** Optional C++ namespace wrapping exported C++ helpers and `using` re-exports in generated headers. |
+| `--allow-legacy-blocks` | off | Permit legacy indentation-based (`:`) and `end`-terminated blocks with warning `W1001`. New compiler features only support official `{ ... }` braces. |
+| `--verify-memory=<mode>` | `szsm` | Memory verification backend: `szsm` (default static analyzer) or `z3` (formal SMT-LIB2 proof engine; supports unified verification with `--unsafe`). |
+| `--z3-path=<path>` | auto-discovered | Explicit path to the `z3` executable for `--verify-memory=z3`. |
+| `--z3-timeout=<ms>` | `5000` (`15000` with `--z3-deep`) | Per-VC Z3 solver timeout in milliseconds (clamped to `50..60000`). |
+| `--z3-rlimit=<N>` | `2000000` (`8000000` with `--z3-deep`) | Per-VC deterministic Z3 resource limit (steps). |
+| `--z3-deep` / `--z3-effort=<standard\|deep>` | `standard` | Enable high-effort verification: deeper VC case splitting (`depth=6`), 2-step k-induction invariant recovery, 16-round Houdini, 3-component lexicographic termination, and multi-tactic Z3 portfolio (`simplify` / `propagate-values` / `solve-eqs` / `ctx-solver-simplify` / `bit-blast`). |
+| `--z3-strict-overflow` | off | Require Z3 to prove absence of signed/unsigned integer overflow on all arithmetic, not only index/offset/size expressions. |
+| `--z3-prove-termination` | off | Require Z3 to prove loop termination for every loop via ranking functions or explicit `@decreases(...)` measures (`E4018` on failure). |
+| `--z3-fallback-szsm` | off | Under `--verify-memory=z3`, fall back only functions containing unverifiable Tier 3 constructs (`asm`, `jump_addr`, pointer-producing `bit_cast`, `simd_gather`/`simd_scatter`) outside `@trusted` to SZSM instead of emitting `E4018`. |
+| `--unsafe` | off | Enable opt-in low-level systems extensions (Section 22); verified automatically by Z3 under `--verify-memory=z3` for Tier 1 constructs. |
 | `-O<level>` | `-O0` | LLVM optimization pipeline: `0`, `1`, `2`, `3`, `s`, `z`. |
 | `--debug` | off | Fast incremental debug build: `-O0`, LLVM FastISel, parallel `SplitModule` codegen, and per-partition SHA-256 object caching while retaining full semantic, memory, and runtime safety checks. |
 | `--no-cache` | off | Disable the content-addressed incremental object cache. |
@@ -178,6 +197,8 @@ VS Code settings exposed by `stag-vscode`:
 |---|---|---|
 | `stag.lsp.enabled` | `true` | Enable or disable `stag-lsp`. |
 | `stag.lsp.path` | `""` | Explicit path to `stag-lsp` executable; auto-detected when empty. |
+| `stag.lsp.allowUnsafeLowLevel` | `false` | Pass `--unsafe` to `stag-lsp` for opt-in low-level systems extensions. |
+| `stag.lsp.allowLegacyBlocks` | `false` | Pass `--allow-legacy-blocks` to `stag-lsp` for legacy indentation/`end` source files. |
 
 Command palette entry: `Stag: Restart Language Server` (`stag.restartLsp`).
 
@@ -214,65 +235,50 @@ Command palette entry: `Stag: Restart Language Server` (`stag.restartLsp`).
 
 `end`, `test`, `packed`, and `type` are contextual and may still be used as normal variable or field identifiers where unambiguous.
 
-### 2.5 Tri-Style Block Syntax and Optional Semicolons
+### 2.5 Official Block Syntax (`{ ... }`) and Legacy Compatibility Flag
 
-Stag defaults to off-side indentation blocks introduced by `:`, and also supports `{ ... }` brace blocks and optional contextual `end` terminators. Semicolons `;` are optional statement terminators (and may be used to separate multiple statements on a single line).
+Brace-delimited blocks (`{ ... }`) are the **sole official block syntax** of Stag. All Standard Kit modules, examples, documentation, pull requests, and issue reproducers use brace-delimited blocks exclusively. Semicolons `;` are optional statement terminators (and may be used to separate multiple statements on a single line).
 
-All three block styles compile to the exact same HIR and LLVM IR:
+As of Stag `0.2.0`:
+
+- **Default behavior (strict braces):** Legacy indentation-based (`:`) and `end`-terminated blocks are **rejected with compile error `E1090`**.
+- **Legacy migration:** Run `stagc --fmt-experimental -i <file.stag>` to automatically parse legacy indentation/`end` files and convert them into official `{ ... }` brace syntax.
+- **Opt-in legacy flag (`--allow-legacy-blocks`):** Passing `--allow-legacy-blocks` temporarily permits legacy indentation and `end` blocks while emitting warning `W1001`. **All new compiler and language features are brace-only; legacy block forms are frozen and carry no forward-compatibility guarantee.**
 
 ```stag
-// 1. Default indentation style
-func clamp_indent(x: i64, hi: i64) -> i64:
-    if x < 0:
-        return 0
-    elif x > hi:
-        return hi
-    x
-
-// 2. Brace style
-func clamp_braces(x: i64, hi: i64) -> i64 {
+// Official Stag block syntax (required by default in 0.2.0+)
+func clamp(x: i64, hi: i64) -> i64 {
     if x < 0 {
-        return 0;
+        return 0
     } elif x > hi {
-        return hi;
+        return hi
     }
     x
 }
-
-// 3. Explicit `end` style
-func clamp_end(x: i64, hi: i64) -> i64:
-    if x < 0:
-        return 0
-    elif x > hi:
-        return hi
-    end
-    x
-end
 ```
 
-Indented `:` blocks and `match:` expressions may also be nested cleanly inside `{ ... }` brace blocks. Empty blocks use `pass` in indentation mode (or `{}` in brace mode).
+Empty blocks use `{}`. Single-line `match` arms (`case Pattern: expr`) remain valid inside brace-delimited `match expr { ... }` blocks without triggering `E1090` or `W1001`.
 
 ---
 
 ## 3. Project Style Policy (`format.json`) and `--fmt-experimental` (Beta)
 
-Stag includes a built-in canonical formatter (`stagc --fmt`) and an 18-rule style enforcement engine driven by `format.json`.
+Stag includes a built-in canonical formatter (`stagc --fmt-experimental`) and a code-cleanliness style policy engine driven by `format.json`. `format.json` governs formatting cleanliness (indentation width/style, semicolons, line/function/file limits, naming conventions, trailing whitespace, final newline); it does **not** select or override block syntax because `{ ... }` braces are enforced unconditionally by the language.
 
 ### 3.1 Discovery and Activation
 
-1. Explicit flag: `stagc --format-config path/to/format.json ...` or `stagc --fmt --format-config path/to/format.json ...`.
-2. Automatic discovery: when compiling or formatting `<dir>/file.stag` without `--format-config`, `stagc` and `stag-lsp` automatically look for a sibling `<dir>/format.json`. If found and `"enforce": true`, violations fail compilation (`E5001..E5012`).
+1. Explicit flag: `stagc --format-config path/to/format.json ...` or `stagc --fmt-experimental --format-config path/to/format.json ...`.
+2. Automatic discovery: when compiling or formatting `<dir>/file.stag` without `--format-config`, `stagc` and `stag-lsp` automatically look for a sibling `<dir>/format.json`. If found and `"enforce": true`, violations fail compilation (`E5002..E5012`).
 
-### 3.2 Complete `format.json` Schema (All 18 Keys)
+### 3.2 Complete `format.json` Schema
 
-All keys are optional; unspecified keys take their default values. Unknown keys or invalid values emit an error (`E5000`).
+All keys are optional; unspecified keys take their default values. Unknown keys or invalid values emit an error (`E5000`). Attempting to set legacy `"block_style": "indent"` or `"block_style": "end"` is rejected with `E5000` (if `"block_style": "braces"` is present in older configs, it is ignored as a no-op).
 
 | Key | Type | Allowed Values | Default | Enforcement & Formatter Behavior |
 |---|---|---|---|---|
-| `block_style` | string | `"any"`, `"indent"`, `"braces"`, `"end"` | `"any"` | `E5001`: requires all blocks to match the chosen style. `--fmt` automatically converts between `indent`, `braces`, and `end` with zero semantic change. |
-| `semicolons` | string | `"optional"`, `"required"`, `"forbidden"` | `"optional"` | `E5002`: enforces presence or absence of trailing `;` on statements. `--fmt` inserts or strips `;` accordingly. |
-| `indent_style` | string | `"spaces"`, `"tabs"` | `"spaces"` | `E5003`: checks leading indentation characters. `--fmt` outputs spaces or tabs. |
-| `indent_width` | int | `1..16` | `4` | `E5003`: checks indentation width per level (when `indent_style` is `"spaces"`). `--fmt` uses this width. |
+| `semicolons` | string | `"optional"`, `"required"`, `"forbidden"` | `"optional"` | `E5002`: enforces presence or absence of trailing `;` on statements. `--fmt-experimental` inserts or strips `;` accordingly. |
+| `indent_style` | string | `"spaces"`, `"tabs"` | `"spaces"` | `E5003`: checks leading indentation characters. `--fmt-experimental` outputs spaces or tabs. |
+| `indent_width` | int | `1..16` | `4` | `E5003`: checks indentation width per level (when `indent_style` is `"spaces"`). `--fmt-experimental` uses this width. |
 | `max_line_length` | int | `>= 0` (`0` = unlimited) | `0` | `E5004`: rejects lines exceeding this column count. |
 | `max_fn_statements` | int | `>= 0` (`0` = unlimited) | `0` | `E5005`: rejects functions exceeding this statement count. |
 | `max_fn_params` | int | `>= 0` (`0` = unlimited) | `0` | `E5006`: rejects functions with more than this many parameters. |
@@ -285,15 +291,14 @@ All keys are optional; unspecified keys take their default values. Unknown keys 
 | `naming_types` | string | `"any"`, `"snake_case"`, `"camelCase"`, `"PascalCase"`, `"UPPER_SNAKE"` | `"any"` | `E5011`: checks `record`, `union`, `choice`, and `trait` names. |
 | `naming_constants` | string | `"any"`, `"snake_case"`, `"camelCase"`, `"PascalCase"`, `"UPPER_SNAKE"` | `"any"` | `E5011`: checks `const` and `static` names. |
 | `disallow_unchecked` | bool | `true`, `false` | `false` | `E5012`: forbids compiling with `--unchecked`. |
-| `forbid_unused_warnings` | bool | `true`, `false` | `false` | `E5012`: promotes all compiler warnings (`W2001..W2003`, etc.) to errors. |
-| `enforce` | bool | `true`, `false` | `true` | When `false`, `format.json` still guides `--fmt` formatting without failing compilation on violations. |
+| `forbid_unused_warnings` | bool | `true`, `false` | `false` | `E5012`: promotes all compiler warnings (`W2001..W2008`, etc.) to errors. |
+| `enforce` | bool | `true`, `false` | `true` | When `false`, `format.json` still guides `--fmt-experimental` formatting without failing compilation on violations. |
 
 ### 3.3 Example `format.json`
 
 ```json
 {
-  "block_style": "indent",
-  "semicolons": "forbidden",
+  "semicolons": "optional",
   "indent_style": "spaces",
   "indent_width": 4,
   "max_line_length": 120,
@@ -313,32 +318,32 @@ All keys are optional; unspecified keys take their default values. Unknown keys 
 }
 ```
 
-### 3.4 Formatter CLI Usage (Beta)
+### 3.4 Formatter CLI Usage and Automatic Brace Migration (Beta)
 
-The built-in formatter is currently marked **beta** and is enabled via `--fmt-experimental` (passing `--fmt` alone exits with status `2` and prints a beta notice). Before emitting formatted output, `formatSource` runs an internal re-parse safety verification (`E1999`) so parse-clean inputs are never corrupted.
+The built-in formatter is currently marked **beta** and is enabled via `--fmt-experimental` (passing `--fmt` alone exits with status `2` and prints a beta notice). The formatter **always emits official `{ ... }` brace syntax** (legacy `indent`/`end` output is disabled) and automatically parses legacy indentation-based or `end`-terminated files to convert them into clean brace syntax. Before writing output, `formatSource` runs an internal strict brace-only re-parse safety verification (`E1999`) so parse-clean inputs are never corrupted.
 
 ```sh
-stagc --fmt-experimental file.stag                             # print formatted output to stdout
-stagc --fmt-experimental -i file1.stag file2.stag              # format files in place
+stagc --fmt-experimental file.stag                             # format to stdout (converts legacy blocks to '{ ... }')
+stagc --fmt-experimental -i file1.stag file2.stag              # format and migrate files in place
 stagc --fmt-experimental --check file.stag                     # exit non-zero if formatting differs
-stagc --fmt-experimental --format-config format.json -i a.stag # reformat to match policy (e.g. indent <-> braces)
+stagc --fmt-experimental --format-config format.json -i a.stag # format according to cleanliness policy
 ```
 
-**Input / Output example** (`block_style: "indent"`, `semicolons: "optional"`):
+**Input (legacy indentation syntax) -> Output (`stagc --fmt-experimental -o - input.stag`):**
 
 Input:
-```stag
-func  add( a:i64,b:i64 ) -> i64 {
-    var  res:i64 = a+b;
-    return res;
-}
-```
-
-Output (`stagc --fmt-experimental -o - input.stag`):
 ```stag
 func add(a: i64, b: i64) -> i64:
     var res: i64 = a + b
     return res
+```
+
+Output:
+```stag
+func add(a: i64, b: i64) -> i64 {
+    var res: i64 = a + b
+    return res
+}
 ```
 
 ---
@@ -354,10 +359,10 @@ func add(a: i64, b: i64) -> i64:
   ```
 - **Mutable binding (`var`)**:
   ```stag
-  var count = 0
-  var total: f64 = 0.0
-  count += 1
-  ```
+var count = 0
+var total: f64 = 0.0
+count += 1
+```
 - Unused immutable variables trigger `W2001`; mutable `var` bindings that are never mutated trigger `W2003`. Prefixing a name with `_` (e.g. `_tmp := ...`) or discarding via `_ := expr` suppresses unused warnings.
 - Local variables may shadow outer bindings in inner scopes.
 
@@ -373,8 +378,10 @@ const MASK: u64 = (1u64 << 16u64) - 1u64
 ### 4.3 Module Globals (`static` and `static var`)
 
 ```stag
-static VERSION_MAJOR: i32 = 0i32     // immutable, placed in .rodata
-static var REQUEST_COUNT: i64 = 0    // mutable, placed in .data
+static VERSION_MAJOR: i32 = 0i32
+// immutable, placed in .rodata
+static var REQUEST_COUNT: i64 = 0
+// mutable, placed in .data
 ```
 
 `static` initializers must be compile-time constant expressions. Mutable `static var` globals are reset per test subprocess under `stagc --test`.
@@ -439,18 +446,19 @@ Indexing `arr[i]` and slicing `arr[lo..hi]` perform runtime bounds checks unless
 ### 5.5 Anonymous Tuples and Recursive Destructuring
 
 ```stag
-func divmod(a: i64, b: i64) -> (i64, i64):
+func divmod(a: i64, b: i64) -> (i64, i64) {
     (a / b, a % b)
+}
 
-func demo():
+func demo() {
     pair := divmod(17, 5)
     q := pair.0
     r := pair.1
-
     // Destructuring with nested tuples, mutability, and wildcards
     nested := (10, (20, 30))
     (var a, (_, b)) := nested
     a += b
+}
 ```
 
 Tuple elements are tracked independently by SZSM separation analysis (`t.0` and `t.1` are disjoint places) and support moving `Drop` elements out cleanly without double-drop.
@@ -509,11 +517,7 @@ msg := f"lang={name}, n={n}, {{ok}}" // borrows `name` without moving it
 
 ```stag
 sign := if x < 0 then -1 elif x > 0 then 1 else 0
-
-val := if ready:
-    compute()
-else:
-    0
+val := if ready then compute() else 0
 ```
 
 ### 7.2 `match` / `case`
@@ -521,64 +525,77 @@ else:
 Subject matching supports integers, booleans, strings, choice variants (unit, tuple, and record variants), and `else:` wildcard arms:
 
 ```stag
-choice Shape:
+choice Shape {
     Empty
     Circle(f64)
     Rect { w: f64, h: f64 }
+}
 
-func area(s: *Shape) -> f64:
-    match s:
+func area(s: *Shape) -> f64 {
+    match s {
         case Shape.Empty: 0.0
-        case Shape.Circle(r): 3.14159265 * (*r) * (*r)
-        case Shape.Rect { w, h }: (*w) * (*h)
+        case Shape.Circle(r): 3.14159265 * *r * *r
+        case Shape.Rect { w, h }: *w * *h
+    }
+}
 ```
 
 - **Borrowed pointer matching**: matching a `*Choice` or `*mut Choice` binds payload fields as `*Payload` / `*mut Payload` without moving or copying owned `Drop` payloads.
 - **Opt-in pattern dereference (`*v`)**: for non-`Drop` payloads inside `*Choice`, `case Shape.Circle(*r):` binds `r: f64` directly by value.
 - **Guarded `match:` (subjectless)**:
   ```stag
-  grade := match:
-      case score >= 90: "A"
-      case score >= 80: "B"
-      else: "C"
-  ```
+grade := match {
+    case score >= 90: "A"
+    case score >= 80: "B"
+    else: "C"
+}
+```
 
 ### 7.3 Loops, Ranges, and Labels
 
 ```stag
 // Counted range loops
-for i in 0..10:
+for i in 0..10 {
     work(i)
+}
 
-for i in 0..=10:
+for i in 0..=10 {
     work(i)
+}
 
 // Slice iteration
-for elem in slice:
+for elem in slice {
     use(elem)
+}
 
 // Iterator protocol (any type with `next(mut self) -> Maybe[Item]`)
-for entry in table.iter():
+for entry in table.iter() {
     use(entry.key, entry.val)
+}
 
 // While and infinite loops
-while cond:
+while cond {
     step()
+}
 
-val := @outer loop:
-    for i in 0..10:
-        if i == 7:
+val := @outer: loop {
+    for i in 0..10 {
+        if i == 7 {
             break @outer i * 10
+        }
+    }
+}
 ```
 
-### 7.4 Block Expressions (`do:`)
+### 7.4 Block Expressions (`do { ... }`)
 
-`do:` introduces a scoped block expression whose value is its final expression:
+`do { ... }` introduces a scoped block expression whose value is its final expression:
 
 ```stag
-res := do:
+res := do {
     tmp := a + b
     tmp * 2
+}
 ```
 
 ---
@@ -588,8 +605,9 @@ res := do:
 ### 8.1 Functions
 
 ```stag
-func add(a: i64, b: i64) -> i64:
+func add(a: i64, b: i64) -> i64 {
     a + b
+}
 
 // Single-expression shorthand
 func square(x: i64) -> i64 = x * x
@@ -600,13 +618,15 @@ func square(x: i64) -> i64 = x * x
 Parameters may declare default values (any expression valid in default position). Call sites may pass arguments positionally or by name (`param = value`) in any order after positional arguments, across free functions, methods, and generic calls (`E2170..E2173`):
 
 ```stag
-func connect(host: str, port: i64 = 8080, retries: i64 = 3) -> i64:
+func connect(host: str, port: i64 = 8080, retries: i64 = 3) -> i64 {
     port + retries
+}
 
-func demo():
+func demo() {
     a := connect("localhost")
-    b := connect("localhost", retries = 5)
-    c := connect(port = 443, host = "example.com")
+    b := connect("localhost", retries=5)
+    c := connect(port=443, host="example.com")
+}
 ```
 
 Named arguments are not allowed on indirect function-pointer calls (`E2151`).
@@ -616,8 +636,9 @@ Named arguments are not allowed on indirect function-pointer calls (`E2151`).
 ```stag
 func apply(x: i64, f: func(i64) -> i64) -> i64 = f(x)
 
-func demo() -> i64:
+func demo() -> i64 {
     apply(20, func(v: i64) -> i64 = v + 2)
+}
 ```
 
 Stateless closures convert directly to `func(...) -> ...` function pointers.
@@ -627,11 +648,17 @@ Stateless closures convert directly to `func(...) -> ...` function pointers.
 `main` may take either no parameters or CLI arguments as `[]str`, and return `i32` or `unit`:
 
 ```stag
-func main() -> i32:
+func main() -> i32 {
     0i32
+}
 
-func main(argv: []str) -> i32:
-    if argv.len > 1 then 0i32 else 1i32
+func main(argv: []str) -> i32 {
+    if argv.len > 1 {
+        0i32
+    } else {
+        1i32
+    }
+}
 ```
 
 ---
@@ -641,7 +668,7 @@ func main(argv: []str) -> i32:
 ### 9.1 Records and Unions
 
 ```stag
-pub record Vec2:
+pub record Vec2 {
     x: f64
     y: f64
 
@@ -649,9 +676,11 @@ pub record Vec2:
 
     pub func dot(in self, other: Vec2) -> f64 = self.x * other.x + self.y * other.y
 
-    pub func scale(mut self, k: f64):
+    pub func scale(mut self, k: f64) {
         self.x *= k
         self.y *= k
+    }
+}
 ```
 
 Receiver kinds:
@@ -669,10 +698,11 @@ Layout modifiers:
 ### 9.2 Choices (Tagged Unions / ADTs)
 
 ```stag
-pub choice Token:
+pub choice Token {
     Eof
     Int(i64)
     Ident { start: i64, len: i64 }
+}
 ```
 
 ### 9.3 `attach` Blocks
@@ -680,8 +710,9 @@ pub choice Token:
 Methods and trait implementations can be written either inline inside `record`/`choice` or externally via `attach`:
 
 ```stag
-attach Vec2:
+attach Vec2 {
     pub func len_sq(in self) -> f64 = self.x * self.x + self.y * self.y
+}
 ```
 
 ---
@@ -693,16 +724,20 @@ attach Vec2:
 Stag uses square brackets `[T]` for generic parameters and explicit type arguments everywhere (with bidirectional type inference):
 
 ```stag
-pub record Pair[A, B]:
+pub record Pair[A, B] {
     first: A
     second: B
+}
 
-attach[A, B] Pair[A, B]:
-    pub func new(first: A, second: B) -> Pair[A, B]:
+attach[A, B] Pair[A, B] {
+    pub func new(first: A, second: B) -> Pair[A, B] {
         Pair[A, B] { first: first, second: second }
+    }
 
-    pub func map_first[C](in self, f: func(*A) -> C) -> Pair[C, B]:
+    pub func map_first[C](in self, f: func(*A) -> C) -> Pair[C, B] {
         Pair[C, B] { first: f(&self.first), second: self.second }
+    }
+}
 ```
 
 All generics are monomorphized at compile time with zero runtime heap-wrapping.
@@ -710,22 +745,26 @@ All generics are monomorphized at compile time with zero runtime heap-wrapping.
 ### 10.2 Traits, Supertraits, and Associated Types
 
 ```stag
-pub trait Eq:
+pub trait Eq {
     func eq(in self, other: *Self) -> bool
+}
 
-pub trait Ord : Eq:
+pub trait Ord : Eq {
     func cmp(in self, other: *Self) -> i32
+}
 
-pub trait Add:
+pub trait Add {
     type Output
     func add(in self, rhs: Self) -> Self.Output
+}
 ```
 
 Conformance uses `attach Type : Trait:`:
 
 ```stag
-attach Vec2 : Eq:
+attach Vec2 : Eq {
     func eq(in self, o: *Vec2) -> bool = self.x == o.x && self.y == o.y
+}
 ```
 
 ### 10.3 Built-in Operator Overloading Traits
@@ -751,8 +790,13 @@ The compiler prelude defines the following traits, which wire directly to operat
 Functions marked `const func` are evaluated deterministically on the HIR interpreter when called in `const` or `static` initializers:
 
 ```stag
-const func factorial(n: i64) -> i64:
-    if n <= 1 then 1 else n * factorial(n - 1)
+const func factorial(n: i64) -> i64 {
+    if n <= 1 {
+        1
+    } else {
+        n * factorial(n - 1)
+    }
+}
 
 const FACT10: i64 = factorial(10)
 ```
@@ -775,15 +819,18 @@ Any type that implements `Drop` (or contains a field/variant implementing `Drop`
 `defer` schedules a cleanup block to run on every exit from the enclosing block (normal fallthrough, `return`, `break`, `continue`, or `?`), strictly interleaved in LIFO order with local `Drop` destructors:
 
 ```stag
-func process() -> i64:
+func process() -> i64 {
     var ok = false
-    defer:
+    defer {
         cleanup_always()
-    defer if !ok:
+    }
+    defer if !ok {
         rollback_on_failure()
+    }
     work()
     ok = true
     0
+}
 ```
 
 ---
@@ -795,18 +842,23 @@ SZSM provides deterministic region allocation and static memory-safety proofs wi
 ### 12.1 Lexical Zones (`zone`)
 
 ```stag
-func build_histogram(data: []i64) -> i64:
-    zone scratch:
+func build_histogram(data: []i64) -> i64 {
+    zone scratch {
         bins := scratch.alloc_zeroed[i64](256)
-        for v in data:
+        for v in data {
             idx := v & 255
             bins[idx] += 1
+        }
         var best: i64 = 0
-        for i in 0..256:
-            if bins[i] > best:
+        for i in 0..256 {
+            if bins[i] > best {
                 best = bins[i]
+            }
+        }
         best
-    // `scratch` is bulk-reclaimed in O(1) here; all zone-allocated Drop objects are dropped LIFO.
+    }
+}
+// `scratch` is bulk-reclaimed in O(1) here; all zone-allocated Drop objects are dropped LIFO.
 ```
 
 Zone operations:
@@ -822,11 +874,12 @@ Implementation: each `zone` starts with a 4 KB inline stack bump slab (zero sysc
 Functions may accept a caller's zone without allocating their own:
 
 ```stag
-func alloc_pair(in z: zone, a: i64, b: i64) -> []mut i64:
+func alloc_pair(z: zone, a: i64, b: i64) -> []mut i64 {
     buf := z.alloc[i64](2)
     buf[0] = a
     buf[1] = b
     buf
+}
 ```
 
 ### 12.3 Static Safety Proofs and `--emit=mem`
@@ -917,14 +970,15 @@ Stag includes a dedicated optimization-hint pass (`HintAnalyzer`, executed after
 @hot
 func dot_step(a: f64, b: f64, acc: f64) -> f64 = math.fma_f64(a, b, acc)
 
-func compute(dst: []mut f64, src: []f64):
-    @hint(vectorize, unroll(4), parallel)
-    for i in 0..dst.len:
-        @unlikely
-        if src[i] < 0.0:
+func compute(dst: []mut f64, src: []f64) {
+    @vectorize @unroll(4) @parallel for i in 0..dst.len {
+        @unlikely if src[i] < 0.0 {
             dst[i] = 0.0
-        else:
+        } else {
             dst[i] = math.sqrt(src[i])
+        }
+    }
+}
 ```
 
 | Hint | Valid Targets | Effect |
@@ -959,19 +1013,24 @@ use kit.maybe (Maybe)
 use kit.outcome (Outcome)
 use kit.text (Text)
 
-func parse_port(s: str) -> Outcome[i64, Text]:
+func parse_port(s: str) -> Outcome[i64, Text] {
     t := Text.from_str(s)
-    match t.parse_i64():
-        case Outcome.Ok(v):
-            if v < 1 || v > 65535:
+    match t.parse_i64() {
+        case Outcome.Ok(v) {
+            if v < 1 || v > 65535 {
                 return Outcome.Err(Text.from_str("port out of range"))
+            }
             Outcome.Ok(v)
-        case Outcome.Err(_):
-            Outcome.Err(Text.from_str("invalid integer"))
+        }
+        case Outcome.Err(_): Outcome.Err(Text.from_str("invalid integer"))
+    }
+}
 
-func load_port(raw: str) -> Outcome[i64, Text]:
-    p := parse_port(raw)?    // early-returns Outcome.Err on failure
+func load_port(raw: str) -> Outcome[i64, Text] {
+    p := parse_port(raw)?
+    // early-returns Outcome.Err on failure
     Outcome.Ok(p)
+}
 ```
 
 Postfix `?` works on any 2-variant `choice` with variants `Some`/`None` or `Ok`/`Err` (including inside `const func`). All `defer` blocks and local `Drop` destructors execute cleanly on `?` early return.
@@ -981,10 +1040,14 @@ Postfix `?` works on any 2-variant `choice` with variants `Some`/`None` or `Ok`/
 ## 15. Modules and Visibility (`use`, `pub`)
 
 ```stag
-use kit.json                     // namespace import: json.parse(...)
-use kit.json as j                // aliased namespace import: j.parse(...)
-use kit.json (Json, parse)       // selective symbol import
-use mypkg.utils (helper)         // resolves mypkg/utils.stag relative to importer or -I dirs
+use kit.json
+// namespace import: json.parse(...)
+use kit.json as j
+// aliased namespace import: j.parse(...)
+use kit.json (Json, parse)
+// selective symbol import
+use mypkg.utils (helper)
+// resolves mypkg/utils.stag relative to importer or -I dirs
 ```
 
 - Declarations are module-private by default; mark exported functions, records, choices, traits, methods, constants, and statics with `pub`.
@@ -997,8 +1060,9 @@ use mypkg.utils (helper)         // resolves mypkg/utils.stag relative to import
 ```stag
 use kit.check
 
-test "arithmetic invariant":
+test "arithmetic invariant" {
     check.eq_i64(2 + 2, 4, "addition")
+}
 ```
 
 Running `stagc --test file.stag`:
@@ -1028,16 +1092,209 @@ extern "C":
 
 Supported calling conventions: `"C"` (target default), `"win64"`, `"sysv64"`, `"stdcall"`, `"fastcall"`.
 
-### 17.2 Inline Assembly (`asm`)
+### 17.2 Direct C Header and C Module Import (`use c`) [Beta]
+
+> **Beta Status:** Direct C header import (`use c`) is currently marked **beta** in Stag 0.2.0. Macro translation coverage, C header edge cases, and diagnostic details may evolve before stabilization.
+
+In addition to manual `extern func` declarations (Section 17.1), Stag supports importing entire C headers directly as first-class compiler modules via `libclang`:
 
 ```stag
-func rdtsc_low() -> u64:
+use c "my_codec.h" as codec             // Quoted local header with explicit alias
+use c "my_codec.h"                      // Default alias derived from header stem (`my_codec`)
+use c "my_codec.h" (decode, Frame, MAGIC) // Selective symbol import
+use c <math.h> as cmath                 // System header via Clang search paths
+use c <string.h> (memcpy, strlen)       // Selective system header import
+```
+
+#### Architecture & Zero-Overhead `static inline` Bitcode Bridge
+
+Unlike manual `extern "C"` FFI, direct C header import loads Clang's `libclang` dynamically at runtime (`LoadLibraryA` on Windows, `dlopen` on Linux/macOS; overrideable via `STAG_LIBCLANG_PATH`) so `stagc` preserves standalone single-binary portability with zero load-time dependency on `libclang` when compiling pure Stag programs. For `use c` imports, `libclang` provides target-accurate C11/GNU11 parsing and layout computation, paired with an LLVM bitcode bridge for header-defined inline functions:
+
+| C Construct | Stag Mapping & Semantics |
+| :--- | :--- |
+| `struct`, `union`, `typedef struct { ... } T` | `extern` records with exact Clang `sizeof`, `alignof`, and field offsets (`__attribute__((packed))`, `__attribute__((aligned(N)))`, `#pragma pack`); cross-header canonical record deduplication ensures types shared across multiple `use c` headers (e.g. `FILE`, `sqlite3`, `EVP_MD_CTX`) unify to a single Stag `RecordId`, automatically upgrading opaque forward declarations when a complete definition is imported. Struct fields whose C names collide with Stag hard keywords (`in`, `var`, `match`, `as`, `for`, etc.) are preserved at their exact Clang byte offsets under a deterministic `c_<name>` identifier (`c_in`, `c_var`, `c_match`) rather than dropped |
+| C `const` struct fields (`const int id;`) | Tracked on `RecordFieldInfo::isConst`; direct mutation is rejected at compile time (`E2022`) |
+| C Bitfields (`unsigned a : 3; int b : 5;`) | Read, write, and compound assignment lowered to exact bit-range load/store; `&s.bf` rejected (`E2097`). Under `--verify-memory=z3`, exact bit-width bounds (`0 <= u : W <= 2^W - 1`, `-2^(W-1) <= i : W <= 2^(W-1) - 1`) are asserted automatically |
+| C11 `_Atomic(T)`, C99 `_Complex`, `_Float16` | `_Atomic(T)` unwraps to its underlying storage type `T`; `float _Complex` and `double _Complex` map to `[2]f32` and `[2]f64`; `_Float16` in struct fields maps to `u16` storage |
+| Flexible array members (`T data[];`) | Lowered to zero-length trailing array `[0]T` at Clang's exact field offset while keeping function-parameter array decay (`T a[]` -> `*mut T`) intact |
+| Anonymous inner `struct` / `union` | Fields flattened into the enclosing Stag record at Clang's exact byte/bit offsets; omitted fields in record literals are zero-initialized |
+| Opaque forward structs (`struct Handle;`) | Opaque extern records usable behind `*Handle` / `*mut Handle`; direct by-value instantiation rejected (`E2097`) |
+| GNU vector types (`__attribute__((vector_size(N)))`) | Mapped directly to Stag SIMD vector types `vec[K]T` |
+| `typedef` aliases & function pointers | First-class type aliases (`alias.MyType`) and `extern func(...)` pointer types |
+| `enum` constants & object-like `#define` macros | Fast-path literal evaluation for unbounded simple integer/float/char/string `#define` constants (covering large libraries such as SQLite3, OpenSSL, and zlib), single-identifier function/constant alias macros, plus a prioritized Clang constant-expression probe (up to 4,096 expressions) for complex expressions (`(1u << 8) \| 0x55`, `sizeof(...)`) |
+| Typed pointer/function-pointer sentinel macros | Pure compile-time pointer sentinel macros (e.g. `SQLITE_TRANSIENT`, `SQLITE_STATIC`, `MAP_FAILED`, `SIG_ERR`) are synthesized as zero-overhead `static inline` typed accessors (`sq.SQLITE_TRANSIENT()`, `mman.MAP_FAILED()`) returning the exact C pointer or function-pointer type without unsafe casts |
+| Function-like forwarding macros | Function-like macros that forward parameters to a known C function with injected version/size/control arguments (e.g. zlib `deflateInit(strm, level)` -> `deflateInit_(...)`, `inflateInit(strm)`, OpenSSL `EVP_MD_CTX_create()`, `BIO_reset(b)`, `SSL_CTX_set_mode(ctx, op)`) infer exact parameter/return types from the target C function and synthesize zero-overhead `static inline` bitcode wrappers |
+| Macro-defined stdio streams & `errno` | On platforms where `<stdio.h>` defines `stdin`/`stdout`/`stderr` or `<errno.h>` defines `errno` as function-call macros (Windows UCRT, glibc, macOS), zero-overhead inline accessors `c_stdin()`, `c_stdout()`, `c_stderr()`, `c_errno() -> i32`, and `c_set_errno(v: i32)` are synthesized automatically |
+| `const T*` vs `T*`, `const void*` vs `void*` | Mutability preserved strictly: `const T*` -> `*T`, `T*` -> `*mut T`, `const void*` -> `*u8`, `void*` -> `*mut u8`, `const char*` -> `*u8`, `char*` -> `*mut u8`. C parameters declared `const void*` accept any `*T` or `*mut T`; `void*` accepts any `*mut T` while rejecting immutable `*T` (`E2026`) |
+| GNU attributes (`const`, `pure`, `nonnull`, `noreturn`, `restrict`) | Propagated to SZSM (`Pure`/`ReadOnly`), Z3 (`nonnull` -> `E4013`), and LLVM IR (`memory(none)`, `memory(read)`, `nonnull`, `noalias`, `noreturn`) |
+| `static inline` C functions | Referenced non-variadic `static inline` functions are compiled via `clang -emit-llvm -c -O2` into content-cached LLVM bitcode, linked into Stag's module and internalized (`InternalLinkage` + `InlineHint`/`AlwaysInline`) before LLVM optimization so calls inline across the C/Stag boundary with zero call overhead |
+| Build cache tracking | Every transitively `#include`d on-disk C header is hashed and recorded in the incremental `BuildCache` manifest |
+
+#### Memory Safety at the C Boundary
+
+Importing a C header does **not** weaken Stag's memory safety guarantees:
+1. Pointer mutability (`const T*` -> `*T` vs `T*` -> `*mut T`) and C `const` struct field immutability are enforced at every call site and assignment (`E2026`, `E2022`).
+2. Under `--verify-memory=z3`:
+   - Every pointer crossing into an imported C function is verified live (`E4012`, blocking expired-zone or freed-heap UAF), with diagnostics identifying the C parameter name and header path.
+   - Parameters marked GNU `__attribute__((nonnull(...)))` are formally checked non-null (`E4013`).
+   - Standard C memory/string routines (`memcpy`, `memmove`, `memset`, `memcmp`, `memchr`, `strlen`, `strnlen`, `strncmp`, `strncpy`, `snprintf`, `malloc`, `calloc`, `realloc`, `free`) enforce byte-capacity bounds (`E4014`), non-null guards (`E4013`), and `memcpy`/`strncpy` non-overlap (`E4015`), while `memmove` permits overlapping ranges per ISO C11. `memchr` returns a nullable pointer proved within `[ptr, ptr + n)`.
+   - C bitfields automatically assert exact hardware bit-width bounds (`u32 : 3` -> `0..7`, `i32 : 4` -> `-8..7`), allowing safe direct indexing of fixed tables without redundant runtime guards.
+   - Pointer casts automatically scale tracked element/byte capacity (`malloc(32)` cast to `*mut i64` yields capacity `4` elements; `*i64` of capacity `4` cast to `*u8` yields capacity `32` bytes).
+   - C out-parameters (`&mut ptr_local`, `&mut rec_local`) are soundly havoced across C calls (yielding nullable live pointers that require explicit `!= null` checks), and fresh heap allocations (`malloc`/`calloc`/`realloc`) are asserted distinct from pre-existing live pointers so `free(buf)` never falsely invalidates unrelated C handles.
+   - Imported C functions returning raw pointers yield nullable pointers in Z3, requiring an explicit `if p != null` guard before dereference (`E4013`).
+
+#### CLI Options & Environment Variables for C Header Imports
+
+- `-I <dir>` / `--c-include <dir>` — add header search directory for `use c`
+- `-D <NAME[=VAL]>` — define a C preprocessor macro during header parsing and bitcode compilation
+- `--c-flag <flag>` — pass an additional Clang frontend flag when importing C headers
+- `STAG_LIBCLANG_PATH` — optional environment variable specifying an explicit path to `libclang.dll` / `libclang.so` / `libclang.dylib`
+
+### 17.3 Exporting Stag Libraries to C and C++ (`--emit=c-header`, `--emit-c-header`) [Beta]
+
+> **Beta Status:** Automatic C/C++ header generation (`--emit=c-header`, `--emit-c-header`) is currently marked **beta** in Stag 0.2.0. Generated header macros, C++ helper conventions, and ABI export options may evolve before stabilization.
+
+Stag can compile native library object files (`.o` / `.obj`) without requiring `func main()` and generate a self-contained `.h` header usable directly from **ISO C99/C11/C17/C23** and **ISO C++11/14/17/20/23** with zero manual binding code:
+
+```bash
+# Emit object file and C/C++ header in a single compiler invocation:
+stagc geomlib.stag --emit=obj -O2 \
+    --emit-c-header=geomlib.h \
+    --c-header-prefix=GEOMLIB \
+    --c-header-namespace=geom \
+    -o geomlib.o
+
+# Or emit only the header to a file or stdout:
+stagc geomlib.stag --emit=c-header -o geomlib.h
+stagc geomlib.stag --emit=c-header -o -
+
+# Combine with formal Z3 memory verification before publishing the library ABI:
+stagc geomlib.stag --emit=obj -O2 --verify-memory=z3 \
+    --emit-c-header=geomlib.h -o geomlib.o
+```
+
+#### What Is Exported (and What Is Deliberately Excluded)
+
+To keep the binary interface deterministic, target-verified, and free of hidden ABI mismatches across platforms (Windows x64, System V AMD64, AArch64), Stag enforces an explicit C-ABI boundary identical in discipline to `#[repr(C)]` in systems languages:
+
+| Stag Declaration | Exported C / C++ Representation | Notes & Guarantees |
+| :--- | :--- | :--- |
+| `extern "C" func f(...) -> R { ... }` (and `"win64"`, `"sysv64"`, `"stdcall"`, `"fastcall"`) | `extern "C"` prototype with exact parameter names, calling-convention macro, `STAG_PURE`/`STAG_READONLY`/`STAG_NORETURN` attributes from SZSM/Z3 | Functions without `extern "..."` use the internal Stag ABI and are intentionally omitted from the C header |
+| `pub extern record S { ... }` | `typedef struct S S;` + `struct S { ... };` | Topologically sorted by by-value dependencies; cyclic pointers (`next: *mut Node`) supported via upfront forward declarations |
+| `pub extern packed record P { ... }` | `#pragma pack(push, 1)` `struct P { ... };` `#pragma pack(pop)` | Exact byte-packed layout across Clang, GCC, and MSVC |
+| `pub extern union U { ... }` | `typedef union U U;` + `union U { ... };` | Exact C union layout |
+| `pub extern opaque record H` | Forward declaration only (`typedef struct H H;`) | Usable behind opaque handles `*H` / `*mut H` |
+| `pub choice E { A, B, C }` (unit-only) | `typedef int32_t E;` + `enum E_Values { E_A = 0, ... };` | Matches Stag's 32-bit tag representation |
+| `pub choice R { Ok(i64), Pair { a: i32, b: i32 }, None }` (payload) | `typedef enum R_Tag { ... }` + `typedef struct R { uint32_t tag; union { ... } payload; } R;` | Matches Stag's LLVM `{ i32, [slotCount x slotTy] }` layout byte-for-byte |
+| `pub const K: T = ...` | `#define K INT64_C(...)` / `UINT64_C(...)` / float / bool / escaped string literal | Root-module public compile-time constants |
+| `pub static S: T = ...` / `pub static var S: T = ...` | `extern const T S;` / `extern T S;` | Unmangled external linkage symbol in root module |
+| `extern "C" func(A, B) -> R` (callbacks) | `typedef R (*stag_fn_N)(A, B);` | Exact C function-pointer typedef |
+| `vec[N]T` (SIMD vectors) | `__attribute__((vector_size(...)))` (GCC/Clang) or `STAG_ALIGNAS` struct fallback (MSVC) | Exact vector size and alignment |
+
+**Deliberately excluded from raw `extern "C"` signatures (rejected with `E2095` / `E2098`):**
+- **`zone` parameters**: lexical arena handles are internal to Stag's static lifetime discipline and have no C ABI. Create zones inside the exported function body if scratch allocation is needed.
+- **Non-`extern` Stag records**: structs crossing `extern "C"` must be explicitly marked `extern record` / `extern packed record` / `extern union` so internal layout refactoring never silently breaks external C/C++ callers.
+- **Raw Stag fat pointers (`str`, `[]T`, `[]mut T`)**: C does not define a standard fat-pointer ABI for slices or non-null-terminated strings. Pass explicit `(ptr: *T, len: i64)` parameters or a named `pub extern record ByteView { ptr: *u8; len: i64 }` / `pub extern record I64SliceView { ptr: *i64; len: i64 }`.
+- **Uninstantiated generic functions/records (`func f[T]`) and capturing closures**: monomorphize concrete wrappers via `extern "C" func` and pass stateless `extern "C" func(...)` callbacks with an explicit `ctx: *mut u8` user-data pointer.
+
+#### Compile-Time ABI Verification (`STAG_STATIC_ASSERT`)
+
+For every exported struct, packed struct, union, tagged choice, and vector type, `stagc` queries LLVM's exact `DataLayout` for the active `--target` triple and emits compile-time assertions directly into the `.h` file:
+
+```c
+STAG_STATIC_ASSERT(sizeof(PacketHdr) == 7, "ABI size mismatch for PacketHdr");
+STAG_STATIC_ASSERT(STAG_ALIGNOF(PacketHdr) == 1, "ABI alignment mismatch for PacketHdr");
+STAG_STATIC_ASSERT(offsetof(PacketHdr, kind) == 0, "ABI offset mismatch for PacketHdr.kind");
+STAG_STATIC_ASSERT(offsetof(PacketHdr, flags) == 1, "ABI offset mismatch for PacketHdr.flags");
+STAG_STATIC_ASSERT(offsetof(PacketHdr, seq) == 3, "ABI offset mismatch for PacketHdr.seq");
+```
+
+These assertions execute automatically when any C11 (`_Static_assert`) or C++11+ (`static_assert`) compiler includes the generated header, guaranteeing at compile time that both languages agree byte-for-byte on every type size, alignment, and field offset.
+
+#### Complete Stag Library -> C11 & C++20 Example
+
+**1. Stag library (`geomlib.stag`):**
+```stag
+pub const LIB_MAGIC: i32 = 2026i32
+pub static var CALL_COUNT: i64 = 0i64
+
+pub extern record Vec2 {
+    x: i64
+    y: i64
+}
+
+pub extern record Rect {
+    origin: Vec2
+    w: i64
+    h: i64
+}
+
+pub extern record I64View {
+    ptr: *i64
+    len: i64
+}
+
+extern "C" func rect_area(r: Rect) -> i64 {
+    CALL_COUNT = CALL_COUNT + 1i64
+    return r.w * r.h + r.origin.x + r.origin.y
+}
+
+extern "C" func sum_i64(v: I64View) -> i64 {
+    if v.ptr == null || v.len <= 0i64 { return 0i64 }
+    var acc: i64 = 0
+    for i in 0..v.len {
+        acc = acc + ptr_read(ptr_offset(v.ptr, i))
+    }
+    return acc
+}
+```
+
+**2. Build object + header:**
+```bash
+stagc geomlib.stag --emit=obj -O2 --emit-c-header=geomlib.h --c-header-namespace=geom -o geomlib.o
+```
+
+**3. Consume from strict ISO C11 (`clang -std=c11 -Wall -Wextra -Wpedantic -Werror main.c geomlib.o -o app_c`):**
+```c
+#include "geomlib.h"
+#include <stdio.h>
+
+int main(void) {
+    Rect r = { { 3, 4 }, 10, 5 };
+    const int64_t data[4] = { 10, 20, 30, 40 };
+    I64View view = { data, 4 };
+    printf("magic=%d area=%lld sum=%lld calls=%lld\n",
+           LIB_MAGIC, (long long)rect_area(r), (long long)sum_i64(view), (long long)CALL_COUNT);
+    return 0;
+}
+```
+
+**4. Consume from strict ISO C++20 (`clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror main.cpp geomlib.o -o app_cpp`):**
+```cpp
+#include "geomlib.h"
+#include <array>
+#include <iostream>
+
+int main() {
+    geom::Rect r{ geom::Vec2{ 3, 4 }, 10, 5 };
+    std::array<int64_t, 4> data = { 10, 20, 30, 40 };
+    geom::I64View view{ data.data(), static_cast<int64_t>(data.size()) };
+    std::cout << "area=" << geom::rect_area(r) << " sum=" << geom::sum_i64(view) << "\n";
+    return 0;
+}
+```
+
+### 17.4 Inline Assembly (`asm`)
+
+```stag
+func rdtsc_low() -> u64 {
     var lo: u32 = 0u32
     asm("rdtsc", "=a"(lo))
     lo as u64
+}
 ```
 
-### 17.3 Built-in Compiler Intrinsics
+### 17.5 Built-in Compiler Intrinsics
 
 - `ptr_offset[T](ptr: *T, count: i64) -> *T` (and `*mut T -> *mut T`)
 - `ptr_read[T](ptr: *T) -> T`
@@ -1167,12 +1424,13 @@ ERROR E2024 (main.stag:4:12): <message>
 summary: 1 error, 0 warnings
 ```
 
-Pass `--Werror` (or `--warnings-as-errors`) to promote all compiler warnings (`W2001..W2099`, `W6001..W6008`) to hard errors.
+Pass `--Werror` (or `--warnings-as-errors`) to promote all compiler warnings (`W1001`, `W2001..W2099`, `W6001..W6008`) to hard errors.
 
 | Range | Subsystem |
 |---|---|
 | `E0001..E0099` | Lexer (UTF-8, unterminated literals/comments, invalid escapes). |
 | `E1000..E1099` | Parser (indentation, syntax, recursion depth `E1099`, test names `E1092`). |
+| `W1001` | Parser deprecation warning: non-brace block syntax (indentation or `end`-terminated); emitted once per file. |
 | `E1100..E1101` | Removed legacy syntax diagnostics. |
 | `E1999` | Internal formatter safety verification failure (original source preserved). |
 | `E2000..E2199` | Semantic analyzer (types, moves `E2133`, named/default args `E2151`/`E2170..E2173`, generics, traits, duplicate tests `E2165`, recursion depth `E2195`). |
@@ -1188,15 +1446,18 @@ Pass `--Werror` (or `--warnings-as-errors`) to promote all compiler warnings (`W
 Given the following input program `sample.stag`:
 
 ```stag
-func scale_add(dst: []mut i64, src: []i64, k: i64):
-    for i in 0..dst.len:
+func scale_add(dst: []mut i64, src: []i64, k: i64) {
+    for i in 0..dst.len {
         dst[i] = src[i] * k + 1
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var out: [4]i64 = [0, 0, 0, 0]
     inp: [4]i64 := [1, 2, 3, 4]
     scale_add(out[..], inp[..], 3)
     return out[3] as i32
+}
 ```
 
 - **`stagc sample.stag --emit=tokens -o -`** (excerpt):
@@ -1294,23 +1555,29 @@ use kit.list (List)
 use kit.scribe (Show, to_text)
 use kit.text (Text)
 
-pub record Summary[T]:
+pub record Summary[T] {
     count: i64
     min_val: T
     max_val: T
+}
 
-attach[T: Ord] Summary[T]:
-    pub func from_slice(xs: []T) -> Summary[T]:
+attach[T: Ord] Summary[T] {
+    pub func from_slice(xs: []T) -> Summary[T] {
         var lo = xs[0]
         var hi = xs[0]
-        for i in 1..xs.len:
-            if xs[i].cmp(&lo) < 0i32:
+        for i in 1..xs.len {
+            if xs[i].cmp(&lo) < 0i32 {
                 lo = xs[i]
-            if xs[i].cmp(&hi) > 0i32:
+            }
+            if xs[i].cmp(&hi) > 0i32 {
                 hi = xs[i]
+            }
+        }
         Summary[T] { count: xs.len, min_val: lo, max_val: hi }
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var vals = List[i64].new()
     vals.push(42)
     vals.push(-7)
@@ -1320,6 +1587,7 @@ func main() -> i32:
     line := f"count={s.count} min={s.min_val} max={s.max_val}"
     Console.println(line.as_str())
     0i32
+}
 ```
 
 **Command & Expected Output:**
@@ -1388,19 +1656,23 @@ err=division by zero
 ```stag
 use kit.io (Console)
 
-func sum_in_zone(n: i64) -> i64:
+func sum_in_zone(n: i64) -> i64 {
     var total: i64 = 0
-    zone scratch:
+    zone scratch {
         var buf: [4]i64 = [n, n + 1, n + 2, n + 3]
-        for i in 0..4:
+        for i in 0..4 {
             total += buf[i]
+        }
+    }
     total
+}
 
-func main() -> i32:
+func main() -> i32 {
     ans := sum_in_zone(10)
     msg := f"zone_sum={ans}"
     Console.println(msg.as_str())
     0i32
+}
 ```
 
 **Command & Expected Output:**
@@ -1413,12 +1685,14 @@ zone_sum=46
 **Invalid Input (pointer escaping a `zone`):**
 
 ```stag
-func bad_escape() -> *i64:
+func bad_escape() -> *i64 {
     var leaked: *i64 = null
-    zone z:
+    zone z {
         x := 99
         leaked = &x
+    }
     leaked
+}
 ```
 
 **Expected Compiler Diagnostic (non-zero exit):**
@@ -1453,23 +1727,27 @@ float c_next_float_bits(FloatBits v) {
 ```stag
 use kit.io (Console)
 
-extern record Vec2C:
+extern record Vec2C {
     x: i64
     y: i64
+}
 
-extern union FloatBits:
+extern union FloatBits {
     bits: u32
     f: f32
+}
 
 extern func c_add_vec2(a: Vec2C, b: Vec2C) -> Vec2C
 extern func c_next_float_bits(v: FloatBits) -> f32
 
-func main() -> i32:
+func main() -> i32 {
     v := c_add_vec2(Vec2C { x: 10, y: 20 }, Vec2C { x: 5, y: 7 })
-    f := c_next_float_bits(FloatBits { bits: 1065353216u32 }) // IEEE-754 1.0f32
+    f := c_next_float_bits(FloatBits { bits: 1065353216u32 })
+    // IEEE-754 1.0f32
     msg := f"vec=({v.x},{v.y}) next_f={f}"
     Console.println(msg.as_str())
     0i32
+}
 ```
 
 **Commands & Expected Output:**
@@ -1488,13 +1766,15 @@ vec=(15,27) next_f=2
 use kit.check
 use kit.math
 
-test "gcd and lcm identities":
+test "gcd and lcm identities" {
     check.eq_i64(math.gcd_i64(48, 18), 6, "gcd(48, 18)")
     check.eq_i64(math.lcm_i64(12, 18), 36, "lcm(12, 18)")
+}
 
-test "clamp enforces bounds":
+test "clamp enforces bounds" {
     check.eq_i64(math.clamp_i64(-5, 0, 10), 0, "lower clamp")
     check.eq_i64(math.clamp_i64(42, 0, 10), 10, "upper clamp")
+}
 ```
 
 **Command & Expected Output:**
@@ -1511,13 +1791,13 @@ Summary: 2 passed, 0 failed (total 2) in 24.1 ms.
 
 ---
 
-## 22. Opt-In Low-Level Systems Extensions (`--allow-unsafe-lowlevel`)
+## 22. Opt-In Low-Level Systems Extensions (`--unsafe`)
 
-All constructs in this section are disabled by default and rejected at semantic analysis with diagnostic `E7001` unless `--allow-unsafe-lowlevel` is passed explicitly to `stagc` (or `stag-lsp --allow-unsafe-lowlevel` / VS Code setting `stag.lsp.allowUnsafeLowLevel`).
+All constructs in this section are disabled by default and rejected at semantic analysis with diagnostic `E7001` unless `--unsafe` is passed explicitly to `stagc` (or `stag-lsp --unsafe` / VS Code setting `stag.lsp.allowUnsafeLowLevel`).
 
 ### 22.1 Activation Contract and Retained Static Verification
 
-Passing `--allow-unsafe-lowlevel` explicitly transfers responsibility for low-level memory, aliasing, alignment, atomic ordering, and target ISA invariants to the caller. The compiler does not guarantee memory safety when this flag is enabled; however, it continues to enforce every statically decidable invariant:
+Passing `--unsafe` explicitly transfers responsibility for low-level memory, aliasing, alignment, atomic ordering, and target ISA invariants to the caller. The compiler does not guarantee memory safety when this flag is enabled; however, it continues to enforce every statically decidable invariant:
 
 - Full static type soundness and explicit conversion discipline.
 - Complete dispatch arm coverage and lexical scope confinement (`E7006`), plus forbidden control transfer out of `defer` (`E2087`).
@@ -1534,13 +1814,16 @@ Passing `--allow-unsafe-lowlevel` explicitly transfers responsibility for low-le
 Syntax:
 
 ```stag
-dispatch <index_expr> in [@arm0, @arm1, ...]:
-    @arm0:
+dispatch <index_expr> in [@arm0, @arm1, ...] {
+    @arm0 {
         <statements>
         jump <next_index_expr>
-    @arm1:
+    }
+    @arm1 {
         tgt := dispatch_addr(@arm0)
         jump_addr(tgt)
+    }
+}
 ```
 
 Semantics and lowering:
@@ -1556,24 +1839,31 @@ Semantics and lowering:
 Worked example:
 
 ```stag
-func run_vm(code: []i64) -> i64:
+func run_vm(code: []i64) -> i64 {
     var pc: i64 = 0
     var acc: i64 = 0
-    return dispatch code[pc] in [@halt, @inc, @dbl]:
-        @halt:
+    return dispatch code[pc] in [@halt, @inc, @dbl] {
+        @halt {
             break acc
-        @inc:
+        }
+        @inc {
             acc += 1
             pc += 1
             jump code[pc]
-        @dbl:
+        }
+        @dbl {
             acc *= 2
             pc += 1
             jump code[pc]
+        }
+    }
+}
 
-func main() -> i32:
-    prog: [5]i64 := [1, 1, 2, 1, 0] // inc, inc, dbl, inc, halt -> ((0+1+1)*2)+1 = 5
+func main() -> i32 {
+    prog: [5]i64 := [1, 1, 2, 1, 0]
+    // inc, inc, dbl, inc, halt -> ((0+1+1)*2)+1 = 5
     return run_vm(prog[..]) as i32
+}
 ```
 
 Expected exit code: `5`.
@@ -1608,16 +1898,19 @@ Complete SIMD intrinsic reference:
 Worked example:
 
 ```stag
-func dot8(a: *f32, b: *f32) -> f32:
+func dot8(a: *f32, b: *f32) -> f32 {
     va := simd_load_unaligned[vec[8]f32](a)
     vb := simd_load_unaligned[vec[8]f32](b)
     prod := simd_fma(va, vb, simd_splat[vec[8]f32](0.0f32))
     return simd_reduce_add(prod)
+}
 
-func main() -> i32:
+func main() -> i32 {
     xs: [8]f32 := [1.0f32, 2.0f32, 3.0f32, 4.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
     ys: [8]f32 := [2.0f32; 8]
-    return dot8(&xs[0], &ys[0]) as i32 // (1+2+3+4)*2*2 = 40
+    return dot8(&xs[0], &ys[0]) as i32
+}
+// (1+2+3+4)*2*2 = 40
 ```
 
 Expected exit code: `40`.
@@ -1685,9 +1978,11 @@ Supported element types `T`: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64
 Attach `@noalias` (or its synonym `@restrict`) to pointer or slice parameters:
 
 ```stag
-func saxpy(@noalias dst: *mut f32, @restrict src: *f32, a: f32, n: i64):
-    for i in 0..n:
+func saxpy(@noalias dst: *mut f32, @noalias src: *f32, a: f32, n: i64) {
+    for i in 0..n {
         *ptr_offset(dst, i) = *ptr_offset(dst, i) + a * *ptr_offset(src, i)
+    }
+}
 ```
 
 - Emits LLVM `noalias` parameter attributes and integrates into SZSM's disjointness proofs.
@@ -1699,15 +1994,19 @@ func saxpy(@noalias dst: *mut f32, @restrict src: *f32, a: f32, n: i64):
 Prefix a `return` statement with `@musttail` to guarantee LLVM `musttail call` codegen (constant `O(1)` stack depth):
 
 ```stag
-func ping(n: i64, acc: i64) -> i64:
-    if n <= 0:
+func ping(n: i64, acc: i64) -> i64 {
+    if n <= 0 {
         return acc
+    }
     @musttail return pong(n - 1, acc + 1)
+}
 
-func pong(n: i64, acc: i64) -> i64:
-    if n <= 0:
+func pong(n: i64, acc: i64) -> i64 {
+    if n <= 0 {
         return acc
+    }
     @musttail return ping(n - 1, acc + 2)
+}
 ```
 
 Static soundness checks (`E7004`):
@@ -1719,7 +2018,7 @@ Static soundness checks (`E7004`):
 
 #### Extended Inline Assembly (`asm`)
 
-Under `--allow-unsafe-lowlevel`, `asm` extends the baseline form (Section 17.2) with:
+Under `--unsafe`, `asm` extends the baseline form (Section 17.2) with:
 
 - **Multiple outputs**: `out(a: "={rax}": u64, b: "={rdx}": u64)` returns a tuple `(u64, u64)` (or `(T0, T1, ...)` for N outputs, stored directly via `emitExprInto` for large tuples).
 - **Read-write operands**: `inout(acc: "+r"(x))` (lowered to tied LLVM constraints `=r` + `0`).
@@ -1730,20 +2029,220 @@ Under `--allow-unsafe-lowlevel`, `asm` extends the baseline form (Section 17.2) 
 Worked x86_64 64×64 -> 128-bit multiply example:
 
 ```stag
-func mul_wide(a: u64, b: u64) -> (u64, u64):
+func mul_wide(a: u64, b: u64) -> (u64, u64) {
     return asm intel pure { "mul {rhs}" }
         out(lo: "={rax}": u64, hi: "={rdx}": u64)
         in("{rax}"(a), rhs: "r"(b))
         clobber("cc")
+}
 ```
 
 For `a = 1u64 << 40u64` and `b = 1u64 << 32u64`, `mul_wide(a, b)` returns `(0u64, 256u64)`.
 
 ---
 
-## 23. Diagnostic Code Reference & Editor Integration
+## 23. Formal SMT Memory Verification (`--verify-memory=z3`), Contracts, `@trusted`, and `@critical`
 
-### 23.1 Diagnostic Code Taxonomy
+### 23.1 Invocation, Solver Discovery, and Unified `--unsafe` Verification
+
+Passing `--verify-memory=z3` replaces the default `szsm` static memory pass with an interactive SMT-LIB2 formal verification engine (`Z3MemoryVerifier`) backed by an external `z3` solver process communicating over stdio pipes.
+
+Solver discovery searches in order:
+1. Explicit `--z3-path=<path>` CLI argument.
+2. `STAG_Z3_PATH` environment variable.
+3. System `PATH` lookup for `z3` / `z3.exe`.
+4. Standard installation prefixes (e.g., `C:\z3\bin\z3.exe` on Windows, `/usr/bin/z3`, `/usr/local/bin/z3`, `/opt/homebrew/bin/z3`).
+
+If `z3` cannot be located or fails its SMT-LIB2 handshake, compilation halts with `E4011`.
+
+`--verify-memory=z3` operates cleanly alongside `--unsafe` under a strict three-tier soundness model:
+- **Tier 1 (Full Automatic Z3 Verification)**: unaligned/volatile/non-temporal raw I/O (`ptr_read_*`, `ptr_write_*`, `mem_zero_secure`), hardware hints turned into formal VCs (`assume(c)` proves `c`, `assume_range(v, lo, hi)` proves `lo <= v < hi`, `unreachable_unchecked()` proves `false`, plus exact models for `select_branchless`, `ct_select`, `assume_aligned`, `likely`/`unlikely`, `prefetch_*`, fences), bit-manipulation intrinsics (`bit_clz`, `bit_ctz`, `bit_popcnt` with exact `[0, width]` bounds, non-pointer `bit_cast`), native SIMD vectors (`simd_load*`/`simd_store*` proving `0 <= offset && offset + lanes <= cap`, `simd_bitmask` bounded to `[0, 2^lanes)`, pure lane arithmetic/reductions), lock-free atomics (`atomic_load_*` returning fresh values for concurrency soundness, `atomic_store_*`/`cas`/`xchg`/`fetch_*` proving pointer safety and havocing array memory), indexed `dispatch`/`jump`, `@noalias`, and `@musttail`.
+- **Tier 2 (Manual Proof Contracts & Strictly Scoped `@trusted`)**: explicit contracts (`@requires`, `@ensures`, `@invariant`, `@decreases`), inline proof checkpoints (`@assert(expr)`), pure memory predicates (`old`, `valid_ptr`, `valid_range`, `disjoint`, `same_alloc`, `in_bounds`), and bounded universal quantifiers (`forall(i in lo..hi, pred)`), plus minimal `@trusted` boundaries (warning `W6009` if a `@trusted` body exceeds 32 statements).
+- **Tier 3 (Unverifiable Constructs & Opt-In Surgical Fallback `--z3-fallback-szsm`)**: inline `asm`, computed `jump_addr`, pointer-producing `bit_cast`, and indexed `simd_gather`/`simd_scatter` cannot be modeled soundly by Z3. Outside `@trusted`, Z3 rejects them with `E4018` by default. Passing `--z3-fallback-szsm` routes **only** functions containing such Tier 3 constructs outside `@trusted` to Stag's `SZSM` static analyzer (recorded in `--emit=mem`), while all other functions remain formally verified by Z3.
+
+```sh
+stagc program.stag --verify-memory=z3 -o program
+stagc program.stag --verify-memory=z3 --unsafe -o program      # unified Z3 + Tier 1 --unsafe verification
+stagc program.stag --verify-memory=z3 --unsafe --z3-fallback-szsm -o program  # surgical SZSM fallback for Tier 3
+stagc program.stag --verify-memory=z3 --z3-deep -o program     # high-effort proof search (k-induction + portfolio)
+stagc program.stag --verify-memory=z3 --emit=mem -o -          # verification certificate
+stagc program.stag --verify-memory=z3 --emit=smt -o -          # full SMT-LIB2 transcript
+stagc program.stag --verify-memory=z3 --z3-strict-overflow --z3-prove-termination -o program
+```
+
+### 23.2 SMT Architecture, Theories, and Proof Obligations
+
+Each function is symbolically executed in bottom-up call-graph topological order with recursive strongly connected components refined via a 3-round Kleene greatest-fixed-point pass. Verification conditions (VCs) are built inside a structurally hash-consed `SmtArena` (with canonical operand ordering for commutative operations) and reduced by Cone-of-Influence (COI) dependency slicing before dispatch to a persistent thread-local Z3 solver session.
+
+| Component | Formal Model / Theory | Obligations Checked |
+| :--- | :--- | :--- |
+| **Pointer & Region Safety** | Object IDs (`0` = null, static globals, stack locals, zone allocations, heap allocations), lexical region depth, liveness predicates, nested record field escape tracking, coupled raw-pointer stepping invariants (`p = ptr_offset(p, k)` with `p.off - pre == i - i_init`), local record cursor field invariants (`cur.pos <= cur.limit`) | Region/zone escape including nested record fields (`E4012`), expired zone use (`E4012`), null dereference (`E4013`), capacity bounds `0 <= off < cap` (`E4014`) |
+| **C Stdlib & Foreign C Boundary** | Exact byte-capacity, liveness, non-null, and disjointness models for `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strnlen`, `malloc`, `calloc`, `realloc`, `free`; GNU `const`/`pure`/`nonnull` attribute enforcement; universal liveness check on pointers crossing into C; nullable return pointer enforcement for all foreign C functions returning pointers | Allocation size `>= 0` (`E4014`), `count * sizeof(T)` overflow (`E4017`), `memcpy` overlap (`E4015`), C buffer OOB (`E4014`), use-after-free / expired-zone escape to C (`E4012`), unguarded nullable C return or `nonnull` violation (`E4013`) |
+| **Alias-Aware Theory of Arrays & Content Ranges** | `QF_ALIA` `(Array Int Int)` keyed by canonical symbolic object terms; tracks `Int`, `Bool` (`0`/`1`), and pointer element `nonNull`/`live` arrays; updates may-alias arrays via `ite(wObj == otherObj, store(...), arr)`; synthesizes quantified array-content range invariants (`forall k: 0 <= arr[k] < B`) across initializing loops | Exact element read-over-write tracking, indirect lookup-table bounds `buf[lut[i]]`, pointer-array safety (`E4013`–`E4014`) |
+| **Arithmetic & Bit-Vectors** | `QF_LIA` primary, CEGAR linear abstraction before `QF_NIA`, 2D/strided nonlinear bounds tautology lemmas (`(0 <= r <= R-1 && 0 <= s) => r*s <= (R-1)*s`), exact bitwise NOT (`~x` signed `-x - 1` and unsigned `(2^W - 1) - x`), targeted 64-bit `QF_BV` fallback for bitwise constraints (rejecting spurious linear bitwise models), exact truncation-toward-zero `tdiv`/`tmod` with separate pure linear remainder bounds `\|r\| < \|rhs\|` | Division/remainder by zero (`E4017`), `INT_MIN / -1` (`E4017`), `abs(INT_MIN)` (`E4017`), shift-count bounds `0 <= s < width` (`E4017`), index/offset/allocation overflow or all-arithmetic overflow with `--z3-strict-overflow` (`E4017`) |
+| **Disjointness & Data Races** | Two-iteration symbolic check `k1 != k2` (`LoopCarriedIndep`) supporting flat, strided/affine, conditional guarded (`guard(k1) && guard(k2)`), pointer-offset (`*ptr_offset`), and nested 2D loops | Overlapping mutable call arguments & `mem_copy` (`E4015`), `@parallel` loop-carried write-write / write-read races (`E4015`) |
+| **Ownership & RAII** | Path-sensitive `dropLive` boolean predicates per `Drop` local | Use-after-move (`E4016`), double-drop (`E4016`), and Z3-proved static `DropElision` (`AlwaysLive` / `AlwaysMoved` / `Dynamic`) |
+| **Loop Invariants & Termination** | Octagonal, implicational (`flag => 0 <= v < L`), off-by-one (`v1 <= v2 + 1`), sum-bounded (`v1 + v2 <= B`), and 3-variable additive (`k == i + j`) Houdini fixed-point synthesis plus 2-step k-induction recovery under `--z3-deep` and explicit `@invariant` initiation/consecution; termination prover extracting conjuncts across `&&`/`||` and `if cond { break }` guards, two-pointer `v2 - v1`, merge-sum `max(0, r1) + max(0, r2)`, halving/shift/division, modulo-shrinking (`\|v\|`), recursive shape depth, 2- and 3-component lexicographic tuples, and explicit `@decreases` | User `@invariant` initiation and consecution (`E4014`), termination under `--z3-prove-termination` or `@decreases` (`E4018`) |
+| **Bounded Acyclic Shape Analysis** | Detects self-referential records (`record Node { next: *mut Node }`), tracks per-object fields for `z.new(...)` / pointer field stores, maintains acyclic chain depth `shapeRank` (`null` -> `0`, fresh node -> `max(child.rank) + 1`), and proves `next.rank < cur.rank` while preserving `live` across `while cur != null { ... }` traversals | Null dereference (`E4013`), use-after-free / expired zone (`E4012`), and automatic traversal termination (`E4018`) |
+| **Diagnostics & Counterexamples** | Human-readable Stag-syntax `violated condition:`, deduplicated goal-prioritized `counterexample:` with decoded 64-bit signed/hex bitvector values, and `active assumptions:` summary; `--z3-deep` suggestion on solver `unknown` | Clear, non-spurious failure diagnosis for `E4012`–`E4018` |
+| **Union Active-Field Tracking** | `extern union` writes clear sibling field facts and record `activeUnionField` | Prevents unsound cross-field value propagation |
+
+#### Explicit Soundness Non-Goals
+
+The following domains are deliberately excluded from Z3 verification to maintain decidability and predictable sub-second compile times:
+
+1. **IEEE-754 Floating-Point Arithmetic (`QF_FP`)**: floating-point expressions are soundly over-approximated as fresh unconstrained symbols (e.g., `f as i64` yields a fresh `i64` with full range axioms). Programs converting floats to array indices must explicitly bounds-check the resulting integer.
+2. **Tier 3 Unverifiable Low-Level Operations (`asm`, `jump_addr`, pointer-producing `bit_cast`, `simd_gather`/`simd_scatter`)**: rejected under `--verify-memory=z3` with `E4018` unless isolated inside a minimal `@trusted { ... }` boundary or routed per-function to SZSM via `--z3-fallback-szsm`.
+3. **General Cyclic Graph Separation Logic**: cyclic or arbitrary heap-graph mutations clear `isAcyclicRec` soundly rather than invoking undecidable quantified separation logic.
+
+### 23.3 Formal Verification Contracts (`@requires`, `@ensures`, `@invariant`, `@decreases`, `@assert`)
+
+Five pure contract constructs and six built-in memory predicates allow programmers to write explicit specifications when automatic inference is insufficient or when documenting low-level pointer/SIMD API boundaries:
+
+| Construct | Target | Required Type | Semantics under `--verify-memory=z3` |
+| :--- | :--- | :--- | :--- |
+| `@requires(expr)` | `func` / method | `bool` | **Proved** at every call site (`E4014`); **assumed** on callee entry. |
+| `@ensures(expr)` | `func` / method | `bool` | **Proved** at every return path (`E4014`, unless function is `@trusted`); **assumed** at call sites. May reference `result` and `old(expr)`. |
+| `@invariant(expr)` | `while` / `for` / `loop` | `bool` | **Proved** for both initiation (loop entry) and consecution (every back-edge and `continue`) (`E4014`); assumed in body and post-loop state. |
+| `@decreases(expr)` | `while` / `for` / `loop` | concrete integer | **Proved** `>= 0` while loop continues and strictly decreasing (`post < pre`) on every back-edge (`E4018`). |
+| `@assert(expr)` | statement / expression | `bool` | **Anti-cheat proof checkpoint**: **proved** by Z3 first (`E4014` on failure); only if proved is it added as a downstream lemma. Zero runtime codegen. |
+
+Built-in pure contract predicates (usable only inside `@requires`, `@ensures`, `@invariant`, `@assert`; zero runtime codegen):
+
+| Predicate | Signature | Meaning |
+| :--- | :--- | :--- |
+| `old(expr)` | `T -> T` (`@ensures` only) | Evaluates `expr` (including `*p` and `s[i]`) in the function's entry state. |
+| `valid_ptr(p)` | `ptr/slice -> bool` | `p` is live, non-null, and `0 <= p.offset < p.cap`. |
+| `valid_range(p, n)` | `(ptr/slice, int) -> bool` | `n >= 0` and `(n > 0) => (p.live && p.nonNull && p.offset >= 0 && p.offset + n <= p.cap)`. |
+| `disjoint(p1, n1, p2, n2)` | `(ptr/slice, int, ptr/slice, int) -> bool` | `[p1, p1+n1)` and `[p2, p2+n2)` are non-overlapping (distinct object/region, zero length, or disjoint intervals). |
+| `same_alloc(p1, p2)` | `(ptr/slice, ptr/slice) -> bool` | `p1` and `p2` are non-null pointers to the same allocation object and region. |
+| `in_bounds(p, idx)` | `(ptr/slice/array, int) -> bool` | `p` is live, non-null, and `0 <= p.offset + idx < p.cap`. |
+| `forall(i in lo..hi, pred)` / `lo..=hi` | bounded quantifier -> `bool` | Proved via Skolemization (`lo <= sk < hi => pred(sk)`) and assumed via pattern-guided E-matching instantiation on array/pointer indices (keeps all solver queries pure `QF_ALIA`). |
+
+All contract expressions are strictly type-checked in Semantic Analysis regardless of `--verify-memory` mode and must be **pure** (no assignments, function calls, loops, `zone` operations, `return`/`break`/`continue`, `asm`, or `jump`; violation emits `E6009`). Stag deliberately provides **no** unchecked `@assume_proof` outside `@trusted`: every `@assert(...)` must be formally proved before it can be relied upon. Contracts generate zero runtime instructions and zero overhead in compiled binaries.
+
+```stag
+@requires(n >= 0)
+@ensures(result >= 0 && result <= n)
+func clamp_nonneg(x: i64, n: i64) -> i64 {
+    if x < 0 {
+        return 0
+    }
+    if x > n {
+        return n
+    }
+    return x
+}
+
+func sum_upto(n: i64) -> i64 {
+    if n < 0 {
+        return 0
+    }
+    var i: i64 = 0
+    var acc: i64 = 0
+    @invariant(i >= 0 && i <= n) @decreases(n - i) while i < n {
+        acc = acc + i
+        i = i + 1
+    }
+    return acc
+}
+```
+
+### 23.4 Audited Verification Boundaries (`@trusted`)
+
+`@trusted` marks a function or lexical block (`@trusted:` / `@trusted { ... }`) as an audited Z3 verification boundary:
+
+- **What `@trusted` skips**: under `--verify-memory=z3`, Z3 VC emission is silenced inside the `@trusted` function or block. Symbolic state is still updated through the block so subsequent verified code retains exact facts.
+- **Audit trail & TCB size guard**: every `@trusted` function and block is counted and listed explicitly in `--emit=mem` (`Trusted: N audited '@trusted' boundary(ies)`). Any `@trusted` function or block exceeding 32 statements emits warning `W6009` to keep the trusted computing base minimal.
+- **What `@trusted` NEVER disables**:
+  1. Full lexical, syntactic, type, borrow-mutability, and move semantic checking remain active.
+  2. Runtime bounds, null, overflow, and division checks remain active (unless `--unchecked` is passed separately).
+  3. The `--unsafe` semantic gate (`E7001`) remains active.
+  4. Caller-side `@requires` verification on calls into a `@trusted` function remains active; a `@trusted` function's `@ensures` contract is exported as an audited assumption to its callers.
+
+```stag
+@trusted
+@requires(n > 0)
+@ensures(result >= 0 && result < n)
+func external_hash_slot(key: i64, n: i64) -> i64 {
+    var r: i64 = key % n
+    if r < 0 {
+        r = r + n
+    }
+    return r
+}
+
+func verified_caller(buf: []i64, key: i64) -> i64 {
+    if buf.len == 0 {
+        return 0
+    }
+    slot := external_hash_slot(key, buf.len)
+    return buf[slot]    // Proved in bounds via audited @ensures(0 <= result < n)
+}
+```
+
+Block form:
+
+```stag
+@trusted {
+    // Audited inner operations excluded from Z3 VCs; logged in --emit=mem
+    x = compute_step(x)
+}
+```
+
+### 23.5 Exact Unoptimized Code Generation (`@critical`)
+
+`@critical` marks a function or lexical block (`@critical:` / `@critical { ... }`) as an exact-execution section where compiler transformations and optimization heuristics must not alter the written instruction sequence:
+
+- **LLVM IR guarantees**:
+  - On a function: emits LLVM `optnone`, `noinline`, and `nomerge` function attributes; omits inferred memory-effect (`memory(...)`) and speculative parameter attributes; disables branch-weight (`MD_prof`) and loop vectorize/unroll metadata.
+  - On a block (`@critical:` / `@critical { ... }`): self-contained blocks (no early `return`, outer `break`/`continue`, `jump`, or outer `Drop`/`zone` capture) are outlined into dedicated `internal noinline optnone nomerge` LLVM helper functions so LLVM skips all optimization passes inside the `@critical:` block while continuing to optimize the enclosing function normally under `-O1`/`-O2`/`-O3`. Blocks whose control flow escapes fall back safely to applying `optnone noinline nomerge` to the enclosing function.
+- **Compiler pipeline guarantees**:
+  - `HintAnalyzer` emits zero automatic hints (`@inline`, `@hot`, `@vectorize`, `@unroll`, `@likely`) inside `@critical` scopes. Combining `@critical` with explicit optimization hints (`@inline`, `@hot`, `@vectorize`, `@unroll`, `@parallel`) produces `W6008`.
+  - `MemoryAnalyzer` forces every loop inside `@critical` scopes to remain `Sequential` (never auto-parallelized even under `--par=force`).
+  - `CodeGen` forces runtime safety checks enabled inside `@critical` scopes regardless of `--unchecked`.
+  - `SemanticAnalyzer` suppresses unused-variable (`W2002`), unused-parameter (`W2003`), and unmutated-`var` (`W2004`) warnings inside `@critical` scopes so intentional padding, dummy reads, or constant-time bookkeeping variables are preserved without spurious diagnostics.
+- **Scope isolation**: code outside `@critical` remains fully controlled by normal CLI optimization flags (`-O2`, `-O3`, `--par`, `--cpu=native`).
+
+```stag
+@critical
+func constant_time_verify(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    var diff: u8 = 0
+    var i: i64 = 0
+    while i < a.len {
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1
+    }
+    return diff == 0
+}
+
+func process_packet(buf: []u8) -> i64 {
+    // Outer code is fully optimized at -O3
+    var acc: i64 = 0
+    @critical {
+        // Outlined into `internal noinline optnone nomerge` helper
+        var guard_step: i64 = buf.len
+        acc = guard_step + 1
+    }
+    return acc * 2
+}
+```
+
+### 23.6 Removed Experimental Feature: Relational Functional Equivalence (`@equiv`)
+
+> [!NOTE]
+> **Feature Removed.** Relational functional equivalence verification (`@equiv(ref_fn)`, `--verify-equiv`, `--z3-equiv-*`, and `@equiv_*` hints) was temporarily implemented as an experimental prototype and subsequently **removed completely** from the Stag compiler and language.
+>
+> **Rationale:** General relational functional equivalence across arbitrary recursive, heap-mutating, and algorithmically distinct programs is undecidable in the general case and could only be verified reliably for restricted subsets or small bounded input lengths. Stag refuses to ship partial or incomplete verification features that cannot deliver complete, predictable behavior across real-world codebases. Focus remains on complete, sound formal memory safety verification (`--verify-memory=z3`) and deterministic native compilation.
+
+---
+
+## 24. Diagnostic Code Reference & Editor Integration
+
+### 24.1 Diagnostic Code Taxonomy
 
 All diagnostics emitted by `stagc` and `stag-lsp` belong to a stable, phase-partitioned code space matching Section 19.4. Pass `--Werror` to treat all warnings as fatal errors.
 
@@ -1751,20 +2250,22 @@ All diagnostics emitted by `stagc` and `stag-lsp` belong to a stable, phase-part
 | :--- | :--- | :--- |
 | `E0000` | C++20 Embedding API | Invalid invocation or buffer error in `StagApi.cpp` |
 | `E0001`–`E0013` | Lexer | Invalid UTF-8, unterminated string/comment, invalid escape sequence, malformed numeric literal |
-| `E1001`–`E1099` | Parser | Indentation mismatch (`E1008`–`E1009`), unexpected token, test declaration (`E1092`), inline `asm` grammar (`E1095`–`E1097`), `dispatch`/`jump` grammar (`E1098`), parser recursion limit (`E1099`) |
+| `E1001`–`E1099` | Parser | Indentation mismatch (`E1008`–`E1009`), unexpected token, rejected non-brace legacy block (`E1090`), test declaration (`E1092`), inline `asm` grammar (`E1095`–`E1097`), `dispatch`/`jump` grammar (`E1098`), parser recursion limit (`E1099`) |
+| `W1001` | Parser Warning | Legacy non-brace block syntax (indentation or `end`-terminated) permitted only with `--allow-legacy-blocks`; new features are brace-only |
 | `E1100`–`E1101` | Legacy Syntax | Removed legacy syntax errors |
 | `E1999` | Formatter | Formatter safety verification failure (original source preserved) |
 | `E2001`–`E2195` | Semantic Analysis, Module Loader & ConstEval | Missing `main` (`E2009`), undefined identifier (`E2015`), unknown module alias (`E2024`), argument mismatch (`E2025`–`E2026`), inline `asm` validation (`E2050`–`E2056`), constant evaluation (`E2076`–`E2079`), missing method (`E2085`), control transfer in `defer` (`E2087`), module not found / import cycle (`E2090`–`E2091`), C ABI / `extern` rules (`E2095`–`E2099`), generic inference (`E2102`), use-after-move (`E2133`), named/default args (`E2151`, `E2170`–`E2173`), duplicate test (`E2165`), semantic recursion limit (`E2195`) |
 | `W2001`–`W2008` | Semantic Warnings | Unused locals/parameters/imports, unreachable statements, unmutated `var` |
 | `E4001`, `E4004`–`E4006` | SZSM Memory & Region Analysis | Pointer escaping lexical `zone` or local stack frame (`E4001`), overlapping mutable borrow (`E4004`), invalid zone parameter/handle usage (`E4005`–`E4006`) |
-| `E5000`–`E5012` | Style Policy (`format.json`) | Invalid `format.json` schema, naming convention, block-style, semicolon, or unchecked policy violations |
-| `E6001`–`E6003` | Optimization Hint Errors | Unknown hint attribute, invalid target construct, invalid `@unroll` argument |
-| `W6001`–`W6008` | Hint Contradictions | Contradictory `@inline`/`@noinline`, `@hot`/`@cold`, `@likely`/`@unlikely`, `@pure`, `@vectorize`, `@unroll`, or `@parallel` annotations |
-| `E7001`–`E7006` | Opt-In Low-Level Extensions | Missing `--allow-unsafe-lowlevel` gate (`E7001`), invalid `@noalias`/`@restrict` target (`E7002`), call-site `@noalias` violation (`E7003`), `@musttail` ABI/stack-frame/cleanup violation (`E7004`), SIMD/bit-intrinsic constant/type error (`E7005`), `dispatch`/`jump`/`dispatch_addr` scope or label error (`E7006`) |
-| `E8001`–`E8007`, `E8010`, `E8012` | Backend, C ABI & Linker | Target lookup/machine creation (`E8001`–`E8002`), object/asm write (`E8003`–`E8005`), missing linker (`E8006`), linker failure (`E8007`), C ABI lowering error (`E8010`), parallel runtime compilation failure (`E8012`) |
+| `E4011`–`E4018` | Z3 Formal Memory Verification | Missing/failed Z3 solver (`E4011`), region escape / expired zone / UAF / double-free (`E4012`), null dereference (`E4013`), index / slice / offset / raw-mem / SIMD bounds or `@requires`/`@ensures`/`@invariant`/`@assert`/`assume`/`unreachable_unchecked` failure (`E4014`), overlapping mutable call args or `@parallel` data race (`E4015`), use-after-move / double-drop (`E4016`), arithmetic / shift overflow or division-by-zero (`E4017`), solver unknown/timeout, unverified Tier 3 construct (`asm`, `jump_addr`, pointer `bit_cast`, `simd_gather`/`simd_scatter`), or unproved termination / `@decreases` (`E4018`) |
+| `E5000`–`E5012` | Style Policy (`format.json`) | Invalid `format.json` schema (including disallowed legacy `block_style` values), naming convention, semicolon, size/nesting limits, or unchecked policy violations |
+| `E6001`–`E6003`, `E6009` | Attribute & Contract Errors | Unknown attribute (`E6001`), invalid target construct (`E6002`), malformed argument (`E6003`), impure or invalid expression in `@requires`/`@ensures`/`@invariant`/`@decreases`/`@assert`/`forall` (`E6009`) |
+| `W6001`–`W6009` | Hint & TCB Warnings | Contradictory `@inline`/`@noinline`, `@hot`/`@cold`, `@likely`/`@unlikely`, `@pure`, `@vectorize`, `@unroll`, `@parallel`, or `@critical` conflicts (`W6008`); oversized `@trusted` boundary exceeding 32 statements (`W6009`) |
+| `E7001`–`E7006` | Opt-In Low-Level Extensions | Missing `--unsafe` gate (`E7001`), invalid `@noalias`/`@restrict` target (`E7002`), call-site `@noalias` violation (`E7003`), `@musttail` ABI/stack-frame/cleanup violation (`E7004`), SIMD/bit-intrinsic constant/type error (`E7005`), `dispatch`/`jump`/`dispatch_addr` scope or label error (`E7006`) |
+| `E8001`–`E8007`, `E8010`, `E8012`, `E8020` | Backend, C ABI, Bitcode Bridge & Linker | Target lookup/machine creation (`E8001`–`E8002`), object/asm write (`E8003`–`E8005`), missing linker (`E8006`), linker failure (`E8007`), C ABI lowering error (`E8010`), parallel runtime compilation failure (`E8012`), `static inline` C bitcode compilation/linking failure (`E8020`) |
 | `E9001`–`E9002` | Internal Verification | Post-codegen (`E9001`) or post-optimization (`E9002`) LLVM IR verification failure |
 
-### 23.2 Visual Studio Code Extension & Project Repositories
+### 24.2 Visual Studio Code Extension & Project Repositories
 
 - **VS Code Marketplace**: [https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang](https://marketplace.visualstudio.com/items?itemName=stag-lang.stag-lang) (`code --install-extension stag-lang.stag-lang`)
 - **VS Code Extension Repository**: [https://github.com/stag-lang/stag-vscode](https://github.com/stag-lang/stag-vscode)

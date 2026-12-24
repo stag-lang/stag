@@ -62,6 +62,8 @@ add_library(stag_lib STATIC
     src/Parser.cpp
     src/Formatter.cpp
     src/FormatConfig.cpp
+    src/CImporter.cpp
+    src/CHeaderGen.cpp
     src/ModuleLoader.cpp
     src/Type.cpp
     src/CAbi.cpp
@@ -69,6 +71,7 @@ add_library(stag_lib STATIC
     src/ConstEval.cpp
     src/Sema.cpp
     src/MemoryAnalysis.cpp
+    src/Z3MemoryVerifier.cpp
     src/HintAnalysis.cpp
     src/ParRuntime.cpp
     src/CodeGen.cpp
@@ -104,11 +107,30 @@ if(LLVM_LINK_LLVM_DYLIB AND NOT STAG_STATIC_LLVM)
     target_link_libraries(stag_lib PUBLIC LLVM)
 else()
     llvm_map_components_to_libnames(STAG_LLVM_LIBS
-        core support irreader bitreader bitwriter transformutils passes target targetparser
+        core support irreader bitreader bitwriter linker transformutils passes target targetparser
         analysis mc asmparser asmprinter
         AllTargetsCodeGens AllTargetsAsmParsers AllTargetsDescs AllTargetsInfos
     )
     target_link_libraries(stag_lib PUBLIC ${STAG_LLVM_LIBS})
+endif()
+
+# Discover libclang C API headers (<clang-c/Index.h>) for native C header/module imports (`use c "..."`).
+# libclang is loaded dynamically at runtime (LoadLibraryA / dlopen) so stagc remains a standalone binary
+# with zero load-time dependency on libclang.dll / libclang.so / libclang.dylib.
+find_path(STAG_LIBCLANG_INCLUDE_DIR
+    NAMES clang-c/Index.h
+    HINTS ${LLVM_INCLUDE_DIRS} "${LLVM_TOOLS_BINARY_DIR}/../include"
+)
+if(STAG_LIBCLANG_INCLUDE_DIR)
+    message(STATUS "Found libclang headers: ${STAG_LIBCLANG_INCLUDE_DIR} (loaded dynamically at runtime)")
+    target_include_directories(stag_lib SYSTEM PUBLIC "${STAG_LIBCLANG_INCLUDE_DIR}")
+    target_compile_definitions(stag_lib PUBLIC STAG_HAS_LIBCLANG=1)
+    if(NOT WIN32)
+        target_link_libraries(stag_lib PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+else()
+    message(WARNING "libclang headers (<clang-c/Index.h>) not found; direct C header import (`use c`) will be unavailable")
+    target_compile_definitions(stag_lib PUBLIC STAG_HAS_LIBCLANG=0)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")

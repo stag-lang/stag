@@ -12,14 +12,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Standard Kit test suite for `kit.time`.
 // Run with: stagc --test kit/tests/time_tests.stag
 use kit.check
 use kit.time
 use kit.time (Duration, Timer)
 
-test "wall-clock unix timestamps scale consistently":
+test "wall-clock unix timestamps scale consistently" {
     sec := time.unix_seconds()
     ms := time.unix_millis()
     us := time.unix_micros()
@@ -35,19 +34,22 @@ test "wall-clock unix timestamps scale consistently":
     check.ge_i64(time.now_us(), us, "now_us matches unix_micros")
     check.ge_i64(time.now_ns(), ns, "now_ns matches unix_nanos")
     check.near_f64(time.diff_seconds(sec + 5, sec), 5.0, 0.001, "diff_seconds")
+}
 
-test "monotonic clock is non-decreasing across tight reads":
+test "monotonic clock is non-decreasing across tight reads" {
     var prev = time.monotonic_ns()
     check.gt_i64(prev, 0, "monotonic_ns positive")
-    for _ in 0..2000:
+    for _ in 0..2000 {
         cur := time.monotonic_ns()
         check.ge_i64(cur, prev, "monotonic_ns non-decreasing")
         prev = cur
+    }
     check.gt_i64(time.monotonic_us(), 0, "monotonic_us positive")
     check.gt_i64(time.monotonic_ms(), 0, "monotonic_ms positive")
     check.assert(time.monotonic_seconds() > 0.0, "monotonic_seconds positive")
+}
 
-test "duration conversions and saturating arithmetic":
+test "duration conversions and saturating arithmetic" {
     z := Duration.zero()
     check.ok(z.is_zero())
     check.eq_i64(z.as_nanos(), 0, "zero nanos")
@@ -57,20 +59,21 @@ test "duration conversions and saturating arithmetic":
     check.eq_i64(d1.as_millis(), 250, "250 ms")
     check.eq_i64(d1.as_micros(), 250000, "250000 us")
     check.eq_i64(d1.as_nanos(), 250000000, "250000000 ns")
-    check.near_f64(d1.as_millis_f64(), 250.0, 0.0001, "250.0 ms")
-    check.near_f64(d1.as_seconds(), 0.25, 0.0001, "0.25 s")
+    check.near_f64(d1.as_millis_f64(), 250.0, 1e-04, "250.0 ms")
+    check.near_f64(d1.as_seconds(), 0.25, 1e-04, "0.25 s")
     d2 := Duration.from_micros(750000)
     sum := d1.add(d2)
     check.eq_i64(sum.as_millis(), 1000, "add durations")
-    check.near_f64(sum.as_seconds(), 1.0, 0.0001, "sum 1.0s")
+    check.near_f64(sum.as_seconds(), 1.0, 1e-04, "sum 1.0s")
     diff := d2.sub(d1)
     check.eq_i64(diff.as_millis(), 500, "sub durations")
     clamped := d1.sub(d2)
     check.ok(clamped.is_zero())
     ds := Duration.from_seconds(3)
     check.eq_i64(ds.as_millis(), 3000, "3 seconds in ms")
+}
 
-test "timer measures millisecond sleep and supports lap and reset":
+test "timer measures millisecond sleep and supports lap and reset" {
     // Non-positive sleeps are safe no-ops.
     time.sleep_ms(0)
     time.sleep_ms(-10)
@@ -89,7 +92,7 @@ test "timer measures millisecond sleep and supports lap and reset":
     check.ge_i64(elapsed_us, 15000, "sleep_ms(25) elapsed_us >= 15000")
     check.ge_i64(elapsed_ns, 15000000, "sleep_ms(25) elapsed_ns >= 15000000")
     check.assert(elapsed_f >= 15.0, "elapsed_ms_f64 >= 15.0")
-    check.assert(elapsed_s >= 0.014999999999999999, "elapsed_seconds >= 0.015")
+    check.assert(elapsed_s >= 0.015, "elapsed_seconds >= 0.015")
     check.ge_i64(dur.as_millis(), 15, "Duration.as_millis >= 15")
     lap1 := sw.lap_ms()
     check.ge_i64(lap1, 15, "lap_ms captured prior interval")
@@ -99,3 +102,4 @@ test "timer measures millisecond sleep and supports lap and reset":
     check.ge_i64(lap_dur.as_millis(), 10, "second lap >= 10 ms")
     sw.reset()
     check.lt_i64(sw.elapsed_ms(), 1000, "timer restarted after reset")
+}

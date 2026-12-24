@@ -39,9 +39,10 @@ bool optimizeModule(llvm::Module &module, OptLevel level, DiagnosticEngine &diag
     case OptLevel::O3: llvmLevel = llvm::OptimizationLevel::O3; break;
     case OptLevel::Os:
         // LLVM 23 removed OptimizationLevel::Os/Oz; size optimization is driven by O2 + optsize/minsize.
+        // Functions marked `@critical` carry `optnone`, which is incompatible with `optsize`/`minsize`.
         llvmLevel = llvm::OptimizationLevel::O2;
         for (llvm::Function &fn : module) {
-            if (!fn.isDeclaration()) {
+            if (!fn.isDeclaration() && !fn.hasFnAttribute(llvm::Attribute::OptimizeNone)) {
                 fn.addFnAttr(llvm::Attribute::OptimizeForSize);
             }
         }
@@ -49,7 +50,7 @@ bool optimizeModule(llvm::Module &module, OptLevel level, DiagnosticEngine &diag
     case OptLevel::Oz:
         llvmLevel = llvm::OptimizationLevel::O2;
         for (llvm::Function &fn : module) {
-            if (!fn.isDeclaration()) {
+            if (!fn.isDeclaration() && !fn.hasFnAttribute(llvm::Attribute::OptimizeNone)) {
                 fn.addFnAttr(llvm::Attribute::OptimizeForSize);
                 fn.addFnAttr(llvm::Attribute::MinSize);
             }

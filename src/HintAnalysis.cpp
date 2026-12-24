@@ -395,6 +395,12 @@ void HintAnalyzer::analyze(hir::Program &program) {
         auto &fn = program.functions[fi];
         if (fn.isExtern || !fn.hasBody || !fn.body) continue;
         auto &h = fn.hints;
+        if (h.criticalHint) {
+            program.hintReport.push_back(
+                {fn.name, "func", "@critical", hir::HintSource::Manual,
+                 "exact unoptimized emission (all auto-hints disabled)"});
+            continue;
+        }
         const bool isMain = (fn.id == program.mainFn);
 
         // Inline hints
@@ -673,6 +679,12 @@ void HintAnalyzer::analyze(hir::Program &program) {
                         if (n.condition) self(*n.condition, self);
                         if (n.body) self(*n.body, self);
                     } else if constexpr (std::is_same_v<T, hir::BlockExpr>) {
+                        if (n.isCritical) {
+                            program.hintReport.push_back(
+                                {fn.name, "block", "@critical", hir::HintSource::Manual,
+                                 "exact unoptimized block (inner auto-hints disabled)"});
+                            return;
+                        }
                         for (auto &st : n.stmts) {
                             if (auto *b = std::get_if<hir::BindingStmt>(&st.node)) {
                                 if (b->init) self(*b->init, self);

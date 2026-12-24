@@ -29,12 +29,13 @@ using namespace stag;
 
 namespace {
 
-hir::Program analyzeString(const std::string &src, DiagnosticEngine &diags) {
+hir::Program analyzeString(const std::string &src, DiagnosticEngine &diags,
+                           bool allowLegacyBlocks = true) {
     SourceManager sm;
     const FileId fid = sm.addBuffer("<test>", src);
     Lexer lexer(fid, sm.getFile(fid)->content, diags);
     auto tokens = lexer.tokenize();
-    Parser parser(tokens, diags);
+    Parser parser(tokens, diags, 0, allowLegacyBlocks);
     auto astProg = parser.parseProgram();
     SemanticAnalyzer sema(diags);
     return sema.analyze(astProg);
@@ -324,7 +325,7 @@ STAG_TEST(sema_typo_suggestions_and_trailing_semicolon_help) {
         const FileId fid = sm.addBuffer("<test>", src);
         Lexer lexer(fid, sm.getFile(fid)->content, diags);
         auto toks = lexer.tokenize();
-        Parser parser(toks, diags);
+        Parser parser(toks, diags, 0, true);
         auto astProg = parser.parseProgram();
         SemanticAnalyzer sema(diags);
         (void)sema.analyze(astProg);
@@ -570,7 +571,7 @@ func f(p: P) -> i64 = p.coumt
 )STAG");
         Lexer lx(fid, sm.getFile(fid)->content, d3);
         auto toks = lx.tokenize();
-        Parser ps(toks, d3);
+        Parser ps(toks, d3, 0, true);
         auto ap = ps.parseProgram();
         SemanticAnalyzer sa(d3);
         (void)sa.analyze(ap);
@@ -733,7 +734,7 @@ func f() -> i64 = MAX_VAl
 )STAG");
         Lexer lx(fid, sm.getFile(fid)->content, diags);
         auto toks = lx.tokenize();
-        Parser ps(toks, diags);
+        Parser ps(toks, diags, 0, true);
         auto ap = ps.parseProgram();
         SemanticAnalyzer sa(diags);
         (void)sa.analyze(ap);
@@ -942,6 +943,7 @@ STAG_TEST(sema_modules_visibility_and_cycles) {
                           DiagnosticEngine &diags) {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hir;
         opts.verifyOnly = true;
         opts.virtualFiles = std::move(vfiles);
@@ -1391,6 +1393,7 @@ func f(p: P) -> i64:
                                    DiagnosticEngine &diags) {
             Driver drv;
             CompileOptions opts;
+            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Hir;
             opts.verifyOnly = true;
             opts.targetTriple = triple;
@@ -1440,6 +1443,7 @@ func main():
                               DiagnosticEngine &diags) {
             Driver drv;
             CompileOptions opts;
+            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Hir;
             opts.verifyOnly = true;
             opts.virtualFiles = std::move(vfiles);
@@ -1714,6 +1718,7 @@ func f() -> i64:
                               DiagnosticEngine &diags) {
             Driver drv;
             CompileOptions opts;
+            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Hir;
             opts.verifyOnly = true;
             opts.virtualFiles = std::move(vfiles);
@@ -1932,6 +1937,7 @@ func main() -> i32:
                               DiagnosticEngine &diags) {
             Driver drv;
             CompileOptions opts;
+            opts.allowLegacyBlocks = true;
             opts.emit = EmitKind::Hir;
             opts.verifyOnly = true;
             opts.virtualFiles = std::move(vfiles);
@@ -2381,7 +2387,7 @@ func bad(p: *i64):
 )STAG");
         Lexer lex(fid, sm.getFile(fid)->content, dBad);
         auto toks = lex.tokenize();
-        Parser parser(toks, dBad);
+        Parser parser(toks, dBad, 0, true);
         auto astProg = parser.parseProgram();
         SemanticAnalyzer sema(dBad);
         (void)sema.analyze(astProg);
@@ -2403,7 +2409,7 @@ func bad(a: P, b: P) -> P = a + b
 )STAG");
         Lexer lex(fid, sm.getFile(fid)->content, dOp);
         auto toks = lex.tokenize();
-        Parser parser(toks, dOp);
+        Parser parser(toks, dOp, 0, true);
         auto astProg = parser.parseProgram();
         SemanticAnalyzer sema(dOp);
         (void)sema.analyze(astProg);
@@ -2450,6 +2456,7 @@ STAG_TEST(sema_phase11_embedded_kit_and_options) {
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2486,6 +2493,7 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -2503,6 +2511,7 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2552,6 +2561,7 @@ STAG_TEST(sema_phase12_fstrings_main_args_and_15_kit_modules) {
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2565,6 +2575,7 @@ STAG_TEST(sema_phase12_fstrings_main_args_and_15_kit_modules) {
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -2583,6 +2594,7 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2604,6 +2616,7 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2625,6 +2638,7 @@ func main() -> i32 = 0
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         llvm::LLVMContext ctx;
         SourceManager sm;
@@ -2667,6 +2681,7 @@ STAG_TEST(sema_phase13_modern_dot_paths_borrowed_match_and_18_kit_modules) {
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.testMode = true;
         llvm::LLVMContext ctx;
@@ -2682,23 +2697,27 @@ use kit.rand (Rng)
 use kit.table (Table)
 use kit.text (Text)
 
-record Holder:
+record Holder {
     map: Table[Text, i64]
     callbacks: [2]func(i64) -> i64
+}
 
-attach Holder:
+attach Holder {
     func convert[T](in self, x: T) -> T = x
+}
 
 func id[T](x: T) -> T = x
 
 func inc(v: i64) -> i64 = v + 1
 
-func peek_text_len(m: *Maybe[Text]) -> i64:
-    match m:
+func peek_text_len(m: *Maybe[Text]) -> i64 {
+    match m {
         case Maybe.Some(t): t.len()
         case Maybe.None: 0
+    }
+}
 
-test "dot paths, zero-turbofish generics, and borrowed match":
+test "dot paths, zero-turbofish generics, and borrowed match" {
     m: Maybe[Text] := Maybe.Some(Text.from_str("hello"))
     check.eq_i64(peek_text_len(&m), 5, "len")
     check.ok(Maybe[Text].None.is_none())
@@ -2718,6 +2737,7 @@ test "dot paths, zero-turbofish generics, and borrowed match":
     var r = Rng.from_seed(1u64)
     _rn := r.next_u64()
     _j := json.parse("null")
+}
 )";
         auto res = drv.compileBuffer("<p13_modern_sema>", src, opts, ctx, sm, diags);
         STAG_CHECK(res.success);
@@ -2771,6 +2791,7 @@ STAG_TEST(sema_phase14_szsm_escape_separation_and_zone_safety) {
     auto compileMem = [&](const std::string &src, DiagnosticEngine &diags,
                           std::string *memOut = nullptr) -> bool {
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -3006,6 +3027,7 @@ func main() -> i32:
     auto emitParReport = [&](hir::ParMode mode) -> std::string {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Par;
         opts.parMode = mode;
         opts.enableEmbeddedKit = false;
@@ -3173,6 +3195,7 @@ func main() -> i32:
 
     Driver drv;
     CompileOptions opts;
+    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.parMode = hir::ParMode::Auto;
     opts.enableEmbeddedKit = false;
@@ -3375,6 +3398,7 @@ func main() -> i32:
 )STAG";
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -3413,10 +3437,20 @@ func main() -> i32:
         STAG_CHECK(hasE2161);
     }
 
-    // 7. `format.json` parser & style policy engine (E5001..E5012)
+    // 7. `format.json` parser & cleanliness policy engine (E5002..E5012)
     {
+        // Legacy block_style values ("indent", "end") are rejected in format.json as of v0.2.0.
+        {
+            FormatConfig badCfg;
+            std::string badErr;
+            STAG_CHECK(!parseFormatConfigJson(R"({"block_style": "indent"})", badCfg, badErr));
+            STAG_CHECK(!badErr.empty());
+            badErr.clear();
+            STAG_CHECK(!parseFormatConfigJson(R"({"block_style": "end"})", badCfg, badErr));
+            STAG_CHECK(!badErr.empty());
+        }
+
         const std::string cfgJson = R"JSON({
-            "block_style": "indent",
             "semicolons": "forbidden",
             "max_line_length": 40,
             "max_fn_statements": 2,
@@ -3455,7 +3489,7 @@ func main() -> i32:
         DiagnosticEngine d;
         Lexer lex(fid, sm.getFile(fid)->content, d);
         auto toks = lex.tokenize();
-        Parser parser(toks, d);
+        Parser parser(toks, d, 0, true);
         auto prog = parser.parseProgram();
         STAG_CHECK(!d.hasErrors());
         validateProgramStyle(prog, sm.getFile(fid)->content, fid, cfg, false, d);
@@ -3465,7 +3499,7 @@ func main() -> i32:
             }
             return false;
         };
-        STAG_CHECK(hasCode("E5001")); // braces when indent required
+        STAG_CHECK(!hasCode("E5001")); // format.json no longer enforces block style
         STAG_CHECK(hasCode("E5002")); // semicolons when forbidden
         STAG_CHECK(hasCode("E5003")); // line length > 40
         STAG_CHECK(hasCode("E5004")); // trailing whitespace
@@ -3670,6 +3704,7 @@ func main() -> i32 = 0i32
 
     Driver drv;
     CompileOptions opts;
+    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.enableEmbeddedKit = false;
     opts.parMode = hir::ParMode::Force;
@@ -3752,65 +3787,80 @@ STAG_TEST(sema_hints_auto_manual_warnings_werror_and_diag_cli) {
     // 1. Auto-hint inference + manual hint validation warnings W6001..W6008
     const std::string src = R"STAG(
 @inline
-func rec_fib(n: i64) -> i64:
-    if n <= 1:
+func rec_fib(n: i64) -> i64 {
+    if n <= 1 {
         return n
+    }
     rec_fib(n - 1) + rec_fib(n - 2)
+}
 
 @cold
 func loop_helper(x: i64) -> i64 = x * 3 + 1
 
 @hot
-func always_abort() -> never:
+func always_abort() -> never {
     trap()
+}
 
 @pure
-func impure_writer(dst: []mut i64):
+func impure_writer(dst: []mut i64) {
     dst[0] = 42
+}
 
 func auto_leaf(x: i64) -> i64 = x + 7
 
-func auto_trap() -> never:
+func auto_trap() -> never {
     trap()
+}
 
 @inline
 @noinline
 func conflict_fn(x: i64) -> i64 = x
 
-func driver(xs: []mut i64, p: *i64) -> i64:
+func driver(xs: []mut i64, p: *i64) -> i64 {
     var total: i64 = 0
     @likely
-    if xs.len < 0:
+    if xs.len < 0 {
         trap()
-    if p == null:
+    }
+    if p == null {
         return 0
+    }
     @vectorize
     @parallel
-    for i in 1..xs.len:
+    for i in 1..xs.len {
         xs[i] = xs[i - 1] + 1
+    }
     @unroll(128)
-    for j in 0..8:
+    for j in 0..8 {
         total += loop_helper(j)
+    }
     @hint(vectorize, unroll(4))
-    for k in 0..16:
+    for k in 0..16 {
         total += auto_leaf(k)
+    }
     total
+}
 
-func main() -> i32:
+func main() -> i32 {
     var arr: [16]i64 = [0; 16]
     impure_writer(arr[..])
     _r := rec_fib(5) + conflict_fn(1) + driver(arr[..], &arr[0])
-    if arr[0] == 999999:
+    if arr[0] == 999999 {
         always_abort()
-    if arr[0] == 888888:
+    }
+    if arr[0] == 888888 {
         auto_trap()
+    }
     0i32
+}
 )STAG";
 
     // Without --Werror: compiles cleanly AND emits W6001..W6008 warnings + auto hints!
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hints;
         opts.enableEmbeddedKit = false;
         opts.parMode = hir::ParMode::Auto;
@@ -3859,6 +3909,7 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Hints;
         opts.enableEmbeddedKit = false;
         opts.warningsAsErrors = true;
@@ -3877,14 +3928,17 @@ func main() -> i32:
     {
         const std::string w6001Src = R"STAG(
 @inline
-func rec_only(n: i64) -> i64:
-    if n <= 0:
+func rec_only(n: i64) -> i64 {
+    if n <= 0 {
         return 0
+    }
     rec_only(n - 1)
+}
 func main() -> i32 = rec_only(3) as i32
 )STAG";
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.verifyOnly = true;
         opts.enableEmbeddedKit = false;
         opts.warningsAsErrors = true;
@@ -3909,6 +3963,7 @@ func main() -> i32 = 0i32
 )STAG";
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.verifyOnly = true;
         opts.enableEmbeddedKit = false;
         llvm::LLVMContext ctx;
@@ -4042,6 +4097,7 @@ func main() -> i32:
 
     Driver drv;
     CompileOptions opts;
+    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.enableEmbeddedKit = true;
     opts.parMode = hir::ParMode::Auto;
@@ -4165,6 +4221,7 @@ func main() -> i32:
 
     Driver drv;
     CompileOptions opts;
+    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.enableEmbeddedKit = false;
     opts.parMode = hir::ParMode::Auto;
@@ -4247,6 +4304,7 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::LlvmIr;
         opts.enableEmbeddedKit = true;
         llvm::LLVMContext ctx;
@@ -4269,6 +4327,7 @@ func main() -> i32:
     {
         Driver drv;
         CompileOptions opts;
+        opts.allowLegacyBlocks = true;
         opts.emit = EmitKind::Mem;
         opts.enableEmbeddedKit = true;
         llvm::LLVMContext ctx;
@@ -4339,6 +4398,7 @@ func main() -> i32 = 0i32
 )STAG";
     Driver drv;
     CompileOptions opts;
+    opts.allowLegacyBlocks = true;
     opts.emit = EmitKind::Par;
     opts.enableEmbeddedKit = false;
     opts.parMode = hir::ParMode::Force;

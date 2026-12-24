@@ -37,15 +37,15 @@ struct Comment {
 struct FormatOptions {
     int indentWidth = 4;
     IndentStylePolicy indentStyle = IndentStylePolicy::Spaces;
-    BlockStylePolicy blockStyle = BlockStylePolicy::Indent;
+    BlockStylePolicy blockStyle = BlockStylePolicy::Braces;
     SemicolonPolicy semicolons = SemicolonPolicy::Optional;
 
     [[nodiscard]] static FormatOptions fromConfig(const FormatConfig &cfg) noexcept {
         FormatOptions opts;
         opts.indentWidth = cfg.indentWidth;
         opts.indentStyle = cfg.indentStyle;
-        opts.blockStyle =
-            (cfg.blockStyle == BlockStylePolicy::Any) ? BlockStylePolicy::Indent : cfg.blockStyle;
+        // Official Stag block syntax is always brace-delimited `{ ... }`.
+        opts.blockStyle = BlockStylePolicy::Braces;
         opts.semicolons = cfg.semicolons;
         return opts;
     }

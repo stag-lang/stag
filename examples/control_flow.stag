@@ -12,19 +12,24 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
-func find_pair(limit: i64, target: i64) -> i64:
+func find_pair(limit: i64, target: i64) -> i64 {
     var i = 1
-    @outer: loop:
-        if i > limit:
+    @outer: loop {
+        if i > limit {
             break @outer -1
+        }
         var j = 1
-        while j <= limit:
-            if i * j == target:
+        while j <= limit {
+            if i * j == target {
                 break @outer i * 100 + j
+            }
             j += 1
+        }
         i += 1
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     packed := find_pair(10, 21)
     (packed % 256) as i32
+}

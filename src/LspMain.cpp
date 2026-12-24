@@ -19,27 +19,33 @@
 #include <iostream>
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.1.2"
+#define STAG_VERSION_STRING "0.2.0"
 #endif
 
 int main(int argc, char **argv) {
     bool allowUnsafeLowLevel = false;
+    bool allowLegacyBlocks = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-v") == 0) {
             std::cout << "stag-lsp " << STAG_VERSION_STRING << "\n";
             return 0;
         }
-        if (std::strcmp(argv[i], "--allow-unsafe-lowlevel") == 0) {
+        if (std::strcmp(argv[i], "--unsafe") == 0) {
             allowUnsafeLowLevel = true;
             continue;
         }
+        if (std::strcmp(argv[i], "--allow-legacy-blocks") == 0) {
+            allowLegacyBlocks = true;
+            continue;
+        }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::cout << "Usage: stag-lsp [--allow-unsafe-lowlevel] [--version | --help]\n"
+            std::cout << "Usage: stag-lsp [--unsafe] [--allow-legacy-blocks] [--version | --help]\n"
                       << "Stag Language Server Protocol (LSP 3.17) server over stdio.\n";
             return 0;
         }
     }
     stag::LspServer server;
     server.setAllowUnsafeLowLevel(allowUnsafeLowLevel);
+    server.setAllowLegacyBlocks(allowLegacyBlocks);
     return server.runStdio();
 }

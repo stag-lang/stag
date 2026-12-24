@@ -29,9 +29,11 @@ namespace fs = std::filesystem;
 ModuleLoader::ModuleLoader(SourceManager &sources, DiagnosticEngine &diags,
                            std::vector<std::string> importPaths,
                            std::unordered_map<std::string, std::string> virtualFiles,
-                           std::string kitPath, bool enableEmbeddedKit)
+                           std::string kitPath, bool enableEmbeddedKit,
+                           CImportOptions cImportOptions, bool allowLegacyBlocks)
     : sources_(sources), diags_(diags), importPaths_(std::move(importPaths)),
-      kitPath_(std::move(kitPath)), enableEmbeddedKit_(enableEmbeddedKit) {
+      kitPath_(std::move(kitPath)), enableEmbeddedKit_(enableEmbeddedKit),
+      cImportOptions_(std::move(cImportOptions)), allowLegacyBlocks_(allowLegacyBlocks) {
     for (auto &[k, v] : virtualFiles) {
         virtualFiles_.emplace(normalizeKey(k), std::move(v));
     }
@@ -225,7 +227,7 @@ ModuleId ModuleLoader::loadModuleRecursive(const ResolvedSource &src,
 
     ast::Program parsedAst;
     if (diags_.errorCount() == lexErrBefore) {
-        Parser parser(tokens, diags_);
+        Parser parser(tokens, diags_, 0, allowLegacyBlocks_);
         parsedAst = parser.parseProgram();
     }
 
@@ -272,6 +274,61 @@ ModuleId ModuleLoader::loadModuleRecursive(const ResolvedSource &src,
     }
 
     for (const auto &imp : importsCopy) {
+        if (imp.isCImport) {
+            const fs::path impDir =
+                (!src.displayPath.empty() && src.displayPath[0] == '<')
+                    ? fs::path{}
+                    : fs::path(src.displayPath).parent_path();
+            const std::string importerDirStr = impDir.empty() ? "" : impDir.generic_string();
+
+            CImportOptions cOpts = cImportOptions_;
+            cOpts.virtualFiles = &virtualFiles_;
+            for (const auto &ip : importPaths_) {
+                cOpts.includeDirs.push_back(ip);
+            }
+
+            std::shared_ptr<CImportedModule> cMod =
+                importCHeader(imp.cHeaderPath, imp.cIsSystemHeader, importerDirStr, cOpts,
+                              imp.span, diags_);
+            if (!cMod) {
+                continue;
+            }
+
+            const std::string cKey = "c:" + cMod->unitHash;
+            ModuleId targetId = kInvalidModuleId;
+            if (auto it = loadedByKey_.find(cKey); it != loadedByKey_.end()) {
+                targetId = it->second;
+            } else {
+                targetId = static_cast<ModuleId>(graph_.modules.size());
+                loadedByKey_.emplace(cKey, targetId);
+
+                LoadedModule cm;
+                cm.id = targetId;
+                cm.name = imp.cIsSystemHeader ? ("c<" + imp.cHeaderPath + ">")
+                                              : ("c\"" + imp.cHeaderPath + "\"");
+                cm.manglePrefix = "c_" + cMod->unitHash.substr(0, 12);
+                cm.filePath = cMod->resolvedDiskPath;
+                cm.fileId = kInvalidFileId;
+                cm.cModule = std::move(cMod);
+                graph_.modules.push_back(std::move(cm));
+            }
+
+            ResolvedImport res;
+            res.targetModule = targetId;
+            res.span = imp.span;
+            if (!imp.items.empty()) {
+                res.selectiveItems = imp.items;
+            } else if (imp.alias.has_value()) {
+                res.alias = *imp.alias;
+                res.aliasSpan = imp.aliasSpan;
+            } else {
+                res.alias = defaultCImportAlias(imp.cHeaderPath);
+                res.aliasSpan = imp.span;
+            }
+            resolvedImports.push_back(std::move(res));
+            continue;
+        }
+
         const std::string targetModName = joinModName(imp.path);
         std::vector<std::string> tried;
         auto found = resolveModuleFile(src.displayPath, imp.path, tried);

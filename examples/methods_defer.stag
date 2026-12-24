@@ -12,49 +12,59 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Methods (`on Type`) on records and choices, plus LIFO `defer` and `defer if` rollback guards.
-record Counter:
+record Counter {
     value: i64
     rollbacks: i64
+}
 
-attach Counter:
+attach Counter {
     pub func zero() -> Counter = Counter { value: 0, rollbacks: 0 }
 
     pub func get(in self) -> i64 = self.value
 
-    pub func add(mut self, delta: i64):
+    pub func add(mut self, delta: i64) {
         self.value += delta
+    }
 
     pub func scaled(self, factor: i64) -> Counter = Counter { value: self.value * factor, rollbacks: self.rollbacks }
+}
 
-choice Op:
+choice Op {
     Add(i64)
     Fail
+}
 
-attach Op:
-    pub func apply(in self, c: *mut Counter) -> bool:
+attach Op {
+    pub func apply(in self, c: *mut Counter) -> bool {
         var committed = false
         defer if !committed then c.rollbacks += 1
-        match *self:
-            case Op.Add(n):
+        match *self {
+            case Op.Add(n) {
                 c.add(n)
                 committed = true
                 true
+            }
             case Op.Fail: false
+        }
+    }
+}
 
-func trace_lifo(out: *mut i64) -> i64:
-    defer:
+func trace_lifo(out: *mut i64) -> i64 {
+    defer {
         *out = *out * 10 + 1
+    }
     // runs 2nd
-    defer:
+    defer {
         *out = *out * 10 + 2
+    }
     // runs 1st
     *out = 3
     return *out
+}
 
 // captures 3 before defers mutate out.^ to 321
-func main() -> i32:
+func main() -> i32 {
     var c = Counter.zero()
     op1 := Op.Add(15)
     op2 := Op.Fail
@@ -71,15 +81,21 @@ func main() -> i32:
     // Loop defer with continue and break
     var loop_cleanups: i64 = 0
     var i: i64 = 0
-    while i < 5:
-        defer:
+    while i < 5 {
+        defer {
             loop_cleanups += 1
+        }
         i += 1
-        if i == 2:
+        if i == 2 {
             continue
-        if i == 4:
+        }
+        if i == 4 {
             break
-    if ok1 && !ok2 && ok3 && c.get() == 20 && c.rollbacks == 1 && doubled == 40 && captured == 3 && trace == 321 && loop_cleanups == 4:
+        }
+    }
+    if ok1 && !ok2 && ok3 && c.get() == 20 && c.rollbacks == 1 && doubled == 40 && captured == 3 && trace == 321 && loop_cleanups == 4 {
         0i32
-    else:
+    } else {
         1i32
+    }
+}

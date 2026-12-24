@@ -12,19 +12,21 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Runtime safety checks (bounds, slice range, division, overflow) and -g debug info demo.
-func safe_sum_slice(xs: []i64) -> i64:
+func safe_sum_slice(xs: []i64) -> i64 {
     var acc: i64 = 0
     var i: i64 = 0
-    while i < xs.len:
+    while i < xs.len {
         acc += xs[i]
         i += 1
+    }
     acc
+}
 
-func main() -> i32:
+func main() -> i32 {
     data: [6]i64 := [5, 8, 12, 7, 10, 99]
     window := data[0..5]
     total := safe_sum_slice(window)
     // 5 + 8 + 12 + 7 + 10 = 42
     total as i32
+}

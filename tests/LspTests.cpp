@@ -106,20 +106,21 @@ STAG_TEST(lsp_live_diagnostics_hover_definition_completion_symbols_and_format) {
         "use kit.json (Json)\n"
         "use kit.text (Text)\n"
         "\n"
-        "record Point:\n"
+        "record Point {\n"
         "    x: i64\n"
         "    y: i64\n"
-        "\n"
-        "attach Point:\n"
+        "}\n"
+        "attach Point {\n"
         "    func sum(in self) -> i64 = self.x + self.y\n"
-        "\n"
+        "}\n"
         "func helper(a: i64, b: i64) -> i64 = a + b\n"
         "\n"
-        "func main() -> i32:\n"
+        "func main() -> i32 {\n"
         "    pt := Point { x: 10, y: 32 }\n"
         "    total := helper(pt.sum(), 0)\n"
         "    _res := json.parse(\"{\\\"ok\\\":true}\")\n"
-        "    total as i32\n";
+        "    total as i32\n"
+        "}\n";
 
     // 2. Open valid document -> 0 diagnostics
     sent.clear();
@@ -257,7 +258,7 @@ STAG_TEST(lsp_live_diagnostics_hover_definition_completion_symbols_and_format) {
     STAG_CHECK(srv.handleMessage(makeReq(11, "textDocument/formatting", std::move(fmtP))));
     STAG_CHECK_EQ(sent.back().get("result")->arrVal.size(), 1U);
     const std::string formatted = sent.back().get("result")->arrVal[0].get("newText")->asString();
-    STAG_CHECK(formatted.find("func main() -> i32:") != std::string::npos);
+    STAG_CHECK(formatted.find("func main() -> i32 {") != std::string::npos);
 
     // 10b. Optimization hint live warning (W6001), `@` completion, and `@inline` hover
     const std::string hintSrc =
@@ -295,14 +296,18 @@ STAG_TEST(lsp_live_diagnostics_hover_definition_completion_symbols_and_format) {
         STAG_CHECK(completionHasLabel(sent.back(), "parallel"));
         STAG_CHECK(completionHasLabel(sent.back(), "inline"));
         STAG_CHECK(completionHasLabel(sent.back(), "vectorize"));
+        STAG_CHECK(completionHasLabel(sent.back(), "trusted"));
+        STAG_CHECK(completionHasLabel(sent.back(), "critical"));
+        STAG_CHECK(completionHasLabel(sent.back(), "assert"));
     }
     // Live W6001 diagnostic when file parses cleanly with suspicious `@inline` on recursive fn
     {
         const std::string validHintSrc =
             "@inline\n"
-            "func rec(n: i64) -> i64:\n"
-            "    if n <= 0: return 0\n"
+            "func rec(n: i64) -> i64 {\n"
+            "    if n <= 0 { return 0 }\n"
             "    rec(n - 1)\n"
+            "}\n"
             "func main() -> i32 = rec(3) as i32\n";
         LspJson hTd = LspJson::makeObject();
         hTd.set("uri", LspJson::makeString(uri));
@@ -377,13 +382,14 @@ STAG_TEST(lsp_lowlevel_mode_diagnostics_hover_and_completion) {
 
     const std::string uri = LspServer::pathToUri("/virtual/ll_lsp.stag");
     const std::string src =
-        "func kernel(@noalias dst: *mut f32, @restrict src: *f32):\n"
+        "func kernel(@noalias dst: *mut f32, @restrict src: *f32) {\n"
         "    v := simd_load[vec[4]f32](src)\n"
         "    simd_store(dst, v)\n"
-        "\n"
-        "func main() -> i32:\n"
+        "}\n"
+        "func main() -> i32 {\n"
         "    a := simd_splat[vec[4]i32](1i32)\n"
-        "    return simd_reduce_add(a)\n";
+        "    return simd_reduce_add(a)\n"
+        "}\n";
 
     LspJson td = LspJson::makeObject();
     td.set("uri", LspJson::makeString(uri));

@@ -150,7 +150,7 @@ int exprPrecedence(const ast::Expr &expr) noexcept {
 }
 
 bool isSimpleSingleExprBlock(const ast::BlockExpr &blk) noexcept {
-    return blk.stmts.empty() && blk.tail != nullptr &&
+    return !blk.isTrusted && !blk.isCritical && blk.stmts.empty() && blk.tail != nullptr &&
            !std::holds_alternative<ast::WhenExpr>(blk.tail->node) &&
            !std::holds_alternative<ast::WhenMatchExpr>(blk.tail->node) &&
            !std::holds_alternative<ast::LoopExpr>(blk.tail->node) &&
@@ -170,7 +170,8 @@ bool exprNeedsMultiLine(const ast::Expr &expr) noexcept {
         return true;
     }
     if (const auto *blkPtr = std::get_if<std::unique_ptr<ast::BlockExpr>>(&expr.node)) {
-        if (*blkPtr && (!(*blkPtr)->stmts.empty() || ((*blkPtr)->tail && exprNeedsMultiLine(*(*blkPtr)->tail)))) {
+        if (*blkPtr && ((*blkPtr)->isTrusted || (*blkPtr)->isCritical || !(*blkPtr)->stmts.empty() ||
+                        ((*blkPtr)->tail && exprNeedsMultiLine(*(*blkPtr)->tail)))) {
             return true;
         }
     }
@@ -323,8 +324,11 @@ public:
 private:
     static constexpr int kMaxFormatDepth = 256;
 
-    bool useBraces() const noexcept { return options_.blockStyle == BlockStylePolicy::Braces; }
-    bool useEnd() const noexcept { return options_.blockStyle == BlockStylePolicy::End; }
+    // Legacy indent/end emission branches are retained intact in PrettyPrinter, but disabled
+    // in Stag 0.2.0+: the formatter always emits official brace-delimited `{ ... }` blocks
+    // (automatically migrating legacy indentation and `end` input to braces).
+    bool useBraces() const noexcept { return true; }
+    bool useEnd() const noexcept { return false; }
     bool requireSemi() const noexcept { return options_.semicolons == SemicolonPolicy::Required; }
     bool forbidSemi() const noexcept { return options_.semicolons == SemicolonPolicy::Forbidden; }
 
@@ -495,9 +499,25 @@ private:
 
     void emitImport(const ast::ImportDecl &imp) {
         out_ += "use ";
-        for (size_t i = 0; i < imp.path.size(); ++i) {
-            if (i > 0) out_.push_back('.');
-            out_ += imp.path[i];
+        if (imp.isCImport) {
+            out_ += "c ";
+            if (imp.cIsSystemHeader) {
+                out_.push_back('<');
+                out_ += imp.cHeaderPath;
+                out_.push_back('>');
+            } else {
+                out_.push_back('"');
+                for (char ch : imp.cHeaderPath) {
+                    if (ch == '"' || ch == '\\') out_.push_back('\\');
+                    out_.push_back(ch);
+                }
+                out_.push_back('"');
+            }
+        } else {
+            for (size_t i = 0; i < imp.path.size(); ++i) {
+                if (i > 0) out_.push_back('.');
+                out_ += imp.path[i];
+            }
         }
         if (!imp.items.empty()) {
             out_ += " (";
@@ -692,11 +712,20 @@ private:
         emitBlockClose(0);
     }
 
+    static std::string blockHeaderPrefix(const ast::BlockExpr &blk) {
+        if (blk.isTrusted && blk.isCritical) return "@trusted @critical";
+        if (blk.isTrusted) return "@trusted";
+        if (blk.isCritical) return "@critical";
+        return "do";
+    }
+
     void emitHintsLines(const std::vector<ast::HintAttr> &hints, int indent) {
         for (const auto &h : hints) {
             emitIndent(indent);
             out_ += "@" + h.name;
-            if (h.intArg.has_value()) {
+            if (h.exprArg) {
+                out_ += "(" + fmtExprInline(*h.exprArg, 0) + ")";
+            } else if (h.intArg.has_value()) {
                 out_ += "(" + std::to_string(*h.intArg) + ")";
             }
             out_ += "\n";
@@ -707,7 +736,9 @@ private:
         std::string s;
         for (const auto &h : hints) {
             s += "@" + h.name;
-            if (h.intArg.has_value()) {
+            if (h.exprArg) {
+                s += "(" + fmtExprInline(*h.exprArg, 0) + ")";
+            } else if (h.intArg.has_value()) {
                 s += "(" + std::to_string(*h.intArg) + ")";
             }
             s += " ";
@@ -956,7 +987,7 @@ private:
         }
         if (const auto *bp = std::get_if<std::unique_ptr<ast::BlockExpr>>(&expr.node)) {
             emitIndent(indent);
-            out_ += "do";
+            out_ += *bp ? blockHeaderPrefix(**bp) : std::string("do");
             emitBlockOpen();
             if (*bp) emitBlockBody(**bp, indent + 1);
             else if (!useBraces()) { emitIndent(indent + 1); out_ += "pass\n"; }
@@ -1052,7 +1083,7 @@ private:
             return;
         } else if (const auto *bp = std::get_if<std::unique_ptr<ast::BlockExpr>>(&expr.node)) {
             if (*bp && !isSimpleSingleExprBlock(**bp)) {
-                out_ += "do";
+                out_ += blockHeaderPrefix(**bp);
                 emitBlockOpen();
                 emitBlockBody(**bp, indent + 1);
                 emitBlockClose(indent);
@@ -1430,7 +1461,7 @@ private:
     }
 
     std::string fmtBlockInline(const ast::BlockExpr &blk, int depth = 0) const {
-        return "do " + fmtBraceBlockInline(blk, depth);
+        return blockHeaderPrefix(blk) + " " + fmtBraceBlockInline(blk, depth);
     }
 
     std::string fmtStmtInline(const ast::Stmt &stmt, int depth = 0) const {
@@ -1719,11 +1750,16 @@ private:
                     out += "] { ";
                     for (size_t i = 0; i < n.arms.size(); ++i) {
                         if (i > 0) out += " ";
-                        out += "@" + n.arms[i].label + " { ";
+                        out += "@" + n.arms[i].label + " ";
                         if (n.arms[i].body) {
-                            out += fmtBlockInline(*n.arms[i].body, depth + 1);
+                            if (n.arms[i].body->isTrusted || n.arms[i].body->isCritical) {
+                                out += "{ " + fmtBlockInline(*n.arms[i].body, depth + 1) + " }";
+                            } else {
+                                out += fmtBraceBlockInline(*n.arms[i].body, depth + 1);
+                            }
+                        } else {
+                            out += "{ }";
                         }
-                        out += " }";
                     }
                     out += " }";
                     return out;
@@ -1788,6 +1824,19 @@ private:
                         }
                         out += ")";
                     }
+                    return out;
+                } else if constexpr (std::is_same_v<T, ast::ProofAssertExpr>) {
+                    return "@assert(" +
+                           (n.condition ? fmtExprInline(*n.condition, 0, depth + 1) : "true") +
+                           ")";
+                } else if constexpr (std::is_same_v<T, ast::ForallExpr>) {
+                    std::string out = "forall(" + n.varName + " in ";
+                    if (n.start) out += fmtExprInline(*n.start, 0, depth + 1);
+                    out += n.inclusive ? "..=" : "..";
+                    if (n.end) out += fmtExprInline(*n.end, 0, depth + 1);
+                    out += ", ";
+                    if (n.body) out += fmtExprInline(*n.body, 0, depth + 1);
+                    out += ")";
                     return out;
                 } else if constexpr (std::is_same_v<T, ast::WhenExpr>) {
                     // Guarded `match` in inline expression position lowers cleanly to `if ... then ... elif ... else ...`
@@ -1911,7 +1960,10 @@ FormatResult formatSource(std::string_view source, const std::string &virtualPat
         return res;
     }
 
-    Parser parser(tokens, diags);
+    // Allow parsing legacy indentation/`end` blocks without error or W1001 so the formatter
+    // can automatically migrate legacy Stag files into official brace-delimited `{ ... }` syntax.
+    Parser parser(tokens, diags, 0, /*allowLegacyBlocks=*/true,
+                  /*suppressLegacyBlockWarning=*/true);
     auto prog = parser.parseProgram();
     if (diags.hasErrors()) {
         return res;
@@ -1919,8 +1971,9 @@ FormatResult formatSource(std::string_view source, const std::string &virtualPat
 
     std::string candidate = formatProgram(prog, comments, source, options);
 
-    // Built-in safety verification: re-lex and re-parse the formatted output before
-    // accepting it so the formatter can never corrupt a parse-clean source file.
+    // Built-in safety verification: re-lex and re-parse the formatted output in strict
+    // brace-only mode before accepting it so the formatter can never corrupt a source file
+    // or emit non-brace legacy syntax.
     {
         SourceManager verifySources;
         DiagnosticEngine verifyDiags;
@@ -1928,7 +1981,7 @@ FormatResult formatSource(std::string_view source, const std::string &virtualPat
         Lexer verifyLexer(vfid, verifySources.getFile(vfid)->content, verifyDiags);
         auto verifyTokens = verifyLexer.tokenize();
         if (!verifyDiags.hasErrors()) {
-            Parser verifyParser(verifyTokens, verifyDiags);
+            Parser verifyParser(verifyTokens, verifyDiags, 0, /*allowLegacyBlocks=*/false);
             (void)verifyParser.parseProgram();
         }
         if (verifyDiags.hasErrors()) {

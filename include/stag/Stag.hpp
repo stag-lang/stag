@@ -170,6 +170,8 @@ struct LexOutput {
 struct ParseOptions {
     /// Capture comments alongside the token stream (useful for formatters and doc tools).
     bool captureComments = true;
+    /// Permit legacy indentation and `end` block syntax (deprecated; emits W1001).
+    bool allowLegacyBlocks = false;
     /// Maximum number of errors recorded before stopping diagnostic accumulation.
     size_t maxErrors = 64;
 };
@@ -274,6 +276,8 @@ struct LoadOptions {
     std::string kitPath;
     /// Enable resolution of embedded `kit.*` Standard Kit modules.
     bool enableEmbeddedKit = true;
+    /// Permit legacy indentation and `end` block syntax across loaded modules.
+    bool allowLegacyBlocks = false;
     /// Maximum number of errors recorded before stopping diagnostic accumulation.
     size_t maxErrors = 64;
 };

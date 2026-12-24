@@ -340,12 +340,16 @@ struct BlockExpr {
     std::vector<StmtPtr> stmts;
     ExprPtr tail;
     BlockStyle blockStyle = BlockStyle::Indent;
+    bool isInlineExpr = false;
+    bool isTrusted = false;
+    bool isCritical = false;
     Span span;
 };
 
 struct HintAttr {
     std::string name;
     std::optional<int64_t> intArg;
+    std::shared_ptr<Expr> exprArg; // For @requires(e), @ensures(e), @invariant(e), @decreases(e)
     Span span;
 };
 
@@ -544,6 +548,21 @@ struct AsmExpr {
     Span attSpan;
 };
 
+// Formal proof checkpoint `@assert(bool_expr)` (zero runtime codegen; proved by Z3).
+struct ProofAssertExpr {
+    ExprPtr condition;
+};
+
+// Bounded universal quantifier `forall(i in lo..hi, pred)` inside formal contracts.
+struct ForallExpr {
+    std::string varName;
+    Span varSpan;
+    ExprPtr start;
+    ExprPtr end;
+    bool inclusive = false;
+    ExprPtr body;
+};
+
 using ExprVariant = std::variant<
     IntLitExpr,
     FloatLitExpr,
@@ -589,7 +608,9 @@ using ExprVariant = std::variant<
     DispatchExpr,
     JumpExpr,
     DispatchAddrExpr,
-    AsmExpr>;
+    AsmExpr,
+    ProofAssertExpr,
+    ForallExpr>;
 
 struct Expr {
     ExprVariant node;
@@ -798,6 +819,9 @@ struct ImportItem {
 
 struct ImportDecl {
     std::vector<std::string> path;
+    bool isCImport = false;
+    bool cIsSystemHeader = false;
+    std::string cHeaderPath;
     std::optional<std::string> alias;
     Span aliasSpan;
     std::vector<ImportItem> items;

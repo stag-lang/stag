@@ -12,45 +12,54 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Tagged unions (`choice`), recursive expression trees, and exhaustive `when` matching.
 const OP_BONUS: i64 = 100
 
-choice Color:
+choice Color {
     Red
     Green
     Blue
+}
 
-choice Expr:
+choice Expr {
     Lit(i64)
     Neg(*Expr)
     Bin { op: str, lhs: *Expr, rhs: *Expr }
+}
 
-func color_weight(c: Color) -> i64:
-    match c:
+func color_weight(c: Color) -> i64 {
+    match c {
         case Color.Red: 10
         case Color.Green: 20
         case Color.Blue: 30
+    }
+}
 
-func eval(e: *Expr) -> i64:
-    match *e:
+func eval(e: *Expr) -> i64 {
+    match *e {
         case Expr.Lit(v): v
         case Expr.Neg(inner): -eval(inner)
-        case Expr.Bin { op, lhs, rhs }:
+        case Expr.Bin { op, lhs, rhs } {
             a := eval(lhs)
             b := eval(rhs)
-            match op:
+            match op {
                 case "add": a + b
                 case "mul": a * b
                 else: 0
+            }
+        }
+    }
+}
 
-func classify(n: i64) -> i64:
-    match n:
+func classify(n: i64) -> i64 {
+    match n {
         case 0: 0
         case OP_BONUS: 1
         else: 2
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     n1 := Expr.Lit(6)
     n2 := Expr.Lit(7)
     mul := Expr.Bin { op: "mul", lhs: &n1, rhs: &n2 }
@@ -61,7 +70,9 @@ func main() -> i32:
     val := eval(&root)
     c := Color.Green
     total := val + color_weight(c) + classify(val)
-    if c == Color.Green && c != Color.Red && total == 121:
+    if c == Color.Green && c != Color.Red && total == 121 {
         0i32
-    else:
+    } else {
         1i32
+    }
+}

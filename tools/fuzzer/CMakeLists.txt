@@ -41,7 +41,7 @@ add_custom_command(
         -DOUT_FILE=${STAG_EMBEDDED_KIT_CPP}
         -P ${STAG_ROOT}/cmake/EmbedKit.cmake
     DEPENDS ${STAG_KIT_SOURCES} "${STAG_ROOT}/cmake/EmbedKit.cmake"
-    COMMENT "Embedding Stag Standard Kit sources for 6-engine fuzzer ensemble"
+    COMMENT "Embedding Stag Standard Kit sources for 8-engine fuzzer ensemble"
     VERBATIM
 )
 
@@ -54,6 +54,8 @@ set(STAG_COMPILER_SOURCES
     "${STAG_ROOT}/src/Parser.cpp"
     "${STAG_ROOT}/src/Formatter.cpp"
     "${STAG_ROOT}/src/FormatConfig.cpp"
+    "${STAG_ROOT}/src/CImporter.cpp"
+    "${STAG_ROOT}/src/CHeaderGen.cpp"
     "${STAG_ROOT}/src/ModuleLoader.cpp"
     "${STAG_ROOT}/src/Type.cpp"
     "${STAG_ROOT}/src/CAbi.cpp"
@@ -61,7 +63,9 @@ set(STAG_COMPILER_SOURCES
     "${STAG_ROOT}/src/ConstEval.cpp"
     "${STAG_ROOT}/src/Sema.cpp"
     "${STAG_ROOT}/src/MemoryAnalysis.cpp"
+    "${STAG_ROOT}/src/Z3MemoryVerifier.cpp"
     "${STAG_ROOT}/src/HintAnalysis.cpp"
+    "${STAG_ROOT}/src/BuildCache.cpp"
     "${STAG_ROOT}/src/ParRuntime.cpp"
     "${STAG_ROOT}/src/CodeGen.cpp"
     "${STAG_ROOT}/src/Optimizer.cpp"
@@ -87,10 +91,24 @@ if(LLVM_LINK_LLVM_DYLIB)
     target_link_libraries(stag_lib_fuzz PUBLIC LLVM)
 else()
     llvm_map_components_to_libnames(STAG_LLVM_LIBS
-        core support irreader passes target targetparser analysis mc asmparser asmprinter
+        core support irreader bitreader bitwriter linker passes target targetparser analysis mc asmparser asmprinter
         AllTargetsCodeGens AllTargetsAsmParsers AllTargetsDescs AllTargetsInfos
     )
     target_link_libraries(stag_lib_fuzz PUBLIC ${STAG_LLVM_LIBS})
+endif()
+
+find_path(STAG_LIBCLANG_INCLUDE_DIR
+    NAMES clang-c/Index.h
+    HINTS ${LLVM_INCLUDE_DIRS} "${LLVM_TOOLS_BINARY_DIR}/../include"
+)
+if(STAG_LIBCLANG_INCLUDE_DIR)
+    target_include_directories(stag_lib_fuzz SYSTEM PUBLIC "${STAG_LIBCLANG_INCLUDE_DIR}")
+    target_compile_definitions(stag_lib_fuzz PUBLIC STAG_HAS_LIBCLANG=1)
+    if(NOT WIN32)
+        target_link_libraries(stag_lib_fuzz PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+else()
+    target_compile_definitions(stag_lib_fuzz PUBLIC STAG_HAS_LIBCLANG=0)
 endif()
 
 # Instrument stag_lib_fuzz at -O2 with:
@@ -169,6 +187,8 @@ if(WIN32)
     message(STATUS "[stag-fuzzer] Engine 4 (MOpt + RedQueen):  third_party/mopt/afl-fuzz-mopt-adaptive.c")
     message(STATUS "[stag-fuzzer] Engine 5 (AutoTokens):       stag_fuzzer_autotokens.cpp")
     message(STATUS "[stag-fuzzer] Engine 6 (Gramatron + AST):  third_party/gramatron/gramfuzz-mutators.c")
+    message(STATUS "[stag-fuzzer] Engine 7 (DiagSoundness):    stag_fuzzer_diag_soundness.cpp")
+    message(STATUS "[stag-fuzzer] Engine 8 (CImport):          stag_fuzzer_cimport.cpp")
     message(STATUS "[stag-fuzzer] Profile RT (llvm-cov):       ${LLVM_PROFILE_RT}")
 
     add_library(fuzzer_mingw_shims OBJECT fuzzer_mingw_shims.cpp)
@@ -263,6 +283,30 @@ if(WIN32)
     target_compile_options(stag_fuzzer_gramatron PRIVATE -O2 -g -fno-omit-frame-pointer -fno-exceptions -fno-rtti)
     target_link_libraries(stag_fuzzer_gramatron PRIVATE stag_lib_fuzz "${LLVM_PROFILE_RT}" psapi ws2_32 dbghelp)
     target_link_options(stag_fuzzer_gramatron PRIVATE ${WIN_FUZZ_LINK_OPTS})
+
+    # Engine #7: Diagnostic & Error-Path Soundness Fuzzer Worker
+    add_executable(stag_fuzzer_diag_soundness
+        stag_fuzzer_diag_soundness.cpp
+        $<TARGET_OBJECTS:fuzzer_mingw_shims>
+    )
+    target_include_directories(stag_fuzzer_diag_soundness PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/compat"
+    )
+    target_compile_options(stag_fuzzer_diag_soundness PRIVATE -O2 -g -fno-omit-frame-pointer -fno-exceptions -fno-rtti)
+    target_link_libraries(stag_fuzzer_diag_soundness PRIVATE stag_lib_fuzz "${LLVM_PROFILE_RT}" psapi ws2_32 dbghelp)
+    target_link_options(stag_fuzzer_diag_soundness PRIVATE ${WIN_FUZZ_LINK_OPTS})
+
+    # Engine #8: Brutal CImport (`use c` + libclang + C ABI + Z3 Boundary) Fuzzer Worker
+    add_executable(stag_fuzzer_cimport
+        stag_fuzzer_cimport.cpp
+        $<TARGET_OBJECTS:fuzzer_mingw_shims>
+    )
+    target_include_directories(stag_fuzzer_cimport PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/compat"
+    )
+    target_compile_options(stag_fuzzer_cimport PRIVATE -O2 -g -fno-omit-frame-pointer -fno-exceptions -fno-rtti)
+    target_link_libraries(stag_fuzzer_cimport PRIVATE stag_lib_fuzz "${LLVM_PROFILE_RT}" psapi ws2_32 dbghelp)
+    target_link_options(stag_fuzzer_cimport PRIVATE ${WIN_FUZZ_LINK_OPTS})
 else()
     add_executable(stag_fuzzer_libfuzzer stag_fuzzer_target.cpp)
     target_compile_options(stag_fuzzer_libfuzzer PRIVATE -O2 -g -fno-exceptions -fno-rtti -fsanitize=fuzzer-no-link)
@@ -298,9 +342,21 @@ else()
     target_compile_options(stag_fuzzer_gramatron PRIVATE -O2 -g -fno-exceptions -fno-rtti)
     target_link_libraries(stag_fuzzer_gramatron PRIVATE stag_lib_fuzz)
     target_link_options(stag_fuzzer_gramatron PRIVATE -fprofile-instr-generate)
+
+    add_executable(stag_fuzzer_diag_soundness stag_fuzzer_diag_soundness.cpp)
+    target_include_directories(stag_fuzzer_diag_soundness PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/compat")
+    target_compile_options(stag_fuzzer_diag_soundness PRIVATE -O2 -g -fno-exceptions -fno-rtti)
+    target_link_libraries(stag_fuzzer_diag_soundness PRIVATE stag_lib_fuzz)
+    target_link_options(stag_fuzzer_diag_soundness PRIVATE -fprofile-instr-generate)
+
+    add_executable(stag_fuzzer_cimport stag_fuzzer_cimport.cpp)
+    target_include_directories(stag_fuzzer_cimport PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/compat")
+    target_compile_options(stag_fuzzer_cimport PRIVATE -O2 -g -fno-exceptions -fno-rtti)
+    target_link_libraries(stag_fuzzer_cimport PRIVATE stag_lib_fuzz)
+    target_link_options(stag_fuzzer_cimport PRIVATE -fprofile-instr-generate)
 endif()
 
-# Native C++20 6-Engine Multi-Core Cooperative Orchestrator
+# Native C++20 8-Engine Multi-Core Cooperative Orchestrator
 add_executable(stag-fuzz-hunter stag_fuzz_hunter.cpp)
 target_compile_options(stag-fuzz-hunter PRIVATE -O2 -Wall -Wextra)
 if(WIN32)

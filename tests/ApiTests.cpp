@@ -52,14 +52,16 @@ STAG_TEST(api_lex_parse_symbols_and_span_resolution) {
     const std::string src = R"(// Sample module
 const LIMIT: i64 = 10
 
-pub record Vec2:
+pub record Vec2 {
     x: i64
     y: i64
+}
 
 pub func add(a: i64, b: i64) -> i64 = a + b
 
-test "basic":
+test "basic" {
     _ := add(1, 2)
+}
 )";
 
     const auto lexOut = lex(src, "sample.stag");
@@ -70,6 +72,17 @@ test "basic":
     const auto parseOut = parse(src, "sample.stag");
     STAG_REQUIRE(parseOut.ok());
     STAG_CHECK(!parseOut.dumpAst().empty());
+
+    // Default parse rejects legacy indentation blocks with E1090; allowLegacyBlocks permits with W1001.
+    const std::string legacySrc = "func f() -> i64:\n    return 1\n";
+    const auto rejectedLegacy = parse(legacySrc, "legacy.stag");
+    STAG_CHECK(!rejectedLegacy.ok());
+    STAG_CHECK(rejectedLegacy.renderDiagnostics(false).find("E1090") != std::string::npos);
+    ParseOptions legacyOpts;
+    legacyOpts.allowLegacyBlocks = true;
+    const auto allowedLegacy = parse(legacySrc, "legacy.stag", legacyOpts);
+    STAG_CHECK(allowedLegacy.ok());
+    STAG_CHECK(allowedLegacy.renderDiagnostics(false).find("W1001") != std::string::npos);
 
     const auto symbols = collectTopLevelSymbols(parseOut.program, parseOut.sources);
     STAG_REQUIRE(symbols.size() == 4u);
@@ -117,14 +130,17 @@ STAG_TEST(api_load_modules_analyze_and_compile_llvm_ir) {
 )";
     const std::string mainSrc = R"(use helper (scale)
 
-func sum_scaled(xs: []mut i64):
-    for i in 0..xs.len:
+func sum_scaled(xs: []mut i64) {
+    for i in 0..xs.len {
         xs[i] = scale(xs[i])
+    }
+}
 
-func main() -> i32:
+func main() -> i32 {
     var a: [4]i64 = [1, 2, 3, 4]
     sum_scaled(a[..])
     return a[3] as i32
+}
 )";
 
     LoadOptions loadOpts;

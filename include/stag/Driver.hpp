@@ -44,9 +44,11 @@ enum class EmitKind : uint8_t {
     Ast,
     Hir,
     Mem,
+    Smt,
     Par,
     Hints,
     Tokens,
+    CHeader,
 };
 
 struct CompileOptions {
@@ -59,6 +61,12 @@ struct CompileOptions {
     std::string formatConfigPath;
     std::optional<FormatConfig> inlineFormatConfig;
     std::vector<std::string> importPaths;
+    std::vector<std::string> cIncludeDirs; // --c-include <dir>: C header search paths for `use c`
+    std::vector<std::string> cDefines;     // -D <NAME[=VAL]>: C preprocessor macros for `use c`
+    std::vector<std::string> extraCFlags;  // --c-flag <flag>: extra Clang flags for `use c`
+    std::string emitCHeaderPath;           // --emit-c-header=<path>: emit C/C++ header alongside build
+    std::string cHeaderPrefix;             // --c-header-prefix=<PREFIX>: custom include guard prefix
+    std::string cHeaderNamespace;          // --c-header-namespace=<ns>: optional C++ namespace wrapper
     std::vector<std::string> linkLibraryDirs;
     std::vector<std::string> linkLibraries;
     std::vector<std::string> extraLinkInputs;
@@ -77,7 +85,16 @@ struct CompileOptions {
     bool noCache = false;     // --no-cache: bypass incremental object cache
     std::string cacheDir;     // --cache-dir=<dir>: override cache directory
     bool timePasses = false;          // --time-passes: print per-phase compilation timings
-    bool allowUnsafeLowLevel = false; // --allow-unsafe-lowlevel: enable opt-in low-level extensions
+    bool allowUnsafeLowLevel = false; // --unsafe: enable opt-in low-level extensions
+    bool allowLegacyBlocks = false;   // --allow-legacy-blocks: permit legacy indent/'end' blocks (deprecated)
+    bool verifyMemoryZ3 = false;      // --verify-memory=z3: formal Z3 SMT memory verifier
+    std::string z3Path;               // --z3-path=<path>: optional explicit Z3 solver binary path
+    uint32_t z3TimeoutMs = 2000U;     // --z3-timeout=<ms>: per-VC soft Z3 timeout in ms
+    bool z3StrictOverflow = false;    // --z3-strict-overflow: check overflow on all signed arithmetic
+    bool z3ProveTermination = false;  // --z3-prove-termination: require loop termination proofs
+    bool z3Deep = false;              // --z3-deep: deep invariant/termination/splitting solver mode
+    bool z3FallbackSzsm = false;      // --z3-fallback-szsm: per-function SZSM fallback for unverifiable low-level ops
+    bool z3TimeoutExplicit = false;   // true when --z3-timeout was explicitly passed on CLI
     bool runtimeChecks = true;
     bool warningsAsErrors = false;
     bool verifyOnly = false;
@@ -100,7 +117,8 @@ struct CompileResult {
     bool success = false;
     std::unique_ptr<llvm::Module> module;              // Populated when compiling to IR in-memory
     std::unique_ptr<llvm::TargetMachine> targetMachine; // Reused by Backend when already constructed
-    std::string textOutput;                            // Populated for tokens/ast/hir/ir dumps
+    std::string textOutput;                            // Populated for tokens/ast/hir/ir/c-header dumps
+    std::string cHeaderOutput;                         // Populated when --emit-c-header is set alongside another emit kind
     std::vector<std::string> testNames;                // Populated from root-module `test "..."` declarations
     std::vector<CachedSourceFileEntry> loadedFiles;    // On-disk source & config files loaded
     CompileTimings timings;

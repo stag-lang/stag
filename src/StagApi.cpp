@@ -21,16 +21,16 @@
 #include <utility>
 
 #ifndef STAG_VERSION_STRING
-#define STAG_VERSION_STRING "0.1.2"
+#define STAG_VERSION_STRING "0.2.0"
 #endif
 #ifndef STAG_VERSION_MAJOR
 #define STAG_VERSION_MAJOR 0
 #endif
 #ifndef STAG_VERSION_MINOR
-#define STAG_VERSION_MINOR 0
+#define STAG_VERSION_MINOR 2
 #endif
 #ifndef STAG_VERSION_PATCH
-#define STAG_VERSION_PATCH 2
+#define STAG_VERSION_PATCH 0
 #endif
 
 namespace stag::api {
@@ -204,7 +204,7 @@ ParseOutput parse(std::string_view source, std::string virtualPath, const ParseO
                 options.captureComments ? &out.comments : nullptr);
     out.tokens = lexer.tokenize();
     if (!out.diagnostics.hasErrors()) {
-        Parser parser(out.tokens, out.diagnostics);
+        Parser parser(out.tokens, out.diagnostics, 0, options.allowLegacyBlocks);
         out.program = parser.parseProgram();
     }
     return out;
@@ -293,7 +293,8 @@ ModuleLoadOutput loadModules(std::string_view rootSource, std::string rootPath,
     ModuleLoadOutput out;
     out.diagnostics = DiagnosticEngine(options.maxErrors);
     ModuleLoader loader(out.sources, out.diagnostics, options.importPaths, options.virtualFiles,
-                        options.kitPath, options.enableEmbeddedKit);
+                        options.kitPath, options.enableEmbeddedKit, CImportOptions{},
+                        options.allowLegacyBlocks);
     out.graph = loader.loadFromRootBuffer(rootPath, std::string(rootSource));
     return out;
 }
@@ -349,7 +350,8 @@ AnalysisOutput analyze(std::string_view rootSource, std::string rootPath,
 
     ModuleLoader loader(out.sources, out.diagnostics, options.load.importPaths,
                         options.load.virtualFiles, options.load.kitPath,
-                        options.load.enableEmbeddedKit);
+                        options.load.enableEmbeddedKit, CImportOptions{},
+                        options.load.allowLegacyBlocks);
     out.graph = loader.loadFromRootBuffer(rootPath, std::string(rootSource));
     if (out.diagnostics.hasErrors()) {
         return out;

@@ -176,12 +176,16 @@ void DiagnosticEngine::render(std::ostream &os, const SourceManager &sources, bo
         }
         for (const DiagnosticNote &note : diag.notes) {
             const char *noteCol = useColor ? severityColor(Severity::Note) : "";
+            const bool sameSpanAsParent =
+                note.span.isValid() && diag.span.isValid() &&
+                note.span.fileId == diag.span.fileId && note.span.begin == diag.span.begin &&
+                note.span.end == diag.span.end;
             os << "  " << noteCol << "note" << reset;
-            if (note.span.isValid()) {
+            if (note.span.isValid() && !sameSpanAsParent) {
                 renderLocation(os, sources, note.span, useColor);
             }
             os << ": " << note.message << "\n";
-            if (note.span.isValid()) {
+            if (note.span.isValid() && !sameSpanAsParent) {
                 renderSnippet(os, sources, note.span, Severity::Note, useColor, "    ");
             }
         }

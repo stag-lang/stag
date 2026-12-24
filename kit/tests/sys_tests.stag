@@ -12,29 +12,32 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Native Stag test suite for Standard Kit module `kit.sys`.
 use kit.check
 use kit.sys
 
-test "sys env_has and env_get for missing environment variable":
+test "sys env_has and env_get for missing environment variable" {
     missing := "STAG_KIT_SYS_NONEXISTENT_VAR_9F42A1B7"
     check.eq_bool(sys.env_has(missing), false, "missing env var is absent")
     got := sys.env_get(missing)
     check.is_none(&got, "env_get returns None for missing var")
+}
 
-test "sys env_has and env_get for standard PATH variable":
+test "sys env_has and env_get for standard PATH variable" {
     // PATH exists on both POSIX and Windows (case-insensitive on Windows).
     check.eq_bool(sys.env_has("PATH"), true, "PATH exists")
     val := sys.env_get("PATH")
     check.is_some(&val, "env_get(PATH) is Some")
     path_txt := val.unwrap()
     check.gt_i64(path_txt.len(), 0, "PATH value is non-empty")
+}
 
-test "sys env_get consistency with env_has":
+test "sys env_get consistency with env_has" {
     k := "HOME"
     got := sys.env_get(k)
-    if sys.env_has(k):
+    if sys.env_has(k) {
         check.is_some(&got, "env_get is Some when env_has is true")
-    else:
+    } else {
         check.is_none(&got, "env_get is None when env_has is false")
+    }
+}

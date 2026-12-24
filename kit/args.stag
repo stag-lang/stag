@@ -12,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Stag Standard Kit: command-line argument inspection (`kit::args`).
 // Populated automatically by the Stag startup entry point from C `(argc, argv)`.
 use kit.list (List)
@@ -24,58 +23,77 @@ extern const __stag_rt_argv: **u8
 
 extern func strlen(s: *u8) -> u64
 
-pub func count() -> i64:
+pub func count() -> i64 {
     n := __stag_rt_argc as i64
-    if n < 0:
+    if n < 0 {
         0
-    else:
+    } else {
         n
+    }
+}
 
-pub func get(idx: i64) -> Maybe[str]:
+pub func get(idx: i64) -> Maybe[str] {
     n := count()
-    if idx < 0 || idx >= n || __stag_rt_argv == null:
+    if idx < 0 || idx >= n || __stag_rt_argv == null {
         return Maybe.None
+    }
     cstr := *ptr_offset(__stag_rt_argv, idx)
-    if cstr == null:
+    if cstr == null {
         return Maybe.None
+    }
     len := strlen(cstr) as i64
     Maybe.Some(str_from_raw(cstr, len))
+}
 
-pub func program_name() -> str:
+pub func program_name() -> str {
     get(0).unwrap_or("")
+}
 
-pub func all() -> List[str]:
+pub func all() -> List[str] {
     n := count()
     var out = List[str].with_cap(n)
-    for i in 0..n:
-        match get(i):
+    for i in 0..n {
+        match get(i) {
             case Maybe.Some(s): out.push(s)
-            case Maybe.None: pass
+            case Maybe.None {}
+        }
+    }
     out
+}
 
-pub func has_flag(flag: str) -> bool:
+pub func has_flag(flag: str) -> bool {
     n := count()
-    for i in 1..n:
-        match get(i):
+    for i in 1..n {
+        match get(i) {
             case Maybe.Some(s): if s == flag then return true
-            case Maybe.None: pass
+            case Maybe.None {}
+        }
+    }
     false
+}
 
 // Supports both `--key value` and `--key=value` CLI conventions.
-pub func flag_value(flag: str) -> Maybe[Text]:
+pub func flag_value(flag: str) -> Maybe[Text] {
     n := count()
     var eq_prefix = Text.from_str(flag)
     eq_prefix.push_byte(61u8)
     // '='
-    for i in 1..n:
-        match get(i):
-            case Maybe.Some(s):
-                if s == flag:
-                    match get(i + 1):
+    for i in 1..n {
+        match get(i) {
+            case Maybe.Some(s) {
+                if s == flag {
+                    match get(i + 1) {
                         case Maybe.Some(next_s): return Maybe.Some(Text.from_str(next_s))
                         case Maybe.None: return Maybe.None
+                    }
+                }
                 t := Text.from_str(s)
-                if t.starts_with(eq_prefix.as_str()):
+                if t.starts_with(eq_prefix.as_str()) {
                     return Maybe.Some(t.substr(eq_prefix.len(), t.len()))
-            case Maybe.None: pass
+                }
+            }
+            case Maybe.None {}
+        }
+    }
     Maybe.None
+}

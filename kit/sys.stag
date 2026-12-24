@@ -12,7 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 // Stag Standard Kit: portable process and environment utilities backed by ISO C stdlib.
 use kit.maybe (Maybe)
 use kit.text (Text)
@@ -25,13 +24,16 @@ pub func exit_process(code: i32) -> never = exit(code)
 
 pub func abort_process() -> never = abort()
 
-pub func env_get(name: str) -> Maybe[Text]:
+pub func env_get(name: str) -> Maybe[Text] {
     cname := Text.from_str(name)
     val := getenv(cname.as_cstr())
-    if val == null:
+    if val == null {
         return Maybe.None
+    }
     Maybe.Some(Text.from_cstr(val))
+}
 
-pub func env_has(name: str) -> bool:
+pub func env_has(name: str) -> bool {
     cname := Text.from_str(name)
     getenv(cname.as_cstr()) != null
+}

@@ -27,7 +27,7 @@ Thank you for your interest in contributing to the Stag compiler, Standard Kit, 
 | `include/stag/` | Internal and public C++20 headers. `Stag.hpp` is the public embedding interface. |
 | `src/` | Compiler pipeline (`Lexer`, `Parser`, `ModuleLoader`, `Sema`, `ConstEval`, `Hir`, `MemoryAnalysis`, `HintAnalysis`, `CodeGen`, `Optimizer`, `Backend`, `Driver`, `Formatter`, `LspServer`, `StagApi`). |
 | `kit/` | The 18 embedded Standard Kit modules compiled into `stagc` at build time. |
-| `kit/tests/` | Native Stag (`test "...":`) test suites — one `*_tests.stag` suite per Standard Kit module. |
+| `kit/tests/` | Native Stag (`test "..." { ... }`) test suites — one `*_tests.stag` suite per Standard Kit module. |
 | `tests/` | C++ unit tests (`stag_unit_tests`), end-to-end compiler/runtime tests (`stag_e2e_tests`), and hunted fuzzer regression tests (`stag_fuzz_tests`). |
 | `tools/fuzzer/` | Standalone 6-engine coverage-guided fuzzer targeting lexer, parser, sema, HIR, codegen, optimizer, and formatter. |
 | `examples/` | End-to-end runnable language examples, including multi-module and C FFI demonstrations. |
@@ -93,8 +93,9 @@ This executes:
 - Keep public headers in `include/stag/Stag.hpp` free of LLVM headers so downstream embedders do not transitively require LLVM include paths.
 - Keep diagnostics, CLI output, and documentation factual, precise, and free of marketing language.
 
-### Stag Standard Kit and Examples
+### Stag Standard Kit, Examples, Pull Requests, and Issues
 
+- **Official block syntax (`{ ... }`) is mandatory**: Brace-delimited blocks (`{ ... }`) are the official, canonical syntax of Stag. All pull requests, issue reproducers, Standard Kit modules (`kit/`), test suites (`kit/tests/`), and examples (`examples/`) **must** use brace-delimited blocks as enforced by `format.json` (`"block_style": "braces"`). Indentation-based (`:`) and `end`-terminated block styles emit deprecation warning `W1001`, carry no stability guarantee, and may be removed in any future release.
 - Every new or modified Standard Kit module in `kit/` must maintain a matching native test suite in `kit/tests/<module>_tests.stag`.
 - Prefer safe, overflow-free arithmetic and explicit error propagation via `Maybe[T]` or `Outcome[T, E]`.
 - Ensure all `Drop` implementations are idempotent (reset pointers to `null` and lengths/capacities to `0`).

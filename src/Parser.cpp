@@ -122,6 +122,7 @@ ast::ExprPtr makeUnitExpr(Span span) {
 std::unique_ptr<ast::BlockExpr> wrapExprInBlock(ast::ExprPtr expr, Span span) {
     auto block = std::make_unique<ast::BlockExpr>();
     block->span = expr ? expr->span : span;
+    block->isInlineExpr = true;
     block->tail = std::move(expr);
     return block;
 }
@@ -147,8 +148,11 @@ Parser::DepthGuard::~DepthGuard() {
 }
 
 Parser::Parser(const std::vector<Token> &tokens, DiagnosticEngine &diags,
-               uint32_t initialDepth) noexcept
-    : tokens_(tokens), diags_(diags), depth_(initialDepth) {}
+               uint32_t initialDepth, bool allowLegacyBlocks,
+               bool suppressLegacyBlockWarning) noexcept
+    : tokens_(tokens), diags_(diags), depth_(initialDepth),
+      allowLegacyBlocks_(allowLegacyBlocks),
+      suppressLegacyBlockWarning_(suppressLegacyBlockWarning) {}
 
 const Token &Parser::peek(size_t offset) const noexcept {
     const size_t idx = pos_ + offset;
@@ -416,9 +420,11 @@ bool Parser::looksLikeRecordLitAfter(size_t lbraceOffset, bool allowRecordLit) c
     // distinguish record literals (`Counter { cur: 0 }:`, `Vec2 { x: 1 } { body }`,
     // `Pair { a: 1 }.sum() < 10:`) from brace-style control-flow bodies
     // (`if cond { x: i64 := 1 }` or `if cond {}`). Scan to the matching `}` and check
-    // whether the header expression or block opener continues immediately afterward.
+    // whether the body contains statement-only tokens or whether the header continues.
     size_t scan = lbraceOffset + 1;
     int braceDepth = 1;
+    int parenDepth = 0;
+    int bracketDepth = 0;
     while (braceDepth > 0 && peek(scan).kind != TokenKind::Eof) {
         const TokenKind k = peek(scan).kind;
         if (k == TokenKind::LBrace) {
@@ -429,13 +435,43 @@ bool Parser::looksLikeRecordLitAfter(size_t lbraceOffset, bool allowRecordLit) c
                 ++scan;
                 break;
             }
+        } else if (k == TokenKind::LParen) {
+            ++parenDepth;
+        } else if (k == TokenKind::RParen) {
+            if (parenDepth > 0) --parenDepth;
+        } else if (k == TokenKind::LBracket) {
+            ++bracketDepth;
+        } else if (k == TokenKind::RBracket) {
+            if (bracketDepth > 0) --bracketDepth;
+        } else if (braceDepth == 1 && parenDepth == 0 && bracketDepth == 0) {
+            // Top-level statement-only tokens cannot appear directly inside a record literal.
+            if (k == TokenKind::ColonEq || k == TokenKind::KwVar || k == TokenKind::KwDefer ||
+                k == TokenKind::Semicolon) {
+                return false;
+            }
         }
         ++scan;
     }
     if (braceDepth != 0) {
         return false;
     }
-    switch (peek(scan).kind) {
+    const Token &afterTok = peek(scan);
+    if (afterTok.precededByNewline) {
+        // Inside an enclosing brace block, a new line starting with `(`, `[`, `-`, `+`, `*`, `&`
+        // begins the next statement rather than continuing a record literal on the prior line.
+        switch (afterTok.kind) {
+        case TokenKind::Colon:
+        case TokenKind::LBrace:
+        case TokenKind::KwThen:
+        case TokenKind::Dot:
+        case TokenKind::PipeGt:
+        case TokenKind::KwAs:
+            return true;
+        default:
+            return false;
+        }
+    }
+    switch (afterTok.kind) {
     case TokenKind::Colon:
     case TokenKind::LBrace:
     case TokenKind::KwThen:
@@ -796,7 +832,52 @@ bool Parser::parseHints(std::vector<ast::HintAttr> &out) {
         return true;
     };
 
+    auto isContractAttr = [](std::string_view name) noexcept -> bool {
+        return name == "requires" || name == "ensures" || name == "invariant" ||
+               name == "decreases";
+    };
+
+    auto parseContractExprArg = [&](std::shared_ptr<ast::Expr> &exprOut, Span &endSpan,
+                                    const std::string &attrName) -> bool {
+        const std::string openMsg = "contract attribute '@" + attrName + "' requires '(expr)'";
+        if (!expect(TokenKind::LParen, "E6003", openMsg.c_str())) {
+            return false;
+        }
+        GroupingGuard gg(*this);
+        ast::ExprPtr e = parseExpr();
+        if (!e) {
+            while (!isAtEnd() && !check(TokenKind::RParen) && !check(TokenKind::Newline)) {
+                advance();
+            }
+            (void)match(TokenKind::RParen);
+            return false;
+        }
+        exprOut = std::shared_ptr<ast::Expr>(std::move(e));
+        const std::string closeMsg =
+            "expected ')' after '@" + attrName + "' contract expression";
+        if (!expect(TokenKind::RParen, "E6003", closeMsg.c_str())) {
+            return false;
+        }
+        endSpan = previous().span;
+        return true;
+    };
+
+    auto isBlockAttrSequence = [&]() -> bool {
+        std::size_t off = 0;
+        while (peek(off).kind == TokenKind::Label &&
+               (peek(off).text == "trusted" || peek(off).text == "critical")) {
+            ++off;
+        }
+        return off > 0 &&
+               (peek(off).kind == TokenKind::Colon || peek(off).kind == TokenKind::LBrace);
+    };
+
     while (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
+        // Stop before `@trusted:` / `@critical:` / `@trusted @critical { ... }` block
+        // expressions so `parsePrimaryExpr` attaches them to the suite block.
+        if (isBlockAttrSequence()) {
+            break;
+        }
         parsedAny = true;
         const Token lbl = advance();
         if (lbl.text == "hint" && match(TokenKind::LParen)) {
@@ -818,16 +899,27 @@ bool Parser::parseHints(std::vector<ast::HintAttr> &out) {
                 ast::HintAttr attr;
                 attr.name = hName.text;
                 Span endSp = hName.span;
-                (void)parseOptIntArg(attr.intArg, endSp);
+                if (isContractAttr(attr.name)) {
+                    (void)parseContractExprArg(attr.exprArg, endSp, attr.name);
+                } else {
+                    (void)parseOptIntArg(attr.intArg, endSp);
+                }
                 attr.span = Span::merge(hName.span, endSp);
                 out.push_back(std::move(attr));
+            }
+            if (first) {
+                diags_.error("E6003", "'@hint(...)' requires at least one hint name", lbl.span);
             }
             (void)expect(TokenKind::RParen, "E6003", "expected ')' to close '@hint(...)'");
         } else {
             ast::HintAttr attr;
             attr.name = lbl.text;
             Span endSp = lbl.span;
-            (void)parseOptIntArg(attr.intArg, endSp);
+            if (isContractAttr(attr.name)) {
+                (void)parseContractExprArg(attr.exprArg, endSp, attr.name);
+            } else {
+                (void)parseOptIntArg(attr.intArg, endSp);
+            }
             attr.span = Span::merge(lbl.span, endSp);
             out.push_back(std::move(attr));
         }
@@ -1312,24 +1404,53 @@ ast::Program Parser::parseProgram() {
 
 std::optional<ast::ImportDecl> Parser::parseImportDecl(Span startSpan) {
     ast::ImportDecl decl;
-    if (!check(TokenKind::Ident)) {
-        diags_.error("E1070", "expected module path after 'use'", peek().span);
-        return std::nullopt;
-    }
-    decl.path.push_back(advance().text);
-
-    while (match(TokenKind::Dot)) {
+    if (check(TokenKind::Ident) && peek().text == "c" &&
+        (peek(1).kind == TokenKind::StringLiteral || peek(1).kind == TokenKind::Lt)) {
+        (void)advance(); // consume contextual `c`
+        decl.isCImport = true;
+        if (match(TokenKind::StringLiteral)) {
+            decl.cIsSystemHeader = false;
+            decl.cHeaderPath = previous().text;
+        } else {
+            (void)advance(); // consume `<`
+            decl.cIsSystemHeader = true;
+            std::string header;
+            while (!isAtEnd() && !check(TokenKind::Gt) && !check(TokenKind::Newline) &&
+                   !check(TokenKind::Semicolon)) {
+                const Token t = advance();
+                header += t.text;
+            }
+            if (!expect(TokenKind::Gt, "E1077",
+                        "expected '>' to close C system header path in 'use c <...>'")) {
+                return std::nullopt;
+            }
+            if (header.empty()) {
+                diags_.error("E1077", "empty C system header path in 'use c <>'",
+                             previous().span);
+                return std::nullopt;
+            }
+            decl.cHeaderPath = std::move(header);
+        }
+    } else {
         if (!check(TokenKind::Ident)) {
-            diags_.error("E1071", "expected module path segment after '.'", peek().span);
+            diags_.error("E1070", "expected module path after 'use'", peek().span);
             return std::nullopt;
         }
         decl.path.push_back(advance().text);
-    }
 
-    if (isAdjacentColonColon()) {
-        reportLegacySyntax(Span::merge(peek().span, peek(1).span), "::",
-                           "'.' and '(Item1, Item2)' in 'use'");
-        return std::nullopt;
+        while (match(TokenKind::Dot)) {
+            if (!check(TokenKind::Ident)) {
+                diags_.error("E1071", "expected module path segment after '.'", peek().span);
+                return std::nullopt;
+            }
+            decl.path.push_back(advance().text);
+        }
+
+        if (isAdjacentColonColon()) {
+            reportLegacySyntax(Span::merge(peek().span, peek(1).span), "::",
+                               "'.' and '(Item1, Item2)' in 'use'");
+            return std::nullopt;
+        }
     }
 
     if (match(TokenKind::LParen)) {
@@ -1485,9 +1606,11 @@ std::optional<ast::RecordDecl> Parser::parseRecordDecl(bool isPub, bool isExtern
         skipNewlines();
         if (check(TokenKind::Indent)) {
             advance();
+            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
         } else {
             isFlatEndRecord = true;
             decl.blockStyle = ast::BlockStyle::End;
+            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
         }
     }
 
@@ -1647,9 +1770,11 @@ std::optional<ast::ChoiceDecl> Parser::parseChoiceDecl(bool isPub, Span startSpa
         skipNewlines();
         if (check(TokenKind::Indent)) {
             advance();
+            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
         } else {
             isFlatEndChoice = true;
             decl.blockStyle = ast::BlockStyle::End;
+            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
         }
     }
 
@@ -1855,9 +1980,11 @@ std::optional<ast::TraitDecl> Parser::parseTraitDecl(bool isPub, Span startSpan)
         skipNewlines();
         if (check(TokenKind::Indent)) {
             advance();
+            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
         } else {
             isFlatEndTrait = true;
             decl.blockStyle = ast::BlockStyle::End;
+            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
         }
     }
 
@@ -2007,9 +2134,11 @@ std::optional<ast::OnDecl> Parser::parseAttachDecl(Span startSpan) {
         skipNewlines();
         if (check(TokenKind::Indent)) {
             advance();
+            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
         } else {
             isFlatEndAttach = true;
             decl.blockStyle = ast::BlockStyle::End;
+            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
         }
     }
 
@@ -2514,8 +2643,40 @@ uint32_t Parser::columnOfSpanStart(uint32_t offset) const noexcept {
     return tokens_[idx].column;
 }
 
+void Parser::warnNonBraceBlock(Span span, ast::BlockStyle style) {
+    if (warnedNonBraceBlock_ || style == ast::BlockStyle::Braces) {
+        return;
+    }
+    const char *kindDesc =
+        (style == ast::BlockStyle::End) ? "'end'-terminated" : "indentation-based";
+    if (!allowLegacyBlocks_) {
+        warnedNonBraceBlock_ = true;
+        diags_.error(
+            "E1090",
+            std::string("non-brace block syntax (") + kindDesc +
+                ") is rejected by default; brace-delimited '{ ... }' is the official Stag block syntax",
+            span, {},
+            {"run 'stagc --fmt-experimental -i <file>' to automatically convert legacy blocks to '{ ... }'",
+             "pass '--allow-legacy-blocks' to permit legacy indentation/'end' blocks "
+             "(new compiler features are brace-only and not guaranteed to work with legacy blocks)"});
+        return;
+    }
+    if (suppressLegacyBlockWarning_) {
+        return;
+    }
+    warnedNonBraceBlock_ = true;
+    diags_.warning(
+        "W1001",
+        std::string("non-brace block syntax (") + kindDesc +
+            ") is a legacy compatibility mode; new Stag compiler features only support '{ ... }' braces",
+        span, {},
+        {"run 'stagc --fmt-experimental -i <file>' to convert legacy blocks to official '{ ... }' syntax",
+         "indentation and 'end' block forms are frozen and carry no forward-compatibility guarantee"});
+}
+
 std::unique_ptr<ast::BlockExpr> Parser::parseSuiteBlock(Span headerSpan, const char *context,
-                                                        bool consumeTrailingEnd) {
+                                                        bool consumeTrailingEnd,
+                                                        bool allowInlineColon) {
     if (check(TokenKind::LBrace)) {
         return parseBraceBlock(headerSpan);
     }
@@ -2535,9 +2696,14 @@ std::unique_ptr<ast::BlockExpr> Parser::parseSuiteBlock(Span headerSpan, const c
                 blk->blockStyle = ast::BlockStyle::End;
                 skipLineSeparators();
             }
+            warnNonBraceBlock(headerSpan, blk->blockStyle);
             return blk;
         }
-        return parseEndBlock(headerSpan, !consumeTrailingEnd);
+        auto blk = parseEndBlock(headerSpan, !consumeTrailingEnd);
+        if (blk) {
+            warnNonBraceBlock(headerSpan, ast::BlockStyle::End);
+        }
+        return blk;
     }
     if (isBraceNewlineBreak()) {
         const uint32_t headerCol = columnOfSpanStart(headerSpan.begin);
@@ -2551,9 +2717,14 @@ std::unique_ptr<ast::BlockExpr> Parser::parseSuiteBlock(Span headerSpan, const c
                 blk->blockStyle = ast::BlockStyle::End;
                 skipLineSeparators();
             }
+            warnNonBraceBlock(headerSpan, blk->blockStyle);
             return blk;
         }
-        return parseEndBlock(headerSpan, !consumeTrailingEnd);
+        auto blk = parseEndBlock(headerSpan, !consumeTrailingEnd);
+        if (blk) {
+            warnNonBraceBlock(headerSpan, ast::BlockStyle::End);
+        }
+        return blk;
     }
     auto blk = parseInlineBlock(headerSpan);
     if (!blk) return nullptr;
@@ -2561,6 +2732,9 @@ std::unique_ptr<ast::BlockExpr> Parser::parseSuiteBlock(Span headerSpan, const c
         const Token endTok = advance();
         blk->span = Span::merge(headerSpan, endTok.span);
         blk->blockStyle = ast::BlockStyle::End;
+    }
+    if (!allowInlineColon || blk->blockStyle == ast::BlockStyle::End) {
+        warnNonBraceBlock(headerSpan, blk->blockStyle);
     }
     return blk;
 }
@@ -3610,14 +3784,14 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
     }
 
     // Control-flow & structured expressions
-    if (check(TokenKind::KwIf)) return parseIfExpr();
+    if (check(TokenKind::KwIf)) return parseIfExpr(true, allowRecordLit);
     if (check(TokenKind::KwMatch)) return parseMatchExpr();
     if (check(TokenKind::KwDo)) return parseDoBlockExpr();
     if (check(TokenKind::KwZone)) return parseZoneExpr();
     if (check(TokenKind::KwFunc)) return parseClosureExpr(allowRecordLit);
-    if (check(TokenKind::KwBreak)) return parseBreakExpr();
+    if (check(TokenKind::KwBreak)) return parseBreakExpr(allowRecordLit);
     if (check(TokenKind::KwContinue)) return parseContinueExpr();
-    if (check(TokenKind::KwReturn)) return parseReturnExpr();
+    if (check(TokenKind::KwReturn)) return parseReturnExpr(allowRecordLit);
     if (check(TokenKind::KwAsm)) return parseAsmExpr();
     if (looksLikeDispatchExpr()) return parseDispatchExpr();
     if (dispatchDepth_ > 0 && checkIdent("jump") && peek(1).kind != TokenKind::Eq &&
@@ -3631,14 +3805,65 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
         return parseDispatchAddrExpr();
     }
 
-    // Optimization hints before control-flow expressions (`@likely if ...:`, `@parallel for ...:`,
-    // `@vectorize @unroll(4) while ...:`, `@hint(parallel) @outer: for ...:`, `@musttail return ...`)
+    // Scoped `@trusted:` / `@critical:` block expressions (supports stacking `@trusted @critical:`
+    // and all 3 block styles: `:`, `{ ... }`, `end`).
+    if (check(TokenKind::Label) && (peek().text == "trusted" || peek().text == "critical")) {
+        const bool isDirectBlock =
+            (peek(1).kind == TokenKind::LBrace) ||
+            (peek(1).kind == TokenKind::Colon && peek(2).kind != TokenKind::KwLoop &&
+             peek(2).kind != TokenKind::KwWhile && peek(2).kind != TokenKind::KwFor);
+        const bool isStackedBlock =
+            (peek(1).kind == TokenKind::Label &&
+             (peek(1).text == "trusted" || peek(1).text == "critical") &&
+             (peek(2).kind == TokenKind::Colon || peek(2).kind == TokenKind::LBrace));
+        if (isDirectBlock || isStackedBlock) {
+            bool blkTrusted = false;
+            bool blkCritical = false;
+            while (check(TokenKind::Label) &&
+                   (peek().text == "trusted" || peek().text == "critical")) {
+                const Token attrTok = advance();
+                if (attrTok.text == "trusted") blkTrusted = true;
+                else blkCritical = true;
+                if (check(TokenKind::Colon) || check(TokenKind::LBrace)) break;
+            }
+            auto blk = parseSuiteBlock(startSpan, blkCritical ? "'@critical' block"
+                                                              : "'@trusted' block");
+            if (!blk) return nullptr;
+            blk->isTrusted = blkTrusted;
+            blk->isCritical = blkCritical;
+            auto e = std::make_unique<ast::Expr>();
+            e->span = Span::merge(startSpan, blk->span);
+            e->node = std::move(blk);
+            return e;
+        }
+    }
+
+    // Inline formal proof checkpoint: `@assert(bool_expr)`
+    if (check(TokenKind::Label) && peek().text == "assert") {
+        const Token atTok = advance();
+        if (!expect(TokenKind::LParen, "E6003", "'@assert' requires '(expr)'")) {
+            return nullptr;
+        }
+        GroupingGuard gg(*this);
+        ast::ExprPtr cond = parseExpr();
+        if (!cond) return nullptr;
+        if (!expect(TokenKind::RParen, "E6003", "expected ')' to close '@assert(...)'")) {
+            return nullptr;
+        }
+        auto e = std::make_unique<ast::Expr>();
+        e->span = Span::merge(atTok.span, previous().span);
+        e->node = ast::ProofAssertExpr{std::move(cond)};
+        return e;
+    }
+
+    // Optimization & contract hints before control-flow expressions (`@likely if ...:`,
+    // `@parallel for ...:`, `@invariant(...) @decreases(...) while ...:`, `@musttail return ...`)
     if (check(TokenKind::Label) && peek(1).kind != TokenKind::Colon) {
         std::vector<ast::HintAttr> exprHints;
         (void)parseHints(exprHints);
         ast::ExprPtr targetExpr;
         if (check(TokenKind::KwReturn)) {
-            targetExpr = parseReturnExpr();
+            targetExpr = parseReturnExpr(allowRecordLit);
             if (targetExpr) {
                 if (auto *re = std::get_if<ast::ReturnExpr>(&targetExpr->node)) {
                     re->hints = std::move(exprHints);
@@ -3647,7 +3872,7 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
             return targetExpr;
         }
         if (check(TokenKind::KwIf)) {
-            targetExpr = parseIfExpr();
+            targetExpr = parseIfExpr(true, allowRecordLit);
             if (targetExpr) {
                 if (auto *ie = std::get_if<ast::IfExpr>(&targetExpr->node)) {
                     ie->hints = std::move(exprHints);
@@ -3689,6 +3914,9 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
                 }
             }
             return targetExpr;
+        }
+        if (exprHints.empty()) {
+            return nullptr;
         }
         diags_.error("E6002",
                      "optimization hint '@" + exprHints.front().name +
@@ -3817,6 +4045,39 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
             auto e = std::make_unique<ast::Expr>();
             e->span = first.span;
             e->node = ast::IdentExpr{first.text};
+            return e;
+        }
+
+        // Contextual formal quantifier: `forall(i in lo..hi, pred)` / `forall(i in lo..=hi, pred)`
+        if (first.text == "forall" && check(TokenKind::LParen) &&
+            peek(1).kind == TokenKind::Ident && peek(2).kind == TokenKind::KwIn) {
+            advance(); // '('
+            GroupingGuard gg(*this);
+            const Token varTok = advance(); // bound variable identifier
+            advance();                      // 'in'
+            ast::ExprPtr rangeExpr = parseExpr();
+            if (!rangeExpr) return nullptr;
+            auto *rng = std::get_if<ast::RangeExpr>(&rangeExpr->node);
+            if (!rng || !rng->start || !rng->end) {
+                diags_.error("E6009",
+                             "'forall' domain must be a bounded range 'lo..hi' or 'lo..=hi'",
+                             rangeExpr->span);
+                return nullptr;
+            }
+            if (!expect(TokenKind::Comma, "E6009",
+                        "expected ',' after range in 'forall(i in lo..hi, pred)'")) {
+                return nullptr;
+            }
+            ast::ExprPtr predExpr = parseExpr();
+            if (!predExpr) return nullptr;
+            if (!expect(TokenKind::RParen, "E6009", "expected ')' to close 'forall(...)'")) {
+                return nullptr;
+            }
+            auto e = std::make_unique<ast::Expr>();
+            e->span = Span::merge(first.span, previous().span);
+            e->node = ast::ForallExpr{varTok.text,        varTok.span,
+                                      std::move(rng->start), std::move(rng->end),
+                                      rng->inclusive,     std::move(predExpr)};
             return e;
         }
 
@@ -4035,7 +4296,7 @@ ast::ExprPtr Parser::parsePrimary(bool allowRecordLit) {
     return nullptr;
 }
 
-ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd) {
+ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd, bool allowRecordLit) {
     DepthGuard dg(*this, peek().span);
     if (!dg.ok) return nullptr;
 
@@ -4048,7 +4309,7 @@ ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd) {
 
     if (match(TokenKind::KwThen)) {
         isInlineThen = true;
-        auto thenExpr = parseExpr(true);
+        auto thenExpr = parseExpr(allowRecordLit);
         if (!thenExpr) return nullptr;
         thenBranch = wrapExprInBlock(std::move(thenExpr), startSpan);
     } else {
@@ -4065,7 +4326,7 @@ ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd) {
     }
 
     if (check(TokenKind::KwElif)) {
-        elseBranch = parseIfExpr(allowOuterEnd);
+        elseBranch = parseIfExpr(allowOuterEnd, allowRecordLit);
         if (!elseBranch) return nullptr;
         if (auto *eif = std::get_if<ast::IfExpr>(&elseBranch->node)) {
             if (eif->thenBranch && eif->thenBranch->blockStyle == ast::BlockStyle::End &&
@@ -4076,7 +4337,7 @@ ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd) {
     } else if (match(TokenKind::KwElse)) {
         const Span elseSpan = previous().span;
         if (check(TokenKind::KwIf)) {
-            elseBranch = parseIfExpr(allowOuterEnd);
+            elseBranch = parseIfExpr(allowOuterEnd, allowRecordLit);
             if (!elseBranch) return nullptr;
             if (auto *eif = std::get_if<ast::IfExpr>(&elseBranch->node)) {
                 if (eif->thenBranch && eif->thenBranch->blockStyle == ast::BlockStyle::End &&
@@ -4096,7 +4357,7 @@ ast::ExprPtr Parser::parseIfExpr(bool allowOuterEnd) {
             elseBranch->span = elseBlk->span;
             elseBranch->node = std::move(elseBlk);
         } else if (isInlineThen) {
-            auto elseExpr = parseExpr(true);
+            auto elseExpr = parseExpr(allowRecordLit);
             if (!elseExpr) return nullptr;
             auto elseBlk = wrapExprInBlock(std::move(elseExpr), elseSpan);
             elseBranch = std::make_unique<ast::Expr>();
@@ -4154,9 +4415,11 @@ ast::ExprPtr Parser::parseMatchExpr() {
             skipNewlines();
             if (check(TokenKind::Indent)) {
                 advance();
+                warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
             } else {
                 isFlatEndMatch = true;
                 style = ast::BlockStyle::End;
+                warnNonBraceBlock(startSpan, ast::BlockStyle::End);
             }
         } else if (isBraceNewlineBreak()) {
             const uint32_t matchCol = columnOfSpanStart(startSpan.begin);
@@ -4164,9 +4427,11 @@ ast::ExprPtr Parser::parseMatchExpr() {
             if (armCol > matchCol) {
                 isBraceIndentedMatch = true;
                 braceMatchArmCol = armCol;
+                warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
             } else {
                 isFlatEndMatch = true;
                 style = ast::BlockStyle::End;
+                warnNonBraceBlock(startSpan, ast::BlockStyle::End);
             }
         } else {
             diags_.error("E1014", "expected newline after 'match:'", peek().span);
@@ -4203,7 +4468,7 @@ ast::ExprPtr Parser::parseMatchExpr() {
             if (match(TokenKind::KwCase)) {
                 auto cond = parseExpr(false);
                 if (!cond) return nullptr;
-                auto blk = parseSuiteBlock(armStart, "'case' arm");
+                auto blk = parseSuiteBlock(armStart, "'case' arm", true, true);
                 if (!blk) return nullptr;
                 auto bodyExpr = std::make_unique<ast::Expr>();
                 bodyExpr->span = blk->span;
@@ -4212,7 +4477,7 @@ ast::ExprPtr Parser::parseMatchExpr() {
                     false, std::move(cond), std::move(bodyExpr),
                     Span::merge(armStart, previous().span)});
             } else if (match(TokenKind::KwElse)) {
-                auto blk = parseSuiteBlock(armStart, "'else' arm");
+                auto blk = parseSuiteBlock(armStart, "'else' arm", true, true);
                 if (!blk) return nullptr;
                 auto bodyExpr = std::make_unique<ast::Expr>();
                 bodyExpr->span = blk->span;
@@ -4270,7 +4535,7 @@ ast::ExprPtr Parser::parseMatchExpr() {
         if (match(TokenKind::KwCase)) {
             auto pat = parseMatchPattern();
             if (!pat) return nullptr;
-            auto blk = parseSuiteBlock(armStart, "'case' arm");
+            auto blk = parseSuiteBlock(armStart, "'case' arm", true, true);
             if (!blk) return nullptr;
             auto bodyExpr = std::make_unique<ast::Expr>();
             bodyExpr->span = blk->span;
@@ -4281,7 +4546,7 @@ ast::ExprPtr Parser::parseMatchExpr() {
             ast::MatchPattern elsePat;
             elsePat.node = ast::ElsePattern{};
             elsePat.span = armStart;
-            auto blk = parseSuiteBlock(armStart, "'else' arm");
+            auto blk = parseSuiteBlock(armStart, "'else' arm", true, true);
             if (!blk) return nullptr;
             auto bodyExpr = std::make_unique<ast::Expr>();
             bodyExpr->span = blk->span;
@@ -4650,7 +4915,7 @@ ast::ExprPtr Parser::parseClosureExpr(bool allowRecordLit) {
     return e;
 }
 
-ast::ExprPtr Parser::parseBreakExpr() {
+ast::ExprPtr Parser::parseBreakExpr(bool allowRecordLit) {
     const Span startSpan = advance().span;
     std::optional<std::string> label;
     Span labelSpan;
@@ -4661,7 +4926,7 @@ ast::ExprPtr Parser::parseBreakExpr() {
     }
     ast::ExprPtr val;
     if (!isStmtEnd() && canStartExpr(peek().kind)) {
-        val = parseExpr();
+        val = parseExpr(allowRecordLit);
         if (!val) return nullptr;
     }
     auto e = std::make_unique<ast::Expr>();
@@ -4685,11 +4950,11 @@ ast::ExprPtr Parser::parseContinueExpr() {
     return e;
 }
 
-ast::ExprPtr Parser::parseReturnExpr() {
+ast::ExprPtr Parser::parseReturnExpr(bool allowRecordLit) {
     const Span startSpan = advance().span;
     ast::ExprPtr val;
     if (!isStmtEnd() && canStartExpr(peek().kind)) {
-        val = parseExpr();
+        val = parseExpr(allowRecordLit);
         if (!val) return nullptr;
     }
     auto e = std::make_unique<ast::Expr>();
@@ -4778,9 +5043,11 @@ ast::ExprPtr Parser::parseDispatchExpr() {
         skipLineSeparators();
         if (match(TokenKind::Indent)) {
             style = ast::BlockStyle::Indent;
+            warnNonBraceBlock(startSpan, ast::BlockStyle::Indent);
         } else {
             isFlatEndDispatch = true;
             style = ast::BlockStyle::End;
+            warnNonBraceBlock(startSpan, ast::BlockStyle::End);
         }
     }
 
@@ -4805,7 +5072,7 @@ ast::ExprPtr Parser::parseDispatchExpr() {
             continue;
         }
         const Token lbl = advance();
-        auto blk = parseSuiteBlock(armStart, "'dispatch' arm");
+        auto blk = parseSuiteBlock(armStart, "'dispatch' arm", true, true);
         if (!blk) {
             --dispatchDepth_;
             return nullptr;

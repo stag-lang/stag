@@ -207,6 +207,9 @@ TypeLayout computeTypeLayoutImpl(const TypeRegistry &types, TypeId tid, const ll
         if (rec.isOpaque || rec.hasCycle || (!rec.isExtern && rec.isZeroSized)) {
             return {0, 1};
         }
+        if (rec.hasExplicitCLayout && rec.cSizeBytes > 0) {
+            return {rec.cSizeBytes, std::max<uint64_t>(1ULL, rec.cAlignBytes)};
+        }
         if (!visitingRecs.insert(e.recordId).second) {
             return {0, 1};
         }
@@ -443,6 +446,24 @@ bool classifySysVFields(const TypeRegistry &types, TypeId tid, const llvm::DataL
     }
     case TypeKind::Record: {
         const RecordDef &rec = types.getRecord(e.recordId);
+        if (rec.hasExplicitCLayout) {
+            for (const auto &f : rec.fields) {
+                if (!rec.isExtern && types.isZeroSized(f.type)) continue;
+                if (f.isBitfield) {
+                    const uint64_t byteStart = f.cTotalBitOffset / 8ULL;
+                    const uint64_t byteEnd = (f.cTotalBitOffset + f.bitWidth + 7ULL) / 8ULL;
+                    markByteRange(baseOffset + byteStart,
+                                  std::max<uint64_t>(1ULL, byteEnd - byteStart), SysVClass::Integer,
+                                  false, false);
+                    continue;
+                }
+                if (!classifySysVFields(types, f.type, dl, ctx, baseOffset + f.cByteOffset,
+                                        inUnion || rec.isUnion, eb)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         if (rec.isUnion) {
             for (const auto &f : rec.fields) {
                 if (!rec.isExtern && types.isZeroSized(f.type)) continue;
